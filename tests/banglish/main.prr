@@ -308,6 +308,37 @@ kaj mul() -> songkhya {
   dhoro monojog_baire: ghotona = ghotona { kind: GHOTONA_MONOJOG, x: 0, y: 0, key: 0, button: 0, w: 64, h: 64 };
   jodi chalok_janala_ghotona(&bodlano chalok9, &mul9, &janala9, &monojog_baire) != GHOTONA_MONOJOG { ferot 96; }
   jodi chalok_monojog_ache(&chalok9) != 0 { ferot 97; }
+  // depth10: DnD + primary selection parity
+  jodi GHOTONA_TANA_DHOKA != 13 { ferot 98; }
+  jodi GHOTONA_TANA_NORA != 14 { ferot 99; }
+  jodi GHOTONA_TANA_CHHARA != 15 { ferot 100; }
+  jodi GHOTONA_TANA_PHELA != 16 { ferot 101; }
+  dhoro bodlano phela_lekha10: nijlekha = nijlekha_notun();
+  dhoro ph10: songkhya = nijlekha_shuru(&bodlano phela_lekha10);
+  jodi janala_phela_lekha(&bodlano janala9, &bodlano phela_lekha10) != 0 { ferot 102; }
+  dhoro bodlano phela_dhoron10: nijlekha = nijlekha_notun();
+  dhoro phd10: songkhya = nijlekha_shuru(&bodlano phela_dhoron10);
+  jodi janala_phela_dhoron(&janala9, &bodlano phela_dhoron10) != 0 { ferot 103; }
+  jodi janala_phela_file_songkhya(&bodlano janala9) != 0 { ferot 104; }
+  dhoro bodlano file10: nijlekha = nijlekha_notun();
+  dhoro fa10: songkhya = nijlekha_shuru(&bodlano file10);
+  jodi janala_phela_file_e(&bodlano janala9, 0, &bodlano file10) != 0 { ferot 105; }
+  jodi janala_tana_obostha(&janala9) != 0 { ferot 106; }
+  jodi janala_prathomik_ache(&janala9) == 0 {
+    jodi janala_prathomik_bosao(&janala9, "x") != 0 { ferot 107; }
+    dhoro bodlano prathomik10: nijlekha = nijlekha_notun();
+    dhoro pr10: songkhya = nijlekha_shuru(&bodlano prathomik10);
+    jodi janala_prathomik_nao(&bodlano janala9, &bodlano prathomik10) != 0 { ferot 108; }
+    jodi janala_tana_shuru(&janala9, "x") != 0 { ferot 109; }
+  }
+  dhoro tana_dhoka10: ghotona = ghotona { kind: GHOTONA_TANA_DHOKA, x: 60, y: 40, key: 11, button: 1, w: 64, h: 64 };
+  jodi chalok_ghotona(&bodlano chalok9, &mul9, &tana_dhoka10) != GHOTONA_TANA_DHOKA { ferot 110; }
+  jodi chalok_bairer_tana_obostha(&chalok9) != 1 { ferot 111; }
+  jodi chalok_bairer_tana_x(&chalok9) != 60 { ferot 112; }
+  jodi chalok_bairer_tana_y(&chalok9) != 40 { ferot 113; }
+  dhoro tana_phela10: ghotona = ghotona { kind: GHOTONA_TANA_PHELA, x: 80, y: 55, key: 11, button: 1, w: 64, h: 64 };
+  jodi chalok_ghotona(&bodlano chalok9, &mul9, &tana_phela10) != GHOTONA_TANA_PHELA { ferot 114; }
+  jodi chalok_bairer_phela_songkhya(&chalok9) != 1 { ferot 115; }
   dhoro bondho9: songkhya = janala_bondho(&bodlano janala9);
   ferot 42;
 }

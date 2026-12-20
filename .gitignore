@@ -20,3 +20,4 @@ examples/wayland_depth/wayland_depth
 examples/shaping/shaping
 examples/shaped_view/shaped_view
 examples/focus_timer/focus_timer
+examples/dnd_primary/dnd_primary

@@ -50,6 +50,21 @@ static mut F_DEPTH4: i64 = 0;
 static mut F_CLIP_SET_OK: i64 = 0;
 static mut F_CLIP_GET_SERVED: i64 = 0;
 static mut F_SCALE_OK: i64 = 0;
+// depth10: DnD + primary selection
+static mut F_DEPTH10: i64 = 0;
+static mut F_PRIM_MGR: i64 = 0;
+static mut F_PRIM_DEV: i64 = 0;
+static mut F_PRIM_SOURCE: i64 = 0;
+static mut F_PRIM_SET_OK: i64 = 0;
+static mut F_PRIM_GET_SERVED: i64 = 0;
+static mut F_DRAG_SOURCE: i64 = 0;
+static mut F_DRAG_MIMES: i64 = 0;
+static mut F_DRAG_PAYLOAD_OK: i64 = 0;
+static mut F_DRAG_SERIAL_OK: i64 = 0;
+static mut F_ACCEPT_OK: i64 = 0;
+static mut F_SET_ACTIONS_OK: i64 = 0;
+static mut F_FINISH_OK: i64 = 0;
+static mut F_DROP_SERVED: i64 = 0;
 fn put32(buf: i64, off: i64, v: i64) -> i64 {
   unsafe {
     store8(buf, off, v % 256);
@@ -302,6 +317,101 @@ fn inject_events(fd: i64) -> i64 {
   let fr: i64 = std_free(args);
   return 1;
 }
+fn read_send_payload(fd: i64, source: i64, opcode: i64,
+    want: &str) -> i64 {
+  // send source.send(mime, fd) then read the pipe to EOF;
+  // the client serves it from its event dispatch.
+  let pipefds: i64 = std_alloc(16);
+  let mut prc: i64 = 0;
+  unsafe { prc = syscall(22, pipefds, 0, 0); }
+  if prc != 0 {
+    let fp: i64 = std_free(pipefds);
+    return 0;
+  }
+  let read_fd: i64 = get32(pipefds, 0);
+  let write_fd: i64 = get32(pipefds, 4);
+  let sent: i64 = send_msg_str_fd(fd, source, opcode,
+    "text/plain;charset=utf-8", write_fd);
+  let mut clw: i64 = 0;
+  unsafe { clw = syscall(3, write_fd, 0, 0); }
+  let data: i64 = std_alloc(4096);
+  let mut total: i64 = 0;
+  let mut rounds: i64 = 0;
+  let mut done: i64 = 0;
+  while done == 0 {
+    if rounds >= 50 { done = 1; }
+    else {
+      let pfd: i64 = std_alloc(16);
+      let mut po: i64 = 0;
+      po = put32(pfd, po, read_fd);
+      po = put16(pfd, po, 1);
+      po = put16(pfd, po, 0);
+      let mut pr: i64 = 0;
+      unsafe { pr = syscall(7, pfd, 1, 100); }
+      let fpfd: i64 = std_free(pfd);
+      if pr > 0 {
+        let mut got: i64 = 0;
+        unsafe {
+          got = syscall(0, read_fd, data + total, 4096 - total);
+        }
+        if got <= 0 { done = 1; }
+        else { total = total + got; }
+      }
+      rounds = rounds + 1;
+    }
+  }
+  print("fake wl send payload bytes=");
+  println_i64(total);
+  let ok: i64 = bytes_eq(data, total, want);
+  let fdata: i64 = std_free(data);
+  let mut clr: i64 = 0;
+  unsafe { clr = syscall(3, read_fd, 0, 0); }
+  let fpipe: i64 = std_free(pipefds);
+  return ok;
+}
+fn inject_drag(fd: i64) -> i64 {
+  // pointer press (serial 21, the start_drag grab serial),
+  // then a scripted drag: data_offer + mimes + enter +
+  // motion + drop. Offer id is a server id 0xff000002.
+  let args: i64 = std_alloc(64);
+  unsafe {
+    store64(args, 0, 20);
+    store64(args, 1, F_SURFACE);
+    store64(args, 2, 15360);
+    store64(args, 3, 10240);
+    let m0: i64 = send_msg(fd, F_POINTER, 0, args, 4);
+    store64(args, 0, 21);
+    store64(args, 1, 2001);
+    store64(args, 2, 272);
+    store64(args, 3, 1);
+    let m1: i64 = send_msg(fd, F_POINTER, 3, args, 4);
+    store64(args, 0, 4278190082);
+    let m2: i64 = send_msg(fd, F_DD, 0, args, 1);
+    store64(args, 0, 0);
+    let m3: i64 = send_msg_str_args(fd, 4278190082, 0,
+      "text/plain;charset=utf-8", args);
+    let m4: i64 = send_msg_str_args(fd, 4278190082, 0,
+      "text/uri-list", args);
+    let m5: i64 = send_msg_str_args(fd, 4278190082, 0,
+      "text/plain", args);
+    // enter serial=22 surface x=60.0 y=40.0 offer
+    store64(args, 0, 22);
+    store64(args, 1, F_SURFACE);
+    store64(args, 2, 15360);
+    store64(args, 3, 10240);
+    store64(args, 4, 4278190082);
+    let m6: i64 = send_msg(fd, F_DD, 1, args, 5);
+    // motion time x=80.0 y=55.0
+    store64(args, 0, 2002);
+    store64(args, 1, 20480);
+    store64(args, 2, 14080);
+    let m7: i64 = send_msg(fd, F_DD, 3, args, 3);
+    // drop
+    let m8: i64 = send_msg(fd, F_DD, 4, args, 0);
+  }
+  let fr: i64 = std_free(args);
+  return 1;
+}
 fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
   let obj: i64 = get32(buf, pos);
   let opcode: i64 = get16(buf, pos + 4);
@@ -318,6 +428,8 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
         let g7: i64 = send_global(fd, F_REGISTRY, 7, "wp_fractional_scale_manager_v1", 1);
         let g8: i64 = send_global(fd, F_REGISTRY, 8, "wp_viewporter", 1);
         let g9: i64 = send_global(fd, F_REGISTRY, 9, "wl_output", 4);
+        let g10: i64 = send_global(fd, F_REGISTRY, 10,
+          "zwp_primary_selection_device_manager_v1", 1);
       }
       if opcode == 0 {
         let args: i64 = std_alloc(16);
@@ -341,6 +453,7 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
         if word_eq(buf, pos + 16, slen - 1, "wp_fractional_scale_manager_v1") == 1 { F_FRAC_MGR = new_id; }
         if word_eq(buf, pos + 16, slen - 1, "wp_viewporter") == 1 { F_VIEWPORTER = new_id; }
         if word_eq(buf, pos + 16, slen - 1, "wl_output") == 1 { F_OUTPUT = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "zwp_primary_selection_device_manager_v1") == 1 { F_PRIM_MGR = new_id; }
       }
       return 1;
     }
@@ -409,7 +522,12 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
       return 1;
     }
     if obj == F_DD_MGR {
-      if opcode == 0 { F_SOURCE = get32(buf, pos + 8); }
+      if opcode == 0 {
+        F_SOURCE = get32(buf, pos + 8);
+        // depth10: the only data source created is the
+        // drag source; its offer mimes precede start_drag
+        if F_DEPTH10 == 1 { F_DRAG_SOURCE = F_SOURCE; }
+      }
       if opcode == 1 {
         F_DD = get32(buf, pos + 8);
         // offer compositor selection text to the client:
@@ -430,6 +548,29 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
       return 1;
     }
     if obj == F_DD {
+      if opcode == 0 {
+        // start_drag(source, origin, icon, serial)
+        F_DRAG_SOURCE = get32(buf, pos + 8);
+        print("fake wl start_drag serial=");
+        println_i64(get32(buf, pos + 20));
+        if get32(buf, pos + 20) == 21 { F_DRAG_SERIAL_OK = 1; }
+        if F_DEPTH10 == 1 {
+          let args: i64 = std_alloc(64);
+          // target(mime) + action(copy=1)
+          store64(args, 0, 0);
+          let t1: i64 = send_msg_str_args(fd, F_DRAG_SOURCE, 0,
+            "text/plain;charset=utf-8", args);
+          store64(args, 0, 1);
+          let t2: i64 = send_msg(fd, F_DRAG_SOURCE, 5, args, 1);
+          let fr: i64 = std_free(args);
+          F_DRAG_PAYLOAD_OK = read_send_payload(fd,
+            F_DRAG_SOURCE, 1, "টানা-লেখা-42");
+          let args2: i64 = std_alloc(64);
+          let d1: i64 = send_msg(fd, F_DRAG_SOURCE, 3, args2, 0);
+          let d2: i64 = send_msg(fd, F_DRAG_SOURCE, 4, args2, 0);
+          let fr2: i64 = std_free(args2);
+        }
+      }
       if opcode == 1 {
         // set_selection(source, serial): read the client's
         // clipboard text back through data_source.send
@@ -491,6 +632,100 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
           F_CLIP_GET_SERVED = 1;
         }
       }
+      return 1;
+    }
+    if obj == 4278190082 {
+      // scripted drag offer requests
+      if opcode == 0 {
+        // accept(serial, mime)
+        let slen: i64 = get32(buf, pos + 12);
+        print("fake wl accept serial=");
+        println_i64(get32(buf, pos + 8));
+        if word_eq(buf, pos + 16, slen - 1,
+            "text/plain;charset=utf-8") == 1 {
+          F_ACCEPT_OK = 1;
+        }
+      }
+      if opcode == 4 {
+        // set_actions(dnd_actions, preferred): copy=1
+        if get32(buf, pos + 8) == 1 {
+          if get32(buf, pos + 12) == 1 {
+            F_SET_ACTIONS_OK = 1;
+          }
+        }
+      }
+      if opcode == 1 {
+        // receive(mime, fd): payload depends on mime
+        let slen2: i64 = get32(buf, pos + 8);
+        if F_PENDING_FD >= 0 {
+          let mut text: &str = "ফেলা-বাংলা-42";
+          if word_eq(buf, pos + 12, slen2 - 1,
+              "text/uri-list") == 1 {
+            text = "file:///tmp/%E0%A6%AC%E0%A6%BE%E0%A6%82%E0%A6%B2%E0%A6%BE.txt\r\nfile:///home/user/second file.txt\n";
+          }
+          let wr: i64 = write_all(F_PENDING_FD,
+            str_ptr(text), text.len());
+          let mut cl: i64 = syscall(3, F_PENDING_FD, 0, 0);
+          F_PENDING_FD = 0 - 1;
+          F_DROP_SERVED = F_DROP_SERVED + 1;
+        }
+      }
+      if opcode == 3 { F_FINISH_OK = 1; }
+      return 1;
+    }
+    if obj == F_PRIM_MGR {
+      if opcode == 0 { F_PRIM_SOURCE = get32(buf, pos + 8); }
+      if opcode == 1 {
+        F_PRIM_DEV = get32(buf, pos + 8);
+        if F_DEPTH10 == 1 {
+          // offer compositor primary text: data_offer +
+          // offer mimes + selection (server id 0xff000003)
+          let args: i64 = std_alloc(64);
+          store64(args, 0, 4278190083);
+          let m1: i64 = send_msg(fd, F_PRIM_DEV, 0, args, 1);
+          store64(args, 0, 0);
+          let m2: i64 = send_msg_str_args(fd, 4278190083, 0,
+            "text/plain;charset=utf-8", args);
+          let m3: i64 = send_msg_str_args(fd, 4278190083, 0,
+            "text/plain", args);
+          store64(args, 0, 4278190083);
+          let m4: i64 = send_msg(fd, F_PRIM_DEV, 1, args, 1);
+          let fr: i64 = std_free(args);
+        }
+      }
+      return 1;
+    }
+    if obj == F_PRIM_DEV {
+      if opcode == 0 {
+        // set_selection(source, serial): read client text
+        // back, then inject pointer press + scripted drag
+        F_PRIM_SOURCE = get32(buf, pos + 8);
+        print("fake wl primary set_selection serial=");
+        println_i64(get32(buf, pos + 12));
+        if F_DEPTH10 == 1 {
+          F_PRIM_SET_OK = read_send_payload(fd,
+            F_PRIM_SOURCE, 0, "পিরবাবা-প্রাথমিক-42");
+          let inj: i64 = inject_drag(fd);
+        }
+      }
+      return 1;
+    }
+    if obj == 4278190083 {
+      if opcode == 0 {
+        // primary offer receive(mime, fd)
+        if F_PENDING_FD >= 0 {
+          let text: &str = "কম্পোজিটর-প্রাথমিক-42";
+          let wr: i64 = write_all(F_PENDING_FD,
+            str_ptr(text), text.len());
+          let mut cl: i64 = syscall(3, F_PENDING_FD, 0, 0);
+          F_PENDING_FD = 0 - 1;
+          F_PRIM_GET_SERVED = 1;
+        }
+      }
+      return 1;
+    }
+    if obj == F_DRAG_SOURCE {
+      if opcode == 0 { F_DRAG_MIMES = F_DRAG_MIMES + 1; }
       return 1;
     }
     if obj == F_SOURCE {
@@ -590,6 +825,9 @@ fn main() -> i64 {
   unsafe {
     if string_len(&mode) == 6 {
       if string_byte_at(&mode, 0) == 100 { F_DEPTH4 = 1; }
+    }
+    if string_len(&mode) == 7 {
+      if string_byte_at(&mode, 0) == 100 { F_DEPTH10 = 1; }
     }
   }
   let mut fd: i64 = 0;
@@ -703,6 +941,34 @@ fn main() -> i64 {
     print_i64(F_TITLE);
     print(" pixels=");
     println_i64(F_PIXELS_OK);
+    if F_DEPTH10 == 1 {
+      print("fake wl depth10 prim_set=");
+      print_i64(F_PRIM_SET_OK);
+      print(" prim_get=");
+      print_i64(F_PRIM_GET_SERVED);
+      print(" accept=");
+      print_i64(F_ACCEPT_OK);
+      print(" actions=");
+      print_i64(F_SET_ACTIONS_OK);
+      print(" finish=");
+      print_i64(F_FINISH_OK);
+      print(" drop_served=");
+      print_i64(F_DROP_SERVED);
+      print(" drag_payload=");
+      print_i64(F_DRAG_PAYLOAD_OK);
+      print(" drag_serial=");
+      println_i64(F_DRAG_SERIAL_OK);
+      if F_PRIM_SET_OK != 1 { return 60; }
+      if F_PRIM_GET_SERVED != 1 { return 61; }
+      if F_ACCEPT_OK != 1 { return 62; }
+      if F_SET_ACTIONS_OK != 1 { return 63; }
+      if F_FINISH_OK != 1 { return 64; }
+      if F_DROP_SERVED < 2 { return 65; }
+      if F_DRAG_PAYLOAD_OK != 1 { return 66; }
+      if F_DRAG_SERIAL_OK != 1 { return 67; }
+      if F_DRAG_MIMES < 3 { return 68; }
+      return 42;
+    }
     if F_PIXELS_OK != 1 { return 50; }
     if F_ACK != 1 { return 51; }
     if F_TITLE != 1 { return 52; }

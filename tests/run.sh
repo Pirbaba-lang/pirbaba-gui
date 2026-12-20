@@ -16,7 +16,7 @@ check() { # name expected_exit cmd...
 build_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null && "$PIRBABA" build >/dev/null)
 }
-for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 examples/wayland_depth examples/shaping examples/shaped_view examples/focus_timer tests/bn tests/banglish tests/view tests/fake_wayland; do
+for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 examples/wayland_depth examples/shaping examples/shaped_view examples/focus_timer examples/dnd_primary tests/bn tests/banglish tests/view tests/fake_wayland; do
   if build_pkg "$pkg"; then pass=$((pass+1)); echo "ok build $pkg"
   else fail=$((fail+1)); echo "FAIL build $pkg"; fi
 done
@@ -52,6 +52,7 @@ check "depth4 check (wayland clipboard/text-input/scale headless)" 42 examples/w
 check "depth5+6 shaping corpus (GSUB/GPOS/bidi vs HarfBuzz oracle)" 42 examples/shaping/shaping --check
 check "depth6 shaped el_text declarative view" 42 examples/shaped_view/shaped_view --check
 check "depth9 headless focus/timer (repeat/cancel/one-shot/runtime)" 42 env -u DISPLAY -u WAYLAND_DISPLAY examples/focus_timer/focus_timer --check
+check "depth10 headless dnd/primary honest zeros" 42 env -u DISPLAY -u WAYLAND_DISPLAY examples/dnd_primary/dnd_primary --check
 # gpu_glx needs cc + Mesa libGL/libX11 at link time; gate it
 if [ -e /usr/lib/x86_64-linux-gnu/libGL.so.1 ]; then
   if build_pkg examples/gpu_glx; then pass=$((pass+1)); echo "ok build examples/gpu_glx"
@@ -104,6 +105,16 @@ check "wayland depth9 focus in/out/in (fake compositor)" 42 env XDG_RUNTIME_DIR=
 wl9_srv=0; wait $WL9_PID 2>/dev/null || wl9_srv=$?
 if [ "$wl9_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland depth9 server exit 42 (focus)"
 else fail=$((fail+1)); echo "FAIL fake wayland depth9 server exit=$wl9_srv want=42"; cat "$TMP/wl_focus.log"; fi
+# fake Wayland compositor, depth10: primary selection
+# get+set (Bangla), scripted drag enter/motion/drop with
+# text + uri-list, outgoing start_drag payload readback
+tests/fake_wayland/fake_wayland "$TMP/wl/wayland-depth10" depth10 >"$TMP/wl_d10.log" 2>&1 &
+WL10_PID=$!
+i=0; while [ ! -S "$TMP/wl/wayland-depth10" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+check "wayland depth10 dnd/primary (fake compositor)" 42 env XDG_RUNTIME_DIR="$TMP/wl" WAYLAND_DISPLAY=wayland-depth10 timeout 15 examples/dnd_primary/dnd_primary --wayland
+wl10_srv=0; wait $WL10_PID 2>/dev/null || wl10_srv=$?
+if [ "$wl10_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland depth10 server exit 42 (accept/finish/drag/primary)"
+else fail=$((fail+1)); echo "FAIL fake wayland depth10 server exit=$wl10_srv want=42"; cat "$TMP/wl_d10.log"; fi
 if command -v Xvfb >/dev/null 2>&1; then
   Xvfb :97 -screen 0 1280x800x24 >"$TMP/xvfb.log" 2>&1 &
   XVFB_PID=$!
@@ -147,6 +158,14 @@ if command -v Xvfb >/dev/null 2>&1; then
   ft_rc=0; wait $FT_PID 2>/dev/null || ft_rc=$?
   if [ "$ft_rc" = 42 ]; then pass=$((pass+1)); echo "ok X11 depth9 focus in/out + timer (Xvfb)"
   else fail=$((fail+1)); echo "FAIL X11 depth9 focus rc=$ft_rc want=42"; cat "$TMP/ft_x11.log"; fi
+  # X11 PRIMARY selection across two processes (depth10)
+  env -u WAYLAND_DISPLAY DISPLAY=:97 timeout 15 examples/dnd_primary/dnd_primary --primary-serve >"$TMP/prim_serve.log" 2>&1 &
+  PRIM_PID=$!
+  i=0; while ! grep -q "primary serving" "$TMP/prim_serve.log" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+  check "X11 PRIMARY selection inter-process" 42 env -u WAYLAND_DISPLAY DISPLAY=:97 timeout 15 examples/dnd_primary/dnd_primary --primary-get
+  prim_srv=0; wait $PRIM_PID 2>/dev/null || prim_srv=$?
+  if [ "$prim_srv" = 42 ]; then pass=$((pass+1)); echo "ok X11 PRIMARY server exit 42"
+  else fail=$((fail+1)); echo "FAIL X11 PRIMARY server exit=$prim_srv want=42"; cat "$TMP/prim_serve.log"; fi
   kill $XVFB_PID 2>/dev/null || true
 else
   echo "skip X11 window tests (no Xvfb)"
@@ -177,6 +196,6 @@ if "$PIRBABA" build --target macos "$TMP/cocoa_parity.prr" "$TMP/cocoa_parity.ma
 else fail=$((fail+1)); echo "FAIL build cocoa parity"; cat "$TMP/out"; fi
 check "cocoa parity + event translation host-stub" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_parity.macho" 42
 check "platform fn budget headroom (62/512 each)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('src/platform/win32.prr','src/platform/cocoa.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
-check "event kinds 11/12 trilingual consts" 0 grep -q "GUI_EV_TIMER: i64 = 12" src/lib.prr
+check "event kinds 11-16 trilingual consts" 0 grep -q "GUI_EV_DRAG_DROP: i64 = 16" src/lib.prr
 echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

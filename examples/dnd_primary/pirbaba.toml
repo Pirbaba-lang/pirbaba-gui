@@ -1,0 +1,8 @@
+[package]
+name = "dnd_primary"
+version = "0.1.0"
+entry = "main.prr"
+output = "dnd_primary"
+
+[dependencies]
+gui = { path = "../.." }

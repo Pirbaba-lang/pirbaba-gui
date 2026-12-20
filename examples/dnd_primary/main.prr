@@ -1,0 +1,201 @@
+use std;
+use gui;
+// Depth10 example: Wayland drag-and-drop + primary selection.
+//   --check    headless asserts (event kinds, honest zeros
+//              with no compositor), exit 42
+//   --wayland  full sequence against a compositor (the fake
+//              compositor fixture in tests, depth10 mode):
+//              primary get (compositor text) + set (own
+//              Bangla), scripted drag enter/motion/drop with
+//              Bangla text + uri-list files, outgoing
+//              start_drag served to the compositor; exit 42
+//              only if every check passed (mask printed).
+fn str_eq(s: &String, want: &str) -> i64 {
+  if string_len(s) != want.len() { return 0; }
+  let mut i: i64 = 0;
+  while i < want.len() {
+    let mut b: i64 = 0;
+    unsafe { b = load8(str_ptr(want), i); }
+    if string_byte_at(s, i) != b { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+fn check() -> i64 {
+  if GUI_EV_DRAG_ENTER != 13 { return 10; }
+  if GUI_EV_DRAG_MOTION != 14 { return 11; }
+  if GUI_EV_DRAG_LEAVE != 15 { return 12; }
+  if GUI_EV_DRAG_DROP != 16 { return 13; }
+  let mut win: Window = window_open("depth10 check", 64, 64);
+  if window_is_open(&win) == false {
+    if window_primary_available(&win) != 0 { return 14; }
+    if window_primary_set(&win, "x") != 0 { return 15; }
+    if window_drag_start(&win, "x") != 0 { return 16; }
+    if window_drag_state(&win) != 0 { return 17; }
+    let mut out: String = string_new();
+    let oi: i64 = string_init(&mut out);
+    if window_drop_text(&mut win, &mut out) != 0 { return 18; }
+    if window_drop_files_count(&mut win) != 0 { return 19; }
+    let mut prim: String = string_new();
+    let pi: i64 = string_init(&mut prim);
+    if window_primary_get(&mut win, &mut prim) != 0 {
+      return 20;
+    }
+  }
+  if window_is_open(&win) {
+    let closed: i64 = window_close(&mut win);
+  }
+  println("depth10 check ok");
+  return 42;
+}
+fn wayland_mode() -> i64 {
+  let mut win: Window = window_open("Pirbaba GUI depth10", 320, 200);
+  if window_is_open(&win) == false {
+    eprintln("no window backend");
+    return 4;
+  }
+  if window_backend(&win) != GUI_BACKEND_WAYLAND {
+    eprintln("not wayland backend");
+    return 5;
+  }
+  let mut mask: i64 = 0;
+  if window_primary_available(&win) == 1 { mask = mask + 1; }
+  // primary get: compositor-offered primary selection
+  let mut prim: String = string_new();
+  let pi: i64 = string_init(&mut prim);
+  let got_prim: i64 = window_primary_get(&mut win, &mut prim);
+  print("primary get bytes="); println_i64(got_prim);
+  if str_eq(&prim, "কম্পোজিটর-প্রাথমিক-42") == 1 {
+    mask = mask + 2;
+  }
+  // primary set: own Bangla text; compositor reads it back
+  // through primary source send while we poll below, then
+  // injects pointer press + drag enter/motion/drop.
+  let set_n: i64 = window_primary_set(&win,
+    "পিরবাবা-প্রাথমিক-42");
+  print("primary set bytes="); println_i64(set_n);
+  if set_n > 0 { mask = mask + 4; }
+  let mut rt: ViewRuntime = runtime_new();
+  let mut root: El = el_text("drop here");
+  let mut saw_press: i64 = 0;
+  let mut saw_enter: i64 = 0;
+  let mut saw_motion: i64 = 0;
+  let mut saw_drop: i64 = 0;
+  let mut polls: i64 = 0;
+  while polls < 100 {
+    if saw_drop == 1 { polls = 100; }
+    else {
+      let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0,
+        key: 0, button: 0, w: 0, h: 0 };
+      let got: i64 = window_poll(&mut win, 100, &mut ev);
+      if got == 1 {
+        print("ev kind="); print_i64(ev.kind);
+        print(" x="); print_i64(ev.x);
+        print(" y="); println_i64(ev.y);
+        let handled: i64 = runtime_event(&mut rt, &root, &ev);
+        if ev.kind == GUI_EV_MOUSE_DOWN { saw_press = 1; }
+        if ev.kind == GUI_EV_DRAG_ENTER {
+          if ev.x == 60 { if ev.y == 40 { saw_enter = 1; } }
+        }
+        if ev.kind == GUI_EV_DRAG_MOTION {
+          if ev.x == 80 { if ev.y == 55 { saw_motion = 1; } }
+        }
+        if ev.kind == GUI_EV_DRAG_DROP {
+          if ev.x == 80 { if ev.y == 55 { saw_drop = 1; } }
+        }
+      }
+      polls = polls + 1;
+    }
+  }
+  if saw_press == 1 { mask = mask + 8; }
+  if saw_enter == 1 { mask = mask + 16; }
+  if saw_motion == 1 { mask = mask + 32; }
+  if saw_drop == 1 { mask = mask + 64; }
+  if runtime_os_drop_count(&rt) == 1 { mask = mask + 128; }
+  // drop payload was received before the drop event returned
+  let mut drop: String = string_new();
+  let di: i64 = string_init(&mut drop);
+  let drop_n: i64 = window_drop_text(&mut win, &mut drop);
+  print("drop text bytes="); println_i64(drop_n);
+  if str_eq(&drop, "ফেলা-বাংলা-42") == 1 { mask = mask + 256; }
+  let mut mime: String = string_new();
+  let mi: i64 = string_init(&mut mime);
+  let mime_n: i64 = window_drop_mime(&win, &mut mime);
+  if str_eq(&mime, "text/plain;charset=utf-8") == 1 {
+    mask = mask + 512;
+  }
+  let files: i64 = window_drop_files_count(&mut win);
+  print("drop files="); println_i64(files);
+  if files == 2 { mask = mask + 1024; }
+  let mut f0: String = string_new();
+  let f0i: i64 = string_init(&mut f0);
+  let f0n: i64 = window_drop_file_at(&mut win, 0, &mut f0);
+  print("file0 bytes="); println_i64(f0n);
+  if str_eq(&f0, "/tmp/বাংলা.txt") == 1 { mask = mask + 2048; }
+  let mut f1: String = string_new();
+  let f1i: i64 = string_init(&mut f1);
+  let f1n: i64 = window_drop_file_at(&mut win, 1, &mut f1);
+  if str_eq(&f1, "/home/user/second file.txt") == 1 {
+    mask = mask + 4096;
+  }
+  // outgoing drag: compositor reads the payload through
+  // data_source.send, then dnd_drop_performed/dnd_finished
+  let drag_rc: i64 = window_drag_start(&win, "টানা-লেখা-42");
+  print("drag start="); println_i64(drag_rc);
+  if drag_rc == 1 { mask = mask + 8192; }
+  polls = 0;
+  while polls < 100 {
+    if window_drag_state(&win) == 2 { polls = 100; }
+    else {
+      let mut ev2: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0,
+        key: 0, button: 0, w: 0, h: 0 };
+      let got2: i64 = window_poll(&mut win, 100, &mut ev2);
+      polls = polls + 1;
+    }
+  }
+  print("drag state="); println_i64(window_drag_state(&win));
+  if window_drag_state(&win) == 2 { mask = mask + 16384; }
+  print("depth10 mask="); println_i64(mask);
+  let closed: i64 = window_close(&mut win);
+  if mask != 32767 { return 7; }
+  return 42;
+}
+fn primary_serve() -> i64 {
+  // X11 PRIMARY owner for the inter-process test
+  let mut win: Window = window_open("depth10 primary", 64, 64);
+  if window_is_open(&win) == false { return 4; }
+  if window_primary_available(&win) != 1 { return 5; }
+  let n: i64 = window_primary_set(&win, "pirbaba-primary-42");
+  if n <= 0 { return 6; }
+  println("primary serving");
+  let mut rounds: i64 = 0;
+  while rounds < 100 {
+    let served: i64 = window_clipboard_pump(&mut win);
+    rounds = rounds + 1;
+  }
+  let closed: i64 = window_close(&mut win);
+  return 42;
+}
+fn primary_get_mode() -> i64 {
+  let mut win: Window = window_open("depth10 primary get",
+    64, 64);
+  if window_is_open(&win) == false { return 4; }
+  let mut out: String = string_new();
+  let oi: i64 = string_init(&mut out);
+  let n: i64 = window_primary_get(&mut win, &mut out);
+  print("primary get bytes="); println_i64(n);
+  let closed: i64 = window_close(&mut win);
+  if str_eq(&out, "pirbaba-primary-42") == 1 { return 42; }
+  return 7;
+}
+fn main() -> i64 {
+  if args_count() > 1 {
+    if arg_eq(1, "--check") { return check(); }
+    if arg_eq(1, "--wayland") { return wayland_mode(); }
+    if arg_eq(1, "--primary-serve") { return primary_serve(); }
+    if arg_eq(1, "--primary-get") {
+      return primary_get_mode();
+    }
+  }
+  return check();
+}

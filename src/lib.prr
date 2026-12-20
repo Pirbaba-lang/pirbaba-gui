@@ -13,6 +13,10 @@ const GUI_EV_TEXT_PREEDIT: i64 = 9;
 const GUI_EV_TEXT_COMMIT: i64 = 10;
 const GUI_EV_FOCUS: i64 = 11;
 const GUI_EV_TIMER: i64 = 12;
+const GUI_EV_DRAG_ENTER: i64 = 13;
+const GUI_EV_DRAG_MOTION: i64 = 14;
+const GUI_EV_DRAG_LEAVE: i64 = 15;
+const GUI_EV_DRAG_DROP: i64 = 16;
 const EL_BOX: i64 = 0;
 const EL_TEXT: i64 = 1;
 const EL_BUTTON: i64 = 2;
@@ -85,6 +89,10 @@ const GUI_BACKEND_MACOS: i64 = 4;
 স্থির ঘটনা_লেখা_পাকা: সংখ্যা = ১০;
 স্থির ঘটনা_মনোযোগ: সংখ্যা = ১১;
 স্থির ঘটনা_সময়: সংখ্যা = ১২;
+স্থির ঘটনা_টানা_ঢোকা: সংখ্যা = ১৩;
+স্থির ঘটনা_টানা_নড়া: সংখ্যা = ১৪;
+স্থির ঘটনা_টানা_ছাড়া: সংখ্যা = ১৫;
+স্থির ঘটনা_টানা_ফেলা: সংখ্যা = ১৬;
 স্থির ধরন_মেনু: সংখ্যা = ১৯;
 স্থির ধরন_মেনু_জিনিস: সংখ্যা = ২০;
 স্থির ধরন_সংলাপ: সংখ্যা = ২১;
@@ -134,6 +142,10 @@ sthir GHOTONA_LEKHA_AGAM: songkhya = 9;
 sthir GHOTONA_LEKHA_PAKA: songkhya = 10;
 sthir GHOTONA_MONOJOG: songkhya = 11;
 sthir GHOTONA_SOMOY: songkhya = 12;
+sthir GHOTONA_TANA_DHOKA: songkhya = 13;
+sthir GHOTONA_TANA_NORA: songkhya = 14;
+sthir GHOTONA_TANA_CHHARA: songkhya = 15;
+sthir GHOTONA_TANA_PHELA: songkhya = 16;
 sthir dhoron_menu: songkhya = 19;
 sthir dhoron_menu_jinish: songkhya = 20;
 sthir dhoron_songlap: songkhya = 21;
@@ -179,7 +191,12 @@ sthir pechhon_macos: songkhya = 4;
 // Depth4: Wayland clipboard (wl_data_device selection),
 // text-input-v3 IME (preedit/commit events), fractional
 // scaling (wp_fractional_scale + wp_viewport, wl_output
-// integer fallback). No DnD, no primary selection yet.
+// integer fallback).
+// Depth10: Wayland drag-and-drop (wl_data_device enter/
+// motion/leave/drop + start_drag source, copy action) and
+// primary selection (zwp_primary_selection_v1; X11 PRIMARY
+// parity). GUI_EV_DRAG_* x/y = surface coords, key = mime
+// mask (1 utf-8 text, 2 text/plain, 4 other, 8 uri-list).
 // Depth9: Linux focus + timer parity with Win32/Cocoa.
 // GUI_EV_FOCUS button 1 = gained, 0 = lost; GUI_EV_TIMER
 // key = 1. X11 FocusChangeMask + GetInputFocus initial
@@ -1543,7 +1560,7 @@ fn gui_next_rid(rec: i64) -> i64 {
 }
 // ---- depth9: Linux focus + timer parity ----
 // Common Window rec slots (X11 and Wayland records are both
-// 128 slots): 96 timer deadline ms 97 timer interval ms
+// 160 slots): 96 timer deadline ms 97 timer interval ms
 // 98 timer repeat 99 focus state (0 unknown, 1 in, 2 out)
 // 100 xdg activated (-1 unknown on Wayland, else 0/1)
 // 101 lifecycle (0 headless/failed open, 1 open, 2 closed)
@@ -1789,7 +1806,7 @@ fn gui_intern_atom(fd: i64, name: &str) -> i64 {
   return atom;
 }
 fn gui_x11_window_open(title: &str, w: i64, h: i64) -> Window {
-  let rec: i64 = gui_rec(128);
+  let rec: i64 = gui_rec(160);
   let sback: i64 = gui_set(rec, 23, GUI_BACKEND_X11);
   let s0: i64 = gui_set(rec, 0, 0 - 1);
   let squeue: i64 = gui_set(rec, 108, gui_rec(64 * 7));
@@ -2180,7 +2197,12 @@ fn gui_x11_parse_packet(win: &Window, buf: i64,
     let served: i64 = gui_x11_serve_selection(win, buf);
   }
   else if code == 29 {
-    let s29: i64 = gui_set(win.st, 22, 0);
+    // SelectionClear: selection atom at +12 (PRIMARY = 1)
+    if gui_get32(buf, 12) == 1 {
+      let s29p: i64 = gui_set(win.st, 111, 0);
+    } else {
+      let s29: i64 = gui_set(win.st, 22, 0);
+    }
   }
   if ev.kind == GUI_EV_NONE { return 0; }
   return 1;
@@ -4458,7 +4480,53 @@ fn runtime_event(rt: &mut ViewRuntime, root: &El,
     let s32: i64 = gui_set(rt.st, 32, window_now_ms());
     return GUI_EV_TIMER;
   }
+  // Depth10 OS drag (Wayland DnD): runtime slots 34 state
+  // (0 none 1 over 2 dropped) 35 x 36 y 37 drop count.
+  // Element drop callback is the getter pattern: on
+  // GUI_EV_DRAG_DROP read window_drop_text/files (the drop
+  // payload is received before the event is delivered).
+  if ev.kind == GUI_EV_DRAG_ENTER {
+    let d34: i64 = gui_set(rt.st, 34, 1);
+    let d35: i64 = gui_set(rt.st, 35, ev.x);
+    let d36: i64 = gui_set(rt.st, 36, ev.y);
+    return GUI_EV_DRAG_ENTER;
+  }
+  if ev.kind == GUI_EV_DRAG_MOTION {
+    let d34m: i64 = gui_set(rt.st, 34, 1);
+    let d35m: i64 = gui_set(rt.st, 35, ev.x);
+    let d36m: i64 = gui_set(rt.st, 36, ev.y);
+    return GUI_EV_DRAG_MOTION;
+  }
+  if ev.kind == GUI_EV_DRAG_LEAVE {
+    if gui_get(rt.st, 34) == 1 {
+      let d34l: i64 = gui_set(rt.st, 34, 0);
+    }
+    return GUI_EV_DRAG_LEAVE;
+  }
+  if ev.kind == GUI_EV_DRAG_DROP {
+    let d34d: i64 = gui_set(rt.st, 34, 2);
+    let d35d: i64 = gui_set(rt.st, 35, ev.x);
+    let d36d: i64 = gui_set(rt.st, 36, ev.y);
+    let d37: i64 = gui_set(rt.st, 37, gui_get(rt.st, 37) + 1);
+    return GUI_EV_DRAG_DROP;
+  }
   return 0;
+}
+fn runtime_os_drag_state(rt: &ViewRuntime) -> i64 {
+  if rt.st == 0 { return 0; }
+  return gui_get(rt.st, 34);
+}
+fn runtime_os_drag_x(rt: &ViewRuntime) -> i64 {
+  if rt.st == 0 { return 0; }
+  return gui_get(rt.st, 35);
+}
+fn runtime_os_drag_y(rt: &ViewRuntime) -> i64 {
+  if rt.st == 0 { return 0; }
+  return gui_get(rt.st, 36);
+}
+fn runtime_os_drop_count(rt: &ViewRuntime) -> i64 {
+  if rt.st == 0 { return 0; }
+  return gui_get(rt.st, 37);
 }
 // 1 when the OS window is known focused (distinct from
 // element focus: runtime_focused_action).
@@ -5162,6 +5230,25 @@ fn clipboard_has() -> i64 {
 }
 fn clipboard_len() -> i64 {
   unsafe { return GUI_CLIP_LEN; }
+}
+// Depth10 X11 PRIMARY store (separate from CLIPBOARD).
+static mut GUI_PRIMARY_PTR: i64 = 0;
+static mut GUI_PRIMARY_LEN: i64 = 0;
+fn gui_primary_set_bytes(ptr: i64, len: i64) -> i64 {
+  unsafe {
+    if GUI_PRIMARY_PTR != 0 {
+      let fr: i64 = std_free(GUI_PRIMARY_PTR);
+    }
+    GUI_PRIMARY_PTR = std_alloc(len + 8);
+    let mut i: i64 = 0;
+    while i < len {
+      store8(GUI_PRIMARY_PTR, i, load8(ptr, i));
+      i = i + 1;
+    }
+    store8(GUI_PRIMARY_PTR, len, 0);
+    GUI_PRIMARY_LEN = len;
+    return len;
+  }
 }
 fn gui_focused_rec(rt: &mut ViewRuntime, root: &El) -> i64 {
   let out: i64 = gui_rec(1024);
@@ -6199,8 +6286,14 @@ fn gui_x11_serve_selection(win: &Window, ev: i64) -> i64 {
     let cb2: i64 = gui_set(cargs2, 2, target);
     let cb3: i64 = gui_set(cargs2, 3, 8);
     unsafe {
-      let cb4: i64 = gui_set(cargs2, 4, GUI_CLIP_PTR);
-      let cb5: i64 = gui_set(cargs2, 5, GUI_CLIP_LEN);
+      // PRIMARY atom = 1 serves the primary store (depth10)
+      if selection == 1 {
+        let cb4: i64 = gui_set(cargs2, 4, GUI_PRIMARY_PTR);
+        let cb5: i64 = gui_set(cargs2, 5, GUI_PRIMARY_LEN);
+      } else {
+        let cb6: i64 = gui_set(cargs2, 4, GUI_CLIP_PTR);
+        let cb7: i64 = gui_set(cargs2, 5, GUI_CLIP_LEN);
+      }
     }
     let wr2: i64 = gui_x11_change_property(fd, cargs2);
     let fcargs2: i64 = std_free(cargs2);
@@ -6235,6 +6328,9 @@ fn gui_x11_serve_selection(win: &Window, ev: i64) -> i64 {
 decl fn gui_wl_clipboard_set(win: &Window, text: &str) -> i64;
 decl fn gui_wl_clipboard_pump(win: &mut Window) -> i64;
 decl fn gui_wl_clipboard_get(win: &mut Window, out: &mut String) -> i64;
+decl fn gui_x11_primary_set(win: &Window, text: &str) -> i64;
+decl fn gui_x11_primary_get(win: &mut Window,
+    out: &mut String) -> i64;
 fn window_clipboard_set(win: &Window, text: &str) -> i64 {
   if window_is_open(win) == false { return 0; }
   if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
@@ -6280,7 +6376,11 @@ fn window_clipboard_pump(win: &mut Window) -> i64 {
   let mut served: i64 = 0;
   if code == 30 { served = gui_x11_serve_selection(win, buf); }
   if code == 29 {
-    let s: i64 = gui_set(win.st, 22, 0);
+    if gui_get32(buf, 12) == 1 {
+      let sp: i64 = gui_set(win.st, 111, 0);
+    } else {
+      let s: i64 = gui_set(win.st, 22, 0);
+    }
   }
   if code != 30 {
     if code != 29 {
@@ -6291,7 +6391,8 @@ fn window_clipboard_pump(win: &mut Window) -> i64 {
   let f3: i64 = std_free(buf);
   return served;
 }
-fn gui_x11_clipboard_get_once(win: &mut Window, out: &mut String) -> i64 {
+fn gui_x11_selection_get_once(win: &mut Window, out: &mut String,
+    selection_atom: i64) -> i64 {
   if window_is_open(win) == false { return 0; }
   if gui_get(win.st, 23) != GUI_BACKEND_X11 { return 0; }
   let fd: i64 = gui_get(win.st, 0);
@@ -6301,7 +6402,7 @@ fn gui_x11_clipboard_get_once(win: &mut Window, out: &mut String) -> i64 {
   o = gui_put8(buf, o, 0);
   o = gui_put16(buf, o, 6);
   o = gui_put32(buf, o, gui_get(win.st, 1));
-  o = gui_put32(buf, o, gui_get(win.st, 18));
+  o = gui_put32(buf, o, selection_atom);
   o = gui_put32(buf, o, gui_get(win.st, 19));
   o = gui_put32(buf, o, gui_get(win.st, 21));
   o = gui_put32(buf, o, 0);
@@ -6386,7 +6487,12 @@ fn gui_x11_clipboard_get_once(win: &mut Window, out: &mut String) -> i64 {
                         }
                         i = i + 1;
                       }
-                      let stored: i64 = gui_clip_set_bytes(data, nbytes);
+                      let mut stored: i64 = 0;
+                      if selection_atom == 1 {
+                        stored = gui_primary_set_bytes(data, nbytes);
+                      } else {
+                        stored = gui_clip_set_bytes(data, nbytes);
+                      }
                       let fdata: i64 = std_free(data);
                       result = nbytes;
                       if result == 0 { result = 0 - 1; }
@@ -6418,7 +6524,8 @@ fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
   // so the owner pump gets scheduled between attempts.
   let mut attempt: i64 = 0;
   while attempt < 10 {
-    let n: i64 = gui_x11_clipboard_get_once(win, out);
+    let n: i64 = gui_x11_selection_get_once(win, out,
+      gui_get(win.st, 18));
     if n > 0 { return n; }
     let ts: i64 = gui_rec(2);
     let ts1: i64 = gui_set(ts, 1, 20000000);
@@ -6430,6 +6537,39 @@ fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
   return 0;
 }
 
+// Depth10 X11 PRIMARY selection (atom 1, predefined).
+// Owner flag slot 111. XDND is explicitly out of scope.
+fn gui_x11_primary_set(win: &Window, text: &str) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) != GUI_BACKEND_X11 { return 0; }
+  unsafe {
+    let n: i64 = gui_primary_set_bytes(str_ptr(text),
+      text.len());
+  }
+  let fd: i64 = gui_get(win.st, 0);
+  let buf: i64 = std_alloc(32);
+  let mut o: i64 = 0;
+  o = gui_put8(buf, o, 22);
+  o = gui_put8(buf, o, 0);
+  o = gui_put16(buf, o, 4);
+  o = gui_put32(buf, o, gui_get(win.st, 1));
+  o = gui_put32(buf, o, 1);
+  o = gui_put32(buf, o, 0);
+  let wr: i64 = gui_write_all(fd, buf, o);
+  let fr: i64 = std_free(buf);
+  let s111: i64 = gui_set(win.st, 111, 1);
+  return text.len();
+}
+fn gui_x11_primary_get(win: &mut Window, out: &mut String) -> i64 {
+  let mut attempt: i64 = 0;
+  while attempt < 10 {
+    let n: i64 = gui_x11_selection_get_once(win, out, 1);
+    if n > 0 { return n; }
+    let slept: i64 = gui_sleep_ms(20);
+    attempt = attempt + 1;
+  }
+  return 0;
+}
 // ---- depth3: Wayland window backend + backend dispatch ----
 // Real wl_surface/xdg-shell/wl_shm client over the unix socket,
 // no libwayland, no FFI. Window rec slots 23..: 23 backend,
@@ -6719,6 +6859,7 @@ fn gui_wl_mime_bit(ptr: i64, len: i64) -> i64 {
   if gui_word_eq(ptr, 0, len, "text/plain;charset=utf-8") { return 1; }
   if gui_word_eq(ptr, 0, len, "UTF8_STRING") { return 1; }
   if gui_word_eq(ptr, 0, len, "text/plain") { return 2; }
+  if gui_word_eq(ptr, 0, len, "text/uri-list") { return 8; }
   return 4;
 }
 // Wayland string at buf+off: u32 length incl. NUL, bytes,
@@ -6734,16 +6875,23 @@ fn gui_wl_str_padded(buf: i64, off: i64) -> i64 {
   return 4 + ((slen + 3) / 4) * 4;
 }
 // wl_data_source events: target 0, send 1 (mime, fd
-// ancillary), cancelled 2. Serve send with the stored
-// clipboard text, whatever text mime was asked for.
+// ancillary), cancelled 2, dnd_drop_performed 3,
+// dnd_finished 4, action 5. Selection source serves the
+// clipboard slots, drag source the drag slots.
+decl fn gui_wl_drag_accept(rec: i64) -> i64;
+decl fn gui_wl_drop_receive(rec: i64) -> i64;
 fn gui_wl_source_event(rec: i64, obj: i64, opcode: i64) -> i64 {
   let fd: i64 = gui_get(rec, 0);
   if opcode == 1 {
     let wfd: i64 = gui_wl_fd_pop(rec);
     if wfd >= 0 {
-      if gui_get(rec, 68) > 0 {
-        let wr: i64 = gui_write_all(wfd, gui_get(rec, 67),
-          gui_get(rec, 68));
+      let mut ptr_slot: i64 = 67;
+      let mut len_slot: i64 = 68;
+      if obj == gui_get(rec, 117) { ptr_slot = 119; len_slot = 120; }
+      if obj == gui_get(rec, 131) { ptr_slot = 119; len_slot = 120; }
+      if gui_get(rec, len_slot) > 0 {
+        let wr: i64 = gui_write_all(wfd, gui_get(rec, ptr_slot),
+          gui_get(rec, len_slot));
       }
       let mut cl: i64 = 0;
       unsafe { cl = syscall(3, wfd, 0, 0); }
@@ -6758,6 +6906,66 @@ fn gui_wl_source_event(rec: i64, obj: i64, opcode: i64) -> i64 {
     }
     if obj == gui_get(rec, 89) {
       let b: i64 = gui_set(rec, 89, 0);
+    }
+    if obj == gui_get(rec, 117) {
+      let c: i64 = gui_set(rec, 117, 0);
+      let c2: i64 = gui_set(rec, 118, 3);
+    }
+    if obj == gui_get(rec, 131) {
+      let e: i64 = gui_set(rec, 131, 0);
+    }
+    return 1;
+  }
+  if opcode == 3 {
+    // dnd_drop_performed: target accepted the drop; the
+    // source stays alive until dnd_finished.
+    if obj == gui_get(rec, 117) {
+      let a3: i64 = gui_set(rec, 118, 1);
+    }
+    return 1;
+  }
+  if opcode == 4 {
+    // dnd_finished: destroy the drag source.
+    let d4: i64 = gui_wl_msg(fd, obj, 1, 0, 0);
+    if obj == gui_get(rec, 117) {
+      let a4: i64 = gui_set(rec, 117, 0);
+      let b4: i64 = gui_set(rec, 118, 2);
+    }
+    if obj == gui_get(rec, 131) {
+      let c4: i64 = gui_set(rec, 131, 0);
+    }
+    return 1;
+  }
+  if opcode == 5 {
+    // action: recorded by caller through slot 133 below
+    return 1;
+  }
+  return 1;
+}
+// zwp_primary_selection_source_v1 events: send 0 (mime, fd
+// ancillary), cancelled 1. Serves primary slots 115/116.
+fn gui_wl_primary_source_event(rec: i64, obj: i64,
+    opcode: i64) -> i64 {
+  let fd: i64 = gui_get(rec, 0);
+  if opcode == 0 {
+    let wfd: i64 = gui_wl_fd_pop(rec);
+    if wfd >= 0 {
+      if gui_get(rec, 116) > 0 {
+        let wr: i64 = gui_write_all(wfd, gui_get(rec, 115),
+          gui_get(rec, 116));
+      }
+      let mut cl: i64 = 0;
+      unsafe { cl = syscall(3, wfd, 0, 0); }
+    }
+    return 1;
+  }
+  if opcode == 1 {
+    let d: i64 = gui_wl_msg(fd, obj, 1, 0, 0);
+    if obj == gui_get(rec, 110) {
+      let a: i64 = gui_set(rec, 110, 0);
+    }
+    if obj == gui_get(rec, 130) {
+      let b: i64 = gui_set(rec, 130, 0);
     }
     return 1;
   }
@@ -6814,6 +7022,10 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
         if gui_word_eq(buf + pos + 16, 0, slen - 1,
             "wl_output") {
           if gui_get(scratch, 16) < 0 { idx = 8; }
+        }
+        if gui_word_eq(buf + pos + 16, 0, slen - 1,
+            "zwp_primary_selection_device_manager_v1") {
+          idx = 9;
         }
         if idx >= 0 {
           let a: i64 = gui_set(scratch, idx * 2, name);
@@ -6921,6 +7133,10 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
       let ss3: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
       let button: i64 = gui_get32(buf, pos + 16);
       let state: i64 = gui_get32(buf, pos + 20);
+      if state == 1 {
+        // implicit-grab serial for start_drag (depth10)
+        let sp: i64 = gui_set(rec, 125, gui_get32(buf, pos + 8));
+      }
       let mut btn: i64 = 1;
       if button == 273 { btn = 3; }
       if button == 274 { btn = 2; }
@@ -6985,10 +7201,55 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
       let b: i64 = gui_set(rec, 75, 0);
     }
     if opcode == 1 {
-      // drag enter: serial, surface, x, y, offer (DnD not
-      // consumed yet; offer tracked so its mimes parse)
-      let a1: i64 = gui_set(rec, 76, gui_get32(buf, pos + 24));
-      let b1: i64 = gui_set(rec, 77, gui_get(rec, 75));
+      // drag enter: serial, surface, x, y, offer
+      let offer1: i64 = gui_get32(buf, pos + 24);
+      let a1: i64 = gui_set(rec, 76, offer1);
+      if offer1 == gui_get(rec, 74) {
+        let b1: i64 = gui_set(rec, 77, gui_get(rec, 75));
+      }
+      let s124: i64 = gui_set(rec, 124, gui_get32(buf, pos + 8));
+      let s58: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
+      let dx: i64 = gui_wl_fixed(gui_get32(buf, pos + 16));
+      let dy: i64 = gui_wl_fixed(gui_get32(buf, pos + 20));
+      let s126: i64 = gui_set(rec, 126, dx);
+      let s127: i64 = gui_set(rec, 127, dy);
+      let s132: i64 = gui_set(rec, 132, 0);
+      let acc: i64 = gui_wl_drag_accept(rec);
+      let q1: i64 = gui_wl_push_ev(rec, GUI_EV_DRAG_ENTER,
+        dx, dy, gui_get(rec, 77), gui_get(rec, 123));
+    }
+    if opcode == 2 {
+      // drag leave (also sent after a drop on some
+      // compositors; a pending drop keeps its offer)
+      let q2: i64 = gui_wl_push_ev(rec, GUI_EV_DRAG_LEAVE,
+        gui_get(rec, 126), gui_get(rec, 127),
+        gui_get(rec, 77), gui_get(rec, 123));
+      if gui_get(rec, 132) != 1 {
+        if gui_get(rec, 76) != 0 {
+          let des: i64 = gui_wl_msg(fd, gui_get(rec, 76),
+            2, 0, 0);
+          let c76: i64 = gui_set(rec, 76, 0);
+          let c77: i64 = gui_set(rec, 77, 0);
+        }
+      }
+    }
+    if opcode == 3 {
+      // drag motion: time, x, y
+      let mx: i64 = gui_wl_fixed(gui_get32(buf, pos + 12));
+      let my: i64 = gui_wl_fixed(gui_get32(buf, pos + 16));
+      let s126m: i64 = gui_set(rec, 126, mx);
+      let s127m: i64 = gui_set(rec, 127, my);
+      let accm: i64 = gui_wl_drag_accept(rec);
+      let q3: i64 = gui_wl_push_ev(rec, GUI_EV_DRAG_MOTION,
+        mx, my, gui_get(rec, 77), gui_get(rec, 123));
+    }
+    if opcode == 4 {
+      // drop: receive happens when the event is delivered
+      // (gui_wayland_poll), not inside dispatch parsing.
+      let s132d: i64 = gui_set(rec, 132, 1);
+      let q4: i64 = gui_wl_push_ev(rec, GUI_EV_DRAG_DROP,
+        gui_get(rec, 126), gui_get(rec, 127),
+        gui_get(rec, 77), gui_get(rec, 123));
     }
     if opcode == 5 {
       let offer: i64 = gui_get32(buf, pos + 8);
@@ -7003,6 +7264,27 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
     return 1;
   }
   if obj != 0 {
+    if obj == gui_get(rec, 109) {
+      // zwp_primary_selection_device_v1: data_offer 0,
+      // selection 1
+      if opcode == 0 {
+        let pa: i64 = gui_set(rec, 113, gui_get32(buf, pos + 8));
+        let pb: i64 = gui_set(rec, 114, 0);
+      }
+      if opcode == 1 {
+        let poffer: i64 = gui_get32(buf, pos + 8);
+        let pc: i64 = gui_set(rec, 111, poffer);
+        if poffer == 0 {
+          let pd: i64 = gui_set(rec, 112, 0);
+        }
+        if poffer == gui_get(rec, 113) {
+          let pe: i64 = gui_set(rec, 112, gui_get(rec, 114));
+        }
+      }
+      return 1;
+    }
+  }
+  if obj != 0 {
     if obj == gui_get(rec, 74) {
       if opcode == 0 {
         // wl_data_offer.offer(mime)
@@ -7014,6 +7296,26 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
         if obj == gui_get(rec, 56) {
           let b: i64 = gui_set(rec, 57, gui_get(rec, 75));
         }
+        if obj == gui_get(rec, 76) {
+          let b2: i64 = gui_set(rec, 77, gui_get(rec, 75));
+        }
+      }
+      if opcode == 2 {
+        // wl_data_offer.action(dnd_action)
+        let sa: i64 = gui_set(rec, 133, gui_get32(buf, pos + 8));
+      }
+      return 1;
+    }
+    if obj == gui_get(rec, 76) {
+      if opcode == 0 {
+        let bit3: i64 = gui_wl_mime_bit(buf + pos + 12,
+          gui_wl_str_len(buf, pos + 8));
+        if gui_get(rec, 77) % (bit3 * 2) < bit3 {
+          let a3: i64 = gui_set(rec, 77, gui_get(rec, 77) + bit3);
+        }
+      }
+      if opcode == 2 {
+        let sa3: i64 = gui_set(rec, 133, gui_get32(buf, pos + 8));
       }
       return 1;
     }
@@ -7027,6 +7329,32 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
       }
       return 1;
     }
+    if obj == gui_get(rec, 113) {
+      if opcode == 0 {
+        // zwp_primary_selection_offer_v1.offer(mime)
+        let pbit: i64 = gui_wl_mime_bit(buf + pos + 12,
+          gui_wl_str_len(buf, pos + 8));
+        if gui_get(rec, 114) % (pbit * 2) < pbit {
+          let pa2: i64 = gui_set(rec, 114,
+            gui_get(rec, 114) + pbit);
+        }
+        if obj == gui_get(rec, 111) {
+          let pb2: i64 = gui_set(rec, 112, gui_get(rec, 114));
+        }
+      }
+      return 1;
+    }
+    if obj == gui_get(rec, 111) {
+      if opcode == 0 {
+        let pbit2: i64 = gui_wl_mime_bit(buf + pos + 12,
+          gui_wl_str_len(buf, pos + 8));
+        if gui_get(rec, 112) % (pbit2 * 2) < pbit2 {
+          let pa3: i64 = gui_set(rec, 112,
+            gui_get(rec, 112) + pbit2);
+        }
+      }
+      return 1;
+    }
   }
   if obj != 0 {
     if obj == gui_get(rec, 55) {
@@ -7035,6 +7363,25 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
     }
     if obj == gui_get(rec, 89) {
       let r2: i64 = gui_wl_source_event(rec, obj, opcode);
+      return 1;
+    }
+    if obj == gui_get(rec, 117) {
+      if opcode == 5 {
+        let sa5: i64 = gui_set(rec, 133, gui_get32(buf, pos + 8));
+      }
+      let r3: i64 = gui_wl_source_event(rec, obj, opcode);
+      return 1;
+    }
+    if obj == gui_get(rec, 131) {
+      let r4: i64 = gui_wl_source_event(rec, obj, opcode);
+      return 1;
+    }
+    if obj == gui_get(rec, 110) {
+      let r5: i64 = gui_wl_primary_source_event(rec, obj, opcode);
+      return 1;
+    }
+    if obj == gui_get(rec, 130) {
+      let r6: i64 = gui_wl_primary_source_event(rec, obj, opcode);
       return 1;
     }
   }
@@ -7151,7 +7498,11 @@ fn gui_wl_read(rec: i64, timeout_ms: i64) -> i64 {
   if clen >= 20 {
     let ctype: i64 = gui_get32(control, 12);
     if ctype == 1 {
-      let nfds: i64 = (clen - 16) / 4;
+      // fd count from cmsg_len, not controllen: the latter
+      // is CMSG_SPACE (aligned), whose padding slot would
+      // queue a bogus fd 0 behind every real fd (depth10).
+      let cmsg_len: i64 = gui_get32(control, 0);
+      let nfds: i64 = (cmsg_len - 16) / 4;
       let mut i: i64 = 0;
       while i < nfds {
         let rfd: i64 = gui_get32(control, 16 + i * 4);
@@ -7231,7 +7582,7 @@ fn gui_wl_bind_global(rec: i64, scratch: i64, idx: i64,
   return id;
 }
 fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
-  let rec: i64 = gui_rec(128);
+  let rec: i64 = gui_rec(160);
   let s0: i64 = gui_set(rec, 0, 0 - 1);
   let sb: i64 = gui_set(rec, 23, GUI_BACKEND_WAYLAND);
   let fd: i64 = gui_wl_connect();
@@ -7245,9 +7596,9 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
   let sreg: i64 = gui_set(rec, 43, 2);
   let sscale: i64 = gui_set(rec, 65, 1000);
   let sact: i64 = gui_set(rec, 100, 0 - 1);
-  let scratch: i64 = gui_rec(18);
+  let scratch: i64 = gui_rec(20);
   let mut si: i64 = 0;
-  while si < 18 { let ss: i64 = gui_set(scratch, si, 0 - 1); si = si + 1; }
+  while si < 20 { let ss: i64 = gui_set(scratch, si, 0 - 1); si = si + 1; }
   let sscr: i64 = gui_set(rec, 51, scratch);
   // get_registry(2) + sync(3)
   let req: i64 = std_alloc(64);
@@ -7365,6 +7716,22 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
   let output: i64 = gui_wl_bind_global(rec, scratch, 8,
     "wl_output", 4);
   let s64: i64 = gui_set(rec, 64, output);
+  // depth10 primary selection, optional global
+  let prim_mgr: i64 = gui_wl_bind_global(rec, scratch, 9,
+    "zwp_primary_selection_device_manager_v1", 1);
+  let s108: i64 = gui_set(rec, 108, prim_mgr);
+  if prim_mgr != 0 {
+    if gui_get(rec, 30) != 0 {
+      let prim_dev: i64 = gui_wl_next_id(rec);
+      let pargs: i64 = gui_rec(2);
+      let pa0: i64 = gui_set(pargs, 0, prim_dev);
+      let pa1: i64 = gui_set(pargs, 1, gui_get(rec, 30));
+      // manager.get_device = opcode 1
+      let pm: i64 = gui_wl_msg(fd, prim_mgr, 1, pargs, 2);
+      let s109: i64 = gui_set(rec, 109, prim_dev);
+      let fpargs: i64 = std_free(pargs);
+    }
+  }
   let fbind: i64 = std_free(bind_args);
   let fscratch: i64 = std_free(scratch);
   // surface, xdg_surface, toplevel, title, app_id, commit
@@ -7553,7 +7920,12 @@ fn gui_wayland_present(win: &Window, cv: &Canvas) -> i64 {
 fn gui_wayland_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
   let rec: i64 = win.st;
   ev.kind = GUI_EV_NONE;
-  if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
+  if gui_wl_queue_pop(rec, ev) == 1 {
+    if ev.kind == GUI_EV_DRAG_DROP {
+      let dr: i64 = gui_wl_drop_receive(rec);
+    }
+    return 1;
+  }
   let mut caller_deadline: i64 = 0 - 1;
   if timeout_ms >= 0 { caller_deadline = window_now_ms() + timeout_ms; }
   let mut running: i64 = 1;
@@ -7571,7 +7943,12 @@ fn gui_wayland_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64
       ev.h = gui_get(rec, 8);
       return 1;
     }
-    if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
+    if gui_wl_queue_pop(rec, ev) == 1 {
+      if ev.kind == GUI_EV_DRAG_DROP {
+        let dr2: i64 = gui_wl_drop_receive(rec);
+      }
+      return 1;
+    }
     if gui_window_timer_take(rec, ev) == 1 { return 1; }
     if timeout_ms == 0 { return 0; }
     if caller_deadline >= 0 {
@@ -7603,6 +7980,21 @@ fn gui_wayland_close(win: &mut Window) -> i64 {
   }
   if gui_get(rec, 55) != 0 {
     let x7: i64 = gui_wl_msg(fd, gui_get(rec, 55), 1, 0, 0);
+  }
+  if gui_get(rec, 117) != 0 {
+    let xd1: i64 = gui_wl_msg(fd, gui_get(rec, 117), 1, 0, 0);
+  }
+  if gui_get(rec, 110) != 0 {
+    let xd2: i64 = gui_wl_msg(fd, gui_get(rec, 110), 1, 0, 0);
+  }
+  if gui_get(rec, 76) != 0 {
+    let xd3: i64 = gui_wl_msg(fd, gui_get(rec, 76), 2, 0, 0);
+  }
+  if gui_get(rec, 109) != 0 {
+    let xd4: i64 = gui_wl_msg(fd, gui_get(rec, 109), 1, 0, 0);
+  }
+  if gui_get(rec, 108) != 0 {
+    let xd5: i64 = gui_wl_msg(fd, gui_get(rec, 108), 2, 0, 0);
   }
   if gui_get(rec, 54) != 0 {
     let x8: i64 = gui_wl_msg(fd, gui_get(rec, 54), 2, 0, 0);
@@ -7649,8 +8041,8 @@ fn gui_wayland_close(win: &mut Window) -> i64 {
   return 1;
 }
 // ---- depth4: Wayland clipboard (wl_data_device) ----
-// Selection only; drag-and-drop and primary selection
-// (zwp_primary_selection_v1) are not consumed yet.
+// Clipboard selection; DnD + primary selection are depth10
+// (below, after clipboard get).
 fn gui_wl_clipboard_set(win: &Window, text: &str) -> i64 {
   let rec: i64 = win.st;
   if gui_get(rec, 54) == 0 { return 0; }
@@ -7796,6 +8188,521 @@ fn gui_wl_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
   }
   return total;
 }
+// ---- depth10: Wayland DnD + primary selection ----
+// Protocol opcodes (real wire values, no XML on this VM):
+// wl_data_device events data_offer 0, enter 1, leave 2,
+// motion 3, drop 4, selection 5; requests start_drag 0,
+// set_selection 1, release 2. wl_data_offer requests
+// accept 0, receive 1, destroy 2, finish 3, set_actions 4;
+// events offer 0, source_actions 1, action 2.
+// wl_data_source requests offer 0, destroy 1,
+// set_actions 2; events target 0, send 1, cancelled 2,
+// dnd_drop_performed 3, dnd_finished 4, action 5.
+// zwp_primary_selection_device_manager_v1 requests
+// create_source 0, get_device 1, destroy 2 (note: source
+// first, like wl_data_device_manager); device requests
+// set_selection 0, destroy 1, events data_offer 0,
+// selection 1; offer receive 0, destroy 1, event offer 0;
+// source offer 0, destroy 1, events send 0, cancelled 1.
+// Depth10 rec slots: 108 primary manager 109 primary
+// device 110 primary own source 111 primary offer
+// 112 primary mime mask 113 primary pending offer
+// 114 primary pending mask 115 primary text ptr
+// 116 primary text len 117 drag own source 118 drag state
+// (0 none 1 active 2 finished 3 cancelled) 119 drag text
+// ptr 120 drag text len 121 drop text ptr 122 drop len
+// 123 accepted mime bit 124 drag enter serial
+// 125 pointer press serial 126 drag x 127 drag y
+// 128 drop uri-list ptr 129 drop uri-list len
+// 130 primary previous source 131 drag previous source
+// 132 drop state (0 none 1 pending receive 2 received)
+// 133 drag action 134 primary receive ptr 135 len.
+fn gui_wl_msg_u32_str(fd: i64, obj: i64, opcode: i64,
+    val: i64, text: &str) -> i64 {
+  // u32 arg + string arg; empty text sends a null string
+  let mut slen: i64 = 0;
+  if text.len() > 0 { slen = text.len() + 1; }
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + 4 + padded;
+  let buf: i64 = std_alloc(size + 16);
+  let mut o: i64 = 0;
+  o = gui_put32(buf, o, obj);
+  o = gui_put16(buf, o, opcode);
+  o = gui_put16(buf, o, size);
+  o = gui_put32(buf, o, val);
+  o = gui_put32(buf, o, slen);
+  let mut i: i64 = 0;
+  while i < text.len() {
+    unsafe { o = gui_put8(buf, o, load8(str_ptr(text), i)); }
+    i = i + 1;
+  }
+  while o < size { o = gui_put8(buf, o, 0); }
+  let wr: i64 = gui_write_all(fd, buf, size);
+  let fr: i64 = std_free(buf);
+  return wr;
+}
+fn gui_wl_mime_name(bit: i64) -> &str {
+  if bit == 1 { return "text/plain;charset=utf-8"; }
+  if bit == 8 { return "text/uri-list"; }
+  if bit == 2 { return "text/plain"; }
+  return "";
+}
+// Accept preference: utf-8 text, then uri-list, then plain.
+fn gui_wl_best_mime_bit(mask: i64) -> i64 {
+  if mask % 2 == 1 { return 1; }
+  if (mask / 8) % 2 == 1 { return 8; }
+  if (mask / 2) % 2 == 1 { return 2; }
+  return 0;
+}
+fn gui_wl_drag_accept(rec: i64) -> i64 {
+  let offer: i64 = gui_get(rec, 76);
+  if offer == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  let bit: i64 = gui_wl_best_mime_bit(gui_get(rec, 77));
+  let s123: i64 = gui_set(rec, 123, bit);
+  let acc: i64 = gui_wl_msg_u32_str(fd, offer, 0,
+    gui_get(rec, 124), gui_wl_mime_name(bit));
+  // set_actions(dnd_actions=copy, preferred=copy); copy = 1.
+  // Only copy is supported (no move/ask negotiation).
+  let args: i64 = gui_rec(2);
+  let a0: i64 = gui_set(args, 0, 1);
+  let a1: i64 = gui_set(args, 1, 1);
+  let sa: i64 = gui_wl_msg(fd, offer, 4, args, 2);
+  let fr: i64 = std_free(args);
+  return 1;
+}
+// Receive one offer mime into rec slots slot_ptr/slot_len via
+// a pipe, dispatching Wayland events while waiting (own
+// source send is served by that dispatch). receive_op is the
+// offer's receive opcode (wl_data_offer 1, primary offer 0).
+fn gui_wl_receive_into(rec: i64, offer: i64, receive_op: i64,
+    mime: &str, slot_ptr: i64) -> i64 {
+  // length slot is always slot_ptr + 1 (6-arg-word cap)
+  let slot_len: i64 = slot_ptr + 1;
+  if offer == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  let pipefds: i64 = std_alloc(16);
+  let mut pipe_rc: i64 = 0;
+  unsafe { pipe_rc = syscall(22, pipefds, 0, 0); }
+  if pipe_rc != 0 {
+    let fp: i64 = std_free(pipefds);
+    return 0;
+  }
+  let read_fd: i64 = gui_get32(pipefds, 0);
+  let write_fd: i64 = gui_get32(pipefds, 4);
+  let slen: i64 = mime.len() + 1;
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + padded;
+  let buf: i64 = std_alloc(size + 16);
+  let mut o: i64 = 0;
+  o = gui_put32(buf, o, offer);
+  o = gui_put16(buf, o, receive_op);
+  o = gui_put16(buf, o, size);
+  o = gui_put32(buf, o, slen);
+  let mut mi: i64 = 0;
+  while mi < mime.len() {
+    unsafe { o = gui_put8(buf, o, load8(str_ptr(mime), mi)); }
+    mi = mi + 1;
+  }
+  while o < size { o = gui_put8(buf, o, 0); }
+  let sent: i64 = gui_wl_send_fd(fd, buf, size, write_fd);
+  let fbuf: i64 = std_free(buf);
+  let mut clw: i64 = 0;
+  unsafe { clw = syscall(3, write_fd, 0, 0); }
+  let mut data: String = string_new();
+  let di: i64 = string_init(&mut data);
+  let chunk: i64 = std_alloc(4096);
+  let mut done: i64 = 0;
+  let mut rounds: i64 = 0;
+  while done == 0 {
+    if rounds >= 40 { done = 1; }
+    else {
+      let pfd: i64 = std_alloc(32);
+      let mut po: i64 = 0;
+      po = gui_put32(pfd, po, read_fd);
+      po = gui_put16(pfd, po, 1);
+      po = gui_put16(pfd, po, 0);
+      po = gui_put32(pfd, po, fd);
+      po = gui_put16(pfd, po, 1);
+      po = gui_put16(pfd, po, 0);
+      let mut pr: i64 = 0;
+      unsafe { pr = syscall(7, pfd, 2, 100); }
+      let rev_pipe: i64 = gui_get16(pfd, 6);
+      let rev_wl: i64 = gui_get16(pfd, 14);
+      let fpfd: i64 = std_free(pfd);
+      if pr > 0 {
+        if rev_wl != 0 {
+          let rn2: i64 = gui_wl_read(rec, 0);
+        }
+        if rev_pipe != 0 {
+          let mut got: i64 = 0;
+          unsafe { got = syscall(0, read_fd, chunk, 4096); }
+          if got <= 0 { done = 1; }
+          else {
+            let mut ci: i64 = 0;
+            while ci < got {
+              unsafe {
+                let p: bool = string_push_byte(&mut data,
+                  load8(chunk, ci));
+              }
+              ci = ci + 1;
+            }
+          }
+        }
+      }
+      rounds = rounds + 1;
+    }
+  }
+  let fchunk: i64 = std_free(chunk);
+  let mut clr: i64 = 0;
+  unsafe { clr = syscall(3, read_fd, 0, 0); }
+  let fpipe: i64 = std_free(pipefds);
+  let total: i64 = string_len(&data);
+  unsafe {
+    let stored: i64 = gui_wl_store(rec, slot_ptr, slot_len,
+      string_data_ptr(&data), total);
+  }
+  return total;
+}
+// Perform the pending drop receive (called when the
+// GUI_EV_DRAG_DROP event is delivered, or lazily by the
+// drop getters). Receives text and uri-list when both are
+// offered, then finish + destroy the offer.
+fn gui_wl_drop_receive(rec: i64) -> i64 {
+  if gui_get(rec, 132) != 1 { return gui_get(rec, 122); }
+  let offer: i64 = gui_get(rec, 76);
+  let mask: i64 = gui_get(rec, 77);
+  let s132: i64 = gui_set(rec, 132, 2);
+  if offer == 0 { return 0; }
+  let mut text_len: i64 = 0;
+  if mask % 2 == 1 {
+    text_len = gui_wl_receive_into(rec, offer, 1,
+      "text/plain;charset=utf-8", 121);
+  }
+  if text_len == 0 {
+    if (mask / 2) % 2 == 1 {
+      text_len = gui_wl_receive_into(rec, offer, 1,
+        "text/plain", 121);
+    }
+  }
+  if (mask / 8) % 2 == 1 {
+    let uri_len: i64 = gui_wl_receive_into(rec, offer, 1,
+      "text/uri-list", 128);
+  }
+  let fd: i64 = gui_get(rec, 0);
+  let fin: i64 = gui_wl_msg(fd, offer, 3, 0, 0);
+  let des: i64 = gui_wl_msg(fd, offer, 2, 0, 0);
+  let s76: i64 = gui_set(rec, 76, 0);
+  let s77: i64 = gui_set(rec, 77, 0);
+  return gui_get(rec, 122);
+}
+fn gui_wl_copy_slot(rec: i64, slot_ptr: i64, slot_len: i64,
+    out: &mut String) -> i64 {
+  let mut i: i64 = 0;
+  while i < gui_get(rec, slot_len) {
+    unsafe {
+      let p: bool = string_push_byte(out,
+        load8(gui_get(rec, slot_ptr), i));
+    }
+    i = i + 1;
+  }
+  return gui_get(rec, slot_len);
+}
+// Dropped text (utf-8/plain payload of the last drop).
+fn window_drop_text(win: &mut Window, out: &mut String) -> i64 {
+  if win.st == 0 { return 0; }
+  if gui_get(win.st, 23) != GUI_BACKEND_WAYLAND { return 0; }
+  let r: i64 = gui_wl_drop_receive(win.st);
+  return gui_wl_copy_slot(win.st, 121, 122, out);
+}
+// Mime that was accepted for the current/last drag.
+fn window_drop_mime(win: &Window, out: &mut String) -> i64 {
+  if win.st == 0 { return 0; }
+  let name: &str = gui_wl_mime_name(gui_get(win.st, 123));
+  let p: bool = string_push_str(out, name);
+  return name.len();
+}
+fn gui_hex_val(c: i64) -> i64 {
+  if c >= 48 { if c <= 57 { return c - 48; } }
+  if c >= 97 { if c <= 102 { return c - 87; } }
+  if c >= 65 { if c <= 70 { return c - 55; } }
+  return 0 - 1;
+}
+// One uri-list line -> local path. Returns bytes pushed.
+// file:///path and file://localhost/path and
+// file://host/path all yield /path; percent-escapes decode;
+// non-file lines and comments yield 0.
+fn gui_uri_line_path(ptr: i64, start: i64, len: i64,
+    out: &mut String) -> i64 {
+  if len <= 0 { return 0; }
+  let mut first: i64 = 0;
+  unsafe { first = load8(ptr, start); }
+  if first == 35 { return 0; }
+  if len < 8 { return 0; }
+  let prefix: &str = "file://";
+  let mut pi: i64 = 0;
+  while pi < 7 {
+    let mut a: i64 = 0;
+    let mut b: i64 = 0;
+    unsafe {
+      a = load8(ptr, start + pi);
+      b = load8(str_ptr(prefix), pi);
+    }
+    if a != b { return 0; }
+    pi = pi + 1;
+  }
+  let mut i: i64 = start + 7;
+  let end: i64 = start + len;
+  // skip authority up to the path slash
+  let mut c0: i64 = 0;
+  if i < end { unsafe { c0 = load8(ptr, i); } }
+  if c0 != 47 {
+    while i < end {
+      let mut c: i64 = 0;
+      unsafe { c = load8(ptr, i); }
+      if c == 47 { i = end + 1; }
+      else { i = i + 1; }
+    }
+    if i == end + 1 {
+      // rewind to the slash we stopped at
+      i = start + 7;
+      let mut scanning: i64 = 1;
+      while scanning == 1 {
+        let mut c2: i64 = 0;
+        unsafe { c2 = load8(ptr, i); }
+        if c2 == 47 { scanning = 0; }
+        else { i = i + 1; }
+      }
+    } else {
+      return 0;
+    }
+  }
+  let mut pushed: i64 = 0;
+  while i < end {
+    let mut c3: i64 = 0;
+    unsafe { c3 = load8(ptr, i); }
+    if c3 == 37 {
+      if i + 2 < end {
+        let mut h1: i64 = 0;
+        let mut h2: i64 = 0;
+        unsafe {
+          h1 = gui_hex_val(load8(ptr, i + 1));
+          h2 = gui_hex_val(load8(ptr, i + 2));
+        }
+        if h1 >= 0 {
+          if h2 >= 0 {
+            let p: bool = string_push_byte(out, h1 * 16 + h2);
+            pushed = pushed + 1;
+            i = i + 3;
+          } else {
+            let p2: bool = string_push_byte(out, c3);
+            pushed = pushed + 1;
+            i = i + 1;
+          }
+        } else {
+          let p3: bool = string_push_byte(out, c3);
+          pushed = pushed + 1;
+          i = i + 1;
+        }
+      } else {
+        let p4: bool = string_push_byte(out, c3);
+        pushed = pushed + 1;
+        i = i + 1;
+      }
+    } else {
+      let p5: bool = string_push_byte(out, c3);
+      pushed = pushed + 1;
+      i = i + 1;
+    }
+  }
+  return pushed;
+}
+// Walk drop uri-list lines; idx < 0 counts file lines, else
+// writes the idx-th path to out and returns its length.
+fn gui_wl_drop_files_walk(rec: i64, idx: i64,
+    out: &mut String) -> i64 {
+  let ptr: i64 = gui_get(rec, 128);
+  let total: i64 = gui_get(rec, 129);
+  if ptr == 0 { return 0; }
+  let mut count: i64 = 0;
+  let mut start: i64 = 0;
+  let mut i: i64 = 0;
+  while i <= total {
+    let mut at_end: i64 = 0;
+    if i == total { at_end = 1; }
+    let mut c: i64 = 10;
+    if at_end == 0 { unsafe { c = load8(ptr, i); } }
+    if c == 10 {
+      let mut line_len: i64 = i - start;
+      if line_len > 0 {
+        let mut last: i64 = 0;
+        unsafe { last = load8(ptr, start + line_len - 1); }
+        if last == 13 { line_len = line_len - 1; }
+      }
+      if line_len > 0 {
+        let mut probe: String = string_new();
+        let pi: i64 = string_init(&mut probe);
+        let n: i64 = gui_uri_line_path(ptr, start, line_len,
+          &mut probe);
+        if n > 0 {
+          if idx == count {
+            let mut j: i64 = 0;
+            while j < string_len(&probe) {
+              let p: bool = string_push_byte(out,
+                string_byte_at(&probe, j));
+              j = j + 1;
+            }
+            return n;
+          }
+          count = count + 1;
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if idx < 0 { return count; }
+  return 0;
+}
+fn window_drop_files_count(win: &mut Window) -> i64 {
+  if win.st == 0 { return 0; }
+  if gui_get(win.st, 23) != GUI_BACKEND_WAYLAND { return 0; }
+  let r: i64 = gui_wl_drop_receive(win.st);
+  let mut scratch: String = string_new();
+  let si: i64 = string_init(&mut scratch);
+  return gui_wl_drop_files_walk(win.st, 0 - 1, &mut scratch);
+}
+fn window_drop_file_at(win: &mut Window, idx: i64,
+    out: &mut String) -> i64 {
+  if win.st == 0 { return 0; }
+  if gui_get(win.st, 23) != GUI_BACKEND_WAYLAND { return 0; }
+  let r: i64 = gui_wl_drop_receive(win.st);
+  return gui_wl_drop_files_walk(win.st, idx, out);
+}
+// Start an outgoing drag with text payload (offered as
+// utf-8 text, text/plain and text/uri-list), copy action,
+// no drag icon surface. Uses the latest pointer-press
+// serial (start_drag requires the implicit grab serial).
+// Returns 1 when start_drag was sent.
+fn window_drag_start(win: &Window, text: &str) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let rec: i64 = win.st;
+  if gui_get(rec, 23) != GUI_BACKEND_WAYLAND { return 0; }
+  if gui_get(rec, 54) == 0 { return 0; }
+  if gui_get(rec, 53) == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  unsafe {
+    let st: i64 = gui_wl_store(rec, 119, 120, str_ptr(text),
+      text.len());
+  }
+  if gui_get(rec, 131) != 0 {
+    let dold: i64 = gui_wl_msg(fd, gui_get(rec, 131), 1, 0, 0);
+    let s131: i64 = gui_set(rec, 131, 0);
+  }
+  let sprev: i64 = gui_set(rec, 131, gui_get(rec, 117));
+  let source: i64 = gui_wl_next_id(rec);
+  let args: i64 = gui_rec(4);
+  let a0: i64 = gui_set(args, 0, source);
+  let m0: i64 = gui_wl_msg(fd, gui_get(rec, 53), 0, args, 1);
+  let o1: i64 = gui_wl_msg_str(fd, source, 0,
+    "text/plain;charset=utf-8");
+  let o2: i64 = gui_wl_msg_str(fd, source, 0, "text/plain");
+  let o3: i64 = gui_wl_msg_str(fd, source, 0, "text/uri-list");
+  let b0: i64 = gui_set(args, 0, 1);
+  let sa: i64 = gui_wl_msg(fd, source, 2, args, 1);
+  // start_drag(source, origin surface, icon null, serial)
+  let c0: i64 = gui_set(args, 0, source);
+  let c1: i64 = gui_set(args, 1, gui_get(rec, 24));
+  let c2: i64 = gui_set(args, 2, 0);
+  let c3: i64 = gui_set(args, 3, gui_get(rec, 125));
+  let sd: i64 = gui_wl_msg(fd, gui_get(rec, 54), 0, args, 4);
+  let fargs: i64 = std_free(args);
+  let s117: i64 = gui_set(rec, 117, source);
+  let s118: i64 = gui_set(rec, 118, 1);
+  return 1;
+}
+// 0 none, 1 active, 2 finished (dropped), 3 cancelled.
+fn window_drag_state(win: &Window) -> i64 {
+  if win.st == 0 { return 0; }
+  return gui_get(win.st, 118);
+}
+// Primary selection (middle-click paste): Wayland
+// zwp_primary_selection_v1 when the compositor advertises
+// it, X11 PRIMARY atom otherwise. window_primary_available
+// is 1 only when a real backend can serve it; set/get
+// return 0 (no fake in-process store) when unavailable.
+fn window_primary_available(win: &Window) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+    if gui_get(win.st, 109) != 0 { return 1; }
+    return 0;
+  }
+  if gui_get(win.st, 23) == GUI_BACKEND_X11 { return 1; }
+  return 0;
+}
+fn window_primary_set(win: &Window, text: &str) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let rec: i64 = win.st;
+  if gui_get(rec, 23) == GUI_BACKEND_X11 {
+    return gui_x11_primary_set(win, text);
+  }
+  if gui_get(rec, 23) != GUI_BACKEND_WAYLAND { return 0; }
+  if gui_get(rec, 109) == 0 { return 0; }
+  if gui_get(rec, 108) == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  unsafe {
+    let st: i64 = gui_wl_store(rec, 115, 116, str_ptr(text),
+      text.len());
+  }
+  if gui_get(rec, 130) != 0 {
+    let dold: i64 = gui_wl_msg(fd, gui_get(rec, 130), 1, 0, 0);
+    let s130: i64 = gui_set(rec, 130, 0);
+  }
+  let sprev: i64 = gui_set(rec, 130, gui_get(rec, 110));
+  let source: i64 = gui_wl_next_id(rec);
+  let args: i64 = gui_rec(2);
+  let a0: i64 = gui_set(args, 0, source);
+  // manager.create_source = opcode 0
+  let m0: i64 = gui_wl_msg(fd, gui_get(rec, 108), 0, args, 1);
+  let o1: i64 = gui_wl_msg_str(fd, source, 0,
+    "text/plain;charset=utf-8");
+  let o2: i64 = gui_wl_msg_str(fd, source, 0, "text/plain");
+  let b0: i64 = gui_set(args, 0, source);
+  let b1: i64 = gui_set(args, 1, gui_get(rec, 58));
+  let m1: i64 = gui_wl_msg(fd, gui_get(rec, 109), 0, args, 2);
+  let fargs: i64 = std_free(args);
+  let s110: i64 = gui_set(rec, 110, source);
+  return text.len();
+}
+fn window_primary_get(win: &mut Window, out: &mut String) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let rec: i64 = win.st;
+  if gui_get(rec, 23) == GUI_BACKEND_X11 {
+    return gui_x11_primary_get(win, out);
+  }
+  if gui_get(rec, 23) != GUI_BACKEND_WAYLAND { return 0; }
+  if gui_get(rec, 109) == 0 { return 0; }
+  let mut rounds: i64 = 0;
+  while rounds < 10 {
+    if gui_get(rec, 111) != 0 { rounds = 10; }
+    else {
+      let rn: i64 = gui_wl_read(rec, 50);
+      if rn < 0 { return 0; }
+      rounds = rounds + 1;
+    }
+  }
+  let offer: i64 = gui_get(rec, 111);
+  if offer == 0 { return 0; }
+  let mut mime: &str = "text/plain";
+  if gui_get(rec, 112) % 2 == 1 {
+    mime = "text/plain;charset=utf-8";
+  }
+  // own-selection receive is served from 115/116 by
+  // dispatch, so receive into separate slots 134/135.
+  let n: i64 = gui_wl_receive_into(rec, offer, 0, mime, 134);
+  if n == 0 { return 0; }
+  return gui_wl_copy_slot(rec, 134, 135, out);
+}
 // ---- depth4 public API: scale + text-input IME ----
 // Scale: app sizes its canvas in physical pixels
 // (logical * window_scale_milli / 1000); window_present
@@ -7914,7 +8821,7 @@ fn window_open(title: &str, w: i64, h: i64) -> Window {
   // Headless handle: no native window (window_is_open is
   // false, backend reports headless), but the depth9 timer
   // still works through window_poll until window_close.
-  let rec: i64 = gui_rec(128);
+  let rec: i64 = gui_rec(160);
   let sfd: i64 = gui_set(rec, 0, 0 - 1);
   let sw: i64 = gui_set(rec, 7, w);
   let sh: i64 = gui_set(rec, 8, h);
@@ -14185,6 +15092,188 @@ kaj chalok_monojog_ache(rt: &drishyo_chalok) -> songkhya {
 kaj chalok_somoy_songkhya(rt: &drishyo_chalok) -> songkhya {
   dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
   dhoro r: songkhya = runtime_timer_count(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+// ---- depth10 wrappers: DnD + primary selection (Bangla) ----
+কাজ জানালা_ফেলা_লেখা(win: &বদলানো জানালা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = window_drop_text(&বদলানো tmp_win, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_ফেলা_ধরন(win: &জানালা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = window_drop_mime(&tmp_win, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_ফেলা_ফাইল_সংখ্যা(win: &বদলানো জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_drop_files_count(&বদলানো tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_ফেলা_ফাইল_এ(win: &বদলানো জানালা, idx: সংখ্যা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = window_drop_file_at(&বদলানো tmp_win, idx, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_টানা_শুরু(win: &জানালা, text: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_drag_start(&tmp_win, text);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_টানা_অবস্থা(win: &জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_drag_state(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_প্রাথমিক_আছে(win: &জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_primary_available(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_প্রাথমিক_বসাও(win: &জানালা, text: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_primary_set(&tmp_win, text);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_প্রাথমিক_নাও(win: &বদলানো জানালা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = window_primary_get(&বদলানো tmp_win, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ চালক_বাইরের_টানা_অবস্থা(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_os_drag_state(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_বাইরের_টানা_x(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_os_drag_x(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_বাইরের_টানা_y(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_os_drag_y(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_বাইরের_ফেলা_সংখ্যা(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_os_drop_count(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+// ---- depth10 wrappers: DnD + primary selection (Banglish) ----
+kaj janala_phela_lekha(win: &bodlano janala, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = window_drop_text(&bodlano tmp_win, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_phela_dhoron(win: &janala, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = window_drop_mime(&tmp_win, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_phela_file_songkhya(win: &bodlano janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_drop_files_count(&bodlano tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_phela_file_e(win: &bodlano janala, idx: songkhya, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = window_drop_file_at(&bodlano tmp_win, idx, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_tana_shuru(win: &janala, text: &lekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_drag_start(&tmp_win, text);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_tana_obostha(win: &janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_drag_state(&tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_prathomik_ache(win: &janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_primary_available(&tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_prathomik_bosao(win: &janala, text: &lekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_primary_set(&tmp_win, text);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_prathomik_nao(win: &bodlano janala, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = window_primary_get(&bodlano tmp_win, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj chalok_bairer_tana_obostha(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_os_drag_state(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_bairer_tana_x(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_os_drag_x(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_bairer_tana_y(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_os_drag_y(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_bairer_phela_songkhya(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_os_drop_count(&tmp_rt);
   bhule_jao(tmp_rt);
   ferot r;
 }

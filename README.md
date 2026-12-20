@@ -691,3 +691,57 @@ out, timer `key` = 1).
   Wayland compositor / desktop WM verdict yet; timer fires
   at the app's poll cadence; X11 internal descendant focus
   moves are suppressed by design.
+
+## Depth10 slice (2026-12-20): Wayland DnD + primary selection
+
+User gate: "Wayland DnD primary selection, tests push report
+creator". Package version 0.12.0 (gui; Pirbaba compiler
+release numbering is separate).
+
+- **Drop target**: `wl_data_device` data_offer/enter/motion/
+  leave/drop consumed; accept with best mime (utf-8 text >
+  text/uri-list > text/plain), `set_actions` copy only.
+  Event kinds 13-16 `GUI_EV_DRAG_ENTER/MOTION/LEAVE/DROP`
+  (x/y surface coords, `key` = mime mask, `button` =
+  accepted mime bit). Drop payload is received (text and
+  uri-list both, when offered) before the drop event is
+  delivered, then `finish` + destroy. Getters trilingual:
+  `window_drop_text`, `window_drop_mime`,
+  `window_drop_files_count`, `window_drop_file_at`
+  (uri-list `file://` lines → paths, percent-decode subset,
+  comments skipped).
+- **Drag source**: `window_drag_start(win, text)` offers
+  utf-8/plain/uri-list, copy action, `start_drag` with the
+  latest pointer-press serial, no drag icon surface;
+  `send` served over fd, `window_drag_state` 0 none /
+  1 active / 2 finished / 3 cancelled.
+- **Primary selection**: `zwp_primary_selection_v1` bound
+  when advertised (manager `create_source` 0 / `get_device`
+  1 — source first, like `wl_data_device_manager`),
+  `window_primary_available/set/get` trilingual; X11
+  PRIMARY atom parity (separate store from CLIPBOARD,
+  inter-process proven under Xvfb). No manager global →
+  available 0 and set/get return 0, no fake in-process
+  store. XDND explicitly out of scope.
+- **Runtime**: `runtime_event` tracks OS drag state/coords/
+  drop count (`runtime_os_drag_state/x/y`,
+  `runtime_os_drop_count`); element drop handling is the
+  getter pattern on `GUI_EV_DRAG_DROP`.
+- **Bug fixed en route**: received-fd queue counted fds from
+  `msg_controllen` (CMSG_SPACE, aligned) instead of
+  `cmsg_len`, queueing a bogus fd 0 behind every real fd —
+  harmless for a single clipboard send, fatal for the
+  second fd transfer. Now counted from `cmsg_len`.
+- **Proof**: `examples/dnd_primary` against the fake
+  compositor depth10 mode — primary get/set Bangla exact
+  both ways, scripted drag enter (60,40) / motion (80,55) /
+  drop, drop text Bangla exact, 2 files incl.
+  percent-encoded Bangla filename, accept + set_actions +
+  finish observed server-side, outgoing drag payload read
+  back exact with grab serial 21, `dnd_finished` state;
+  client mask 32767, server exit 42. X11 PRIMARY
+  inter-process under Xvfb. Bangla/Banglish parity exit 42.
+  Tests **78/78 local**.
+- **Honest limits**: fake compositor only — no real
+  compositor verdict yet; copy action only (no move/ask),
+  no drag icon, one drag offer at a time, no XDND.
