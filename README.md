@@ -78,7 +78,7 @@ sqlite `:memory:`) and `examples/hello`, tests in `tests/`
   (`canvas_text` / `ক্যানভাস_লেখা` / `kyanbhas_lekha`, …).
   Bangla and Banglish parity programs in `tests/bn`,
   `tests/banglish` exit 42.
-- **Packaging**: `pirbaba.toml` (`gui` 0.2.0, entry
+- **Packaging**: `pirbaba.toml` (`gui` 0.3.0, entry
   `src/lib.prr`); path-dependency consumption proven by the
   examples. Prebuilt `.prlib` proven 2026-12-20: the library
   now imports only `std::env` + `std::fs` (not all of `use
@@ -161,3 +161,71 @@ matrix and honest limits.
 - Tests: `sh tests/run.sh` — 20/20 local (builds, dashboard
   pixels, bn/banglish parity, declarative view, rune_switch
   headless, X11 under Xvfb).
+
+## Depth slice (2026-12-20): scroll/grid/wrap/shaping/IME/a11y/components
+
+User gate: "GUI aro depth" (more depth), Rune parity matrix in
+`docs/RUNE_PARITY.md` updated row by row.
+
+- **Scroll**: `view_scroll` container, `el_scroll_to/by/x/y`,
+  `el_content_w/h`, `el_on_scroll(action)`, retained-scroll opt-in
+  (`el_scroll_retained`), wheel via `runtime_wheel`, script
+  `wheel X Y DELTA`, X11 wheel buttons 4/5 (`GUI_EV_WHEEL`),
+  keyboard arrows/PageUp/PageDown/Home/End on a focused scroll,
+  paint clipping (`canvas_clip/canvas_clip_clear`, nested clip
+  intersection) + scrollbar thumb, hit-testing clipped to the
+  viewport. Virtual lists: `el_virtual(item_h, total)`,
+  `el_first_visible`, `virtual_first/virtual_count` — the app
+  builds only visible rows, content height is `total * item_h`.
+- **Grid + wrap + sizing**: `view_grid(cols)`/`el_columns`
+  (equal columns, per-row height), `el_wrap` on row (lines) and
+  column (columns), `el_min_size/el_max_size`,
+  `el_width_percent/el_height_percent`.
+- **Text shaping + wrap**: grapheme-like clusters (base + vowel
+  signs + virama/ZWJ conjuncts), preposed ি/ে/ৈ reordering,
+  ো/ৌ split around the cluster, cluster advance (marks add no
+  width), `text_cluster_count`, `text_shaped` (visual order),
+  word wrap `el_text_wrap(max_w)`, `text_wrap_lines`,
+  `canvas_text_wrapped`. Honest limit: no conjunct ligature
+  glyphs in the bitmap font (parts overlay in one cell), not
+  HarfBuzz/Parley, no bidi/font discovery.
+- **IME**: `Ime` composition state (`ime_new/feed/backspace/
+  preedit/commit/clear/set_preedit/free`) with a built-in
+  Avro-like Bangla phonetic subset (`ami` -> আমি, `bangla` ->
+  বাংলা, `ki` -> কি, `kemon` -> কেমন), `text_input_ime`, legacy
+  text input now accepts Unicode keysyms (incl. X11
+  `0x01000000 + codepoint`) and backspaces whole codepoints.
+  Honest limit: subset readings (th=থ, dh=ধ, sh=শ), no
+  candidate window, no OS IME protocol (XIM/IBus/Wayland).
+- **Accessibility**: role and label are separate slots now
+  (`el_role` + `el_label`), `a11y_tree` ARIA-shaped dump
+  (role/label/checked/selected/value/min/max/focusable/
+  disabled/live/rect), `el_live`, `runtime_announce/
+  announcement`, `runtime_focus_next/prev/focused_action`
+  (Tab/Shift-Tab), disabled elements skip hit + focus.
+  Honest limit: no OS accessibility bus (AT-SPI/UIA).
+- **Components**: `el_checkbox`, `el_slider` (click + arrow/
+  Home/End keys, `runtime_last_value`), `el_progress`,
+  `el_input` (placeholder, caret, typing/backspace via
+  `runtime_key`, script `type TEXT`, `runtime_text` IME-commit
+  path, `runtime_input_text`), `el_card`, `el_badge`,
+  `el_divider`, `el_spacer`, `view_tabs`/`el_tab`,
+  `el_disabled`, `el_selected`, `el_value/el_get_value/
+  el_range/el_step`.
+- **Arena leak fixed**: `runtime_frame` frees the previous
+  committed tree when a fresh view replaces it; `el_free`,
+  `el_live_count`, `runtime_free`, `spring_free`, `ime_free`;
+  child-array growth and text-slot replacement free the old
+  allocation. Rebuild-loop test: 500 commits, live element
+  count stays bounded. Sharing one child between two trees is
+  not allowed; do not reuse an `El` after committing a
+  different root.
+- **Trilingual 1:1:1**: 70 new public names in Bangla and
+  Banglish (`দৃশ্য_স্ক্রল`/`drishyo_scroll`,
+  `লেখা_পদ্ধতি_চাবি_দাও`/`lekha_poddhati_chabi_dao`, ...),
+  parity programs extended. Example `examples/depth`
+  (`--check/--tree/--a11y/--snap/--script`, X11 window with
+  wheel/keys). Tests: `sh tests/run.sh` — 27/27 local
+  (builds, dashboard pixels, bn/banglish parity, declarative
+  view + depth asserts, rune_switch + depth headless, X11
+  under Xvfb).

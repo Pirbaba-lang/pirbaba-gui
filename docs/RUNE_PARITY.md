@@ -55,39 +55,47 @@ then rebuilds the view. State ownership is the same as Rune's.
 | `el()/text()/col()/row()` builders | `el_box/el_text/el_button/el_switch/view_row/view_col/view_stack` | done (subset) |
 | `.key()` retained identity | `el_key`, runtime spring table by key hash (512 entries) | done |
 | `.size/.w_full/.h_full/.gap/.center/.absolute` | `el_size/el_full/el_gap/el_padding/el_center/el_absolute/el_grow` | done |
-| Flexbox + Grid + Block layout (`rune-layout`) | row/col/stack flex-like: fixed, grow weights, gap, padding, center, absolute | partial: no grid, no wrap, no min/max, no % |
+| Flexbox + Grid + Block layout (`rune-layout`) | row/col/stack flex-like: fixed, grow weights, gap, padding, center, absolute; `view_grid(cols)`, `el_wrap` row/col, `el_min_size/el_max_size`, `el_width_percent/el_height_percent` | partial: equal-column grid only, no track sizing/fr, no block layout |
 | `.fill/.radius/.color/.font` | `el_fill/el_radius/el_color/el_border/el_font_scale` | done (bitmap font, integer scale) |
-| `.role/.label/.checked/.focusable` (a11y) | `el_role/el_label/el_checked/el_focusable`, tree dump shows them | partial: no OS accessibility tree |
+| `.role/.label/.checked/.focusable` (a11y) | `el_role` + `el_label` separate, `a11y_tree` ARIA-shaped dump, `el_live`, `runtime_announce`, focus next/prev, disabled skips hit/focus | partial: no OS accessibility bus (AT-SPI/UIA) |
 | `.on_press(closure)` | `el_on_press(action_id)`, `runtime_click/key/script` return id | done, different shape (no stored closures) |
 | `.motion(SNAPPY)` springs, animate without view | `el_motion(MOTION_SNAPPY/GENTLE/BOUNCY)`, retained rect + switch-knob springs, `spring_new/step/value/velocity/settled` | done (fixed-point analytic spring) |
-| Headless PNG snap (`--snap`) | `canvas_save_png[_string]`, `rune_switch --snap path` | done (stored-DEFLATE PNG, uncompressed) |
-| Element tree dump (`--tree`) | `view_tree[_save]`, `rune_switch --tree` | done |
-| Scripted input (`--script`) | `runtime_script[_string]`: `click/move/key/wait`, `;` or newline separated | done (subset) |
+| Headless PNG snap (`--snap`) | `canvas_save_png[_string]`, `rune_switch/depth --snap path` | done (stored-DEFLATE PNG, uncompressed) |
+| Element tree dump (`--tree`) | `view_tree[_save]`, `a11y_tree`, `rune_switch/depth --tree/--a11y` | done |
+| Scripted input (`--script`) | `runtime_script[_string]`: `click/move/key/wait/wheel/type/focus`, `;` or newline separated | done (subset) |
 | GPU renderer, shaders, effects | software canvas + raw X11 PutImage | not copied; CPU only |
-| Text shaping (Parley), font discovery | embedded 16x16 bitmap, ASCII + Bangla codepoints, no shaping | not copied; known hard problem |
+| Text shaping (Parley), font discovery | cluster segmentation, preposed ি/ে/ৈ reorder, ো/ৌ split, cluster advance, word wrap (`el_text_wrap`) on embedded 16x16 bitmap | partial: no conjunct ligature glyphs (overlay), no bidi/font discovery, not HarfBuzz |
 | macOS/Windows/Linux/iOS/Android/web hosts | Linux X11 only (+ headless) | partial |
-| Component kit (`rune-kit`), headless ARIA primitives | label/button/text-input/switch/chart widgets | partial |
-| Scroll, virtual lists, text editing/IME, clipboard, drag | text input basic; rest absent | not copied |
+| Component kit (`rune-kit`), headless ARIA primitives | checkbox/slider/progress/input/card/badge/divider/spacer/tabs + label/button/switch/chart, roles/labels in a11y tree | partial: no menu/dialog/table/tree components |
+| Scroll, virtual lists, text editing/IME, clipboard, drag | `view_scroll` (wheel/keys/clip/scrollbar/retained), virtual list helpers, declarative input + IME composition (Bangla phonetic subset) | partial: no clipboard, no drag, no OS IME protocol |
 | Hot reload, CLI, bundling | none | not copied |
 | Trilingual API | every public name EN = Bangla = Banglish 1:1:1 | Pirbaba-only, done |
 
 ## Verification
 
 `sh tests/run.sh` (local, no CI in this repo): builds dashboard,
-hello, rune_switch, bn, banglish, view packages; dashboard pixel
-check; declarative view test (spring settle + bouncy overshoot,
-row grow layout, absolute knob, tree dump, scripted click,
-keyboard tab+space, PNG); rune_switch `--check/--tree/--snap/
---script`; X11 windows under Xvfb when available.
+hello, rune_switch, depth, bn, banglish, view packages; dashboard
+pixel check; declarative view test (spring settle + bouncy
+overshoot, row grow layout, absolute knob, tree dump, scripted
+click, keyboard tab+space, PNG, plus depth asserts: shaping
+clusters/reorder, grid, row wrap, percent/min/max, scroll
+clamp/wheel/clip/virtual, components, a11y tree, announce,
+slider/input keyboard, disabled, IME ami/bangla/kemon, arena
+rebuild loop); rune_switch + depth `--check/--tree/--a11y/
+--snap/--script`; X11 windows under Xvfb when available.
+27/27 on 2026-12-20.
 
 ## Honest limits
 
 - Springs animate rect and switch knob only, not colour/opacity.
-- Layout is one pass, no intrinsic text wrapping, no grid.
+- Layout is one pass; grid columns are equal width only.
 - PNG is valid but uncompressed (stored DEFLATE blocks).
 - Hit testing is deepest-first by paint order; no pointer
   capture, hover state is not retained per element.
-- Element records leak per rebuild (arena style); a long-running
-  app rebuilding at 60fps will grow memory. Freeing a tree is
-  future work.
-- Bangla shaping still absent (see README).
+- Element trees are freed on the next commit (`runtime_frame`
+  owns the committed tree); sharing a child between trees or
+  reusing an `El` after a different root commits is not allowed.
+- Bangla shaping is a subset: clusters + reordering + wrap,
+  conjunct parts overlay (no ligature glyphs), no bidi.
+- IME is a phonetic subset with no candidate window or OS IME
+  protocol; a11y is a headless tree, no OS accessibility bus.
