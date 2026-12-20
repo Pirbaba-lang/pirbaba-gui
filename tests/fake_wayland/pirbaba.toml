@@ -1,0 +1,5 @@
+[package]
+name = "fake_wayland"
+version = "0.1.0"
+entry = "main.prr"
+output = "fake_wayland"

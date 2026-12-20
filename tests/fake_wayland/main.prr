@@ -1,0 +1,107 @@
+use std;
+// Fake Wayland compositor for the registry-probe test: binds a
+// unix socket at argv[1], accepts one client, answers
+// get_registry with four globals + sync callback done.
+fn put32(buf: i64, off: i64, v: i64) -> i64 {
+  unsafe {
+    store8(buf, off, v % 256);
+    store8(buf, off + 1, (v / 256) % 256);
+    store8(buf, off + 2, (v / 65536) % 256);
+    store8(buf, off + 3, (v / 16777216) % 256);
+  }
+  return off + 4;
+}
+fn put16(buf: i64, off: i64, v: i64) -> i64 {
+  unsafe {
+    store8(buf, off, v % 256);
+    store8(buf, off + 1, (v / 256) % 256);
+  }
+  return off + 2;
+}
+fn send_global(fd: i64, name: i64, iface: &str, version: i64) -> i64 {
+  let slen: i64 = iface.len() + 1;
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + 4 + padded + 4;
+  let buf: i64 = std_alloc(size + 64);
+  let mut o: i64 = 0;
+  o = put32(buf, o, 2);
+  o = put16(buf, o, 0);
+  o = put16(buf, o, size);
+  o = put32(buf, o, name);
+  o = put32(buf, o, slen);
+  let mut i: i64 = 0;
+  while i < iface.len() {
+    unsafe { store8(buf, o, load8(str_ptr(iface), i)); }
+    o = o + 1;
+    i = i + 1;
+  }
+  while o < 16 + padded {
+    unsafe { store8(buf, o, 0); }
+    o = o + 1;
+  }
+  o = put32(buf, o, version);
+  let mut done: i64 = 0;
+  while done < o {
+    let mut w: i64 = 0;
+    unsafe { w = syscall(1, fd, buf + done, o - done); }
+    if w <= 0 { return done; }
+    done = done + w;
+  }
+  let fr: i64 = std_free(buf);
+  return done;
+}
+fn main() -> i64 {
+  let mut path: String = string_new();
+  let pi: i64 = string_init(&mut path);
+  let ok: bool = arg_copy(1, &mut path);
+  if string_len(&path) == 0 { return 2; }
+  let mut fd: i64 = 0;
+  unsafe { fd = syscall(41, 1, 1, 0); }
+  if fd < 0 { return 3; }
+  let addr: i64 = std_alloc(128);
+  let mut o: i64 = 0;
+  o = put16(addr, o, 1);
+  let mut i: i64 = 0;
+  while i < string_len(&path) {
+    unsafe { store8(addr, o, string_byte_at(&path, i)); }
+    o = o + 1;
+    i = i + 1;
+  }
+  unsafe { store8(addr, o, 0); }
+  o = o + 1;
+  let mut bound: i64 = 0;
+  unsafe { bound = syscall(49, fd, addr, o); }
+  if bound != 0 { return 4; }
+  let mut listened: i64 = 0;
+  unsafe { listened = syscall(50, fd, 4, 0); }
+  if listened != 0 { return 5; }
+  println("fake wayland ready");
+  let mut client: i64 = 0;
+  unsafe { client = syscall(43, fd, 0, 0); }
+  if client < 0 { return 6; }
+  let req: i64 = std_alloc(256);
+  let mut have: i64 = 0;
+  while have < 24 {
+    let mut rn: i64 = 0;
+    unsafe { rn = syscall(0, client, req + have, 256 - have); }
+    if rn <= 0 { return 7; }
+    have = have + rn;
+  }
+  let g1: i64 = send_global(client, 1, "wl_compositor", 5);
+  let g2: i64 = send_global(client, 2, "wl_shm", 1);
+  let g3: i64 = send_global(client, 3, "xdg_wm_base", 2);
+  let g4: i64 = send_global(client, 4, "wl_seat", 7);
+  let buf: i64 = std_alloc(64);
+  let mut q: i64 = 0;
+  q = put32(buf, q, 3);
+  q = put16(buf, q, 0);
+  q = put16(buf, q, 12);
+  q = put32(buf, q, 42);
+  let mut w: i64 = 0;
+  unsafe { w = syscall(1, client, buf, q); }
+  let mut cl: i64 = 0;
+  unsafe { cl = syscall(3, client, 0, 0); }
+  let mut cl2: i64 = 0;
+  unsafe { cl2 = syscall(3, fd, 0, 0); }
+  return 42;
+}

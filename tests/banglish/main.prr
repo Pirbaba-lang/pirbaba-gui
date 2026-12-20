@@ -152,5 +152,55 @@ kaj mul() -> songkhya {
   jodi v1 != 3 { ferot 26; }
   dhoro v2: songkhya = virtual_songkhya(90, 30);
   jodi v2 != 5 { ferot 27; }
+  // depth2: menu/songlap/chhok/tana/clipboard/dwimukhi/horof
+  dhoro menu: upadan = upadan_menu("File");
+  dhoro d1: songkhya = upadan_map(&menu, 180, 0 - 1);
+  dhoro d2: songkhya = upadan_chaple(&menu, 41);
+  dhoro jinish: upadan = upadan_menu_jinish("Kholo");
+  dhoro d3: songkhya = upadan_chaple(&jinish, 42);
+  dhoro d4: songkhya = upadan_sontan(&menu, &jinish);
+  dhoro menu_mul: upadan = drishyo_kolam();
+  dhoro d5: songkhya = upadan_sontan(&menu_mul, &menu);
+  dhoro bodlano chalok3: drishyo_chalok = chalok_notun();
+  dhoro d6: songkhya = chalok_frame(&bodlano chalok3, &menu_mul, 200, 160, 16);
+  jodi upadan_khola_ki(&menu) != 0 { ferot 30; }
+  dhoro d7: songkhya = chalok_click(&bodlano chalok3, &menu_mul, 20, 18);
+  jodi d7 != 41 { ferot 31; }
+  jodi upadan_khola_ki(&menu) != 1 { ferot 32; }
+  dhoro chhok: upadan = drishyo_chhok(2);
+  dhoro d8: songkhya = upadan_map(&chhok, 280, 0 - 1);
+  dhoro shironam: upadan = upadan_chhok_shironam("Nam");
+  dhoro ghor: upadan = upadan_chhok_ghor("BTC");
+  dhoro d9: songkhya = upadan_chaple(&ghor, 51);
+  dhoro d10: songkhya = upadan_sontan(&chhok, &shironam);
+  dhoro d11: songkhya = upadan_sontan(&chhok, &ghor);
+  dhoro chhok_mul: upadan = drishyo_kolam();
+  dhoro d12: songkhya = upadan_sontan(&chhok_mul, &chhok);
+  dhoro bodlano chalok4: drishyo_chalok = chalok_notun();
+  dhoro d13: songkhya = chalok_frame(&bodlano chalok4, &chhok_mul, 280, 100, 16);
+  dhoro d14: songkhya = chalok_click(&bodlano chalok4, &chhok_mul, 160, 14);
+  jodi d14 != 51 { ferot 33; }
+  dhoro songlap: upadan = upadan_songlap("Nishchit?");
+  jodi upadan_khola_ki(&songlap) != 1 { ferot 34; }
+  dhoro d15: songkhya = upadan_khola_bosao(&songlap, 0);
+  jodi upadan_khola_ki(&songlap) != 0 { ferot 35; }
+  dhoro d16: songkhya = clipboard_bosao("bangla");
+  jodi clipboard_achhe_ki() != 1 { ferot 36; }
+  jodi clipboard_doirgho() != 6 { ferot 37; }
+  dhoro bodlano clip: nijlekha = nijlekha_notun();
+  dhoro d17: songkhya = nijlekha_shuru(&bodlano clip);
+  dhoro d18: songkhya = clipboard_nao(&bodlano clip);
+  jodi d18 != 6 { ferot 38; }
+  dhoro d19: songkhya = clipboard_muchho();
+  jodi clipboard_achhe_ki() != 0 { ferot 39; }
+  jodi lekha_dik("אבג") != lekha_dik_dan { ferot 40; }
+  jodi lekha_dwimukhi_khondo("abc אבג") != 2 { ferot 41; }
+  jodi horof_khojo() <= 0 { ferot 43; }
+  dhoro bodlano horof_poth: nijlekha = nijlekha_notun();
+  dhoro d20: songkhya = nijlekha_shuru(&bodlano horof_poth);
+  dhoro d21: songkhya = horof_khuje_nao("DejaVu Sans", &bodlano horof_poth);
+  jodi d21 <= 0 { ferot 44; }
+  jodi gpu_jachai() < 0 { ferot 45; }
+  jodi pechhoner_bebostha() > 2 { ferot 46; }
   ferot 42;
 }

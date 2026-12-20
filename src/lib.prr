@@ -32,6 +32,17 @@ const MOTION_NONE: i64 = 0;
 const MOTION_SNAPPY: i64 = 1;
 const MOTION_GENTLE: i64 = 2;
 const MOTION_BOUNCY: i64 = 3;
+const EL_MENU: i64 = 19;
+const EL_MENU_ITEM: i64 = 20;
+const EL_DIALOG: i64 = 21;
+const EL_TABLE: i64 = 22;
+const EL_TABLE_CELL: i64 = 23;
+const TEXT_DIR_AUTO: i64 = 0;
+const TEXT_DIR_LTR: i64 = 1;
+const TEXT_DIR_RTL: i64 = 2;
+const GUI_BACKEND_HEADLESS: i64 = 0;
+const GUI_BACKEND_X11: i64 = 1;
+const GUI_BACKEND_WAYLAND: i64 = 2;
 স্থির ধরন_বাক্স: সংখ্যা = ০;
 স্থির ধরন_লেখা: সংখ্যা = ১;
 স্থির ধরন_বোতাম: সংখ্যা = ২;
@@ -64,6 +75,17 @@ const MOTION_BOUNCY: i64 = 3;
 স্থির ঘটনা_মাউস_নড়া: সংখ্যা = ৬;
 স্থির ঘটনা_মাপ_বদল: সংখ্যা = ৭;
 স্থির ঘটনা_চাকা: সংখ্যা = ৮;
+স্থির ধরন_মেনু: সংখ্যা = ১৯;
+স্থির ধরন_মেনু_জিনিস: সংখ্যা = ২০;
+স্থির ধরন_সংলাপ: সংখ্যা = ২১;
+স্থির ধরন_ছক: সংখ্যা = ২২;
+স্থির ধরন_ছক_ঘর: সংখ্যা = ২৩;
+স্থির লেখা_দিক_নিজে: সংখ্যা = ০;
+স্থির লেখা_দিক_বাম: সংখ্যা = ১;
+স্থির লেখা_দিক_ডান: সংখ্যা = ২;
+স্থির পেছন_নেই: সংখ্যা = ০;
+স্থির পেছন_x11: সংখ্যা = ১;
+স্থির পেছন_wayland: সংখ্যা = ২;
 sthir dhoron_baksho: songkhya = 0;
 sthir dhoron_lekha: songkhya = 1;
 sthir dhoron_botam: songkhya = 2;
@@ -96,6 +118,17 @@ sthir GHOTONA_MOUSE_UPORE: songkhya = 5;
 sthir GHOTONA_MOUSE_NORA: songkhya = 6;
 sthir GHOTONA_MAP_BODOL: songkhya = 7;
 sthir GHOTONA_CHAKA: songkhya = 8;
+sthir dhoron_menu: songkhya = 19;
+sthir dhoron_menu_jinish: songkhya = 20;
+sthir dhoron_songlap: songkhya = 21;
+sthir dhoron_chhok: songkhya = 22;
+sthir dhoron_chhok_ghor: songkhya = 23;
+sthir lekha_dik_nije: songkhya = 0;
+sthir lekha_dik_bam: songkhya = 1;
+sthir lekha_dik_dan: songkhya = 2;
+sthir pechhon_nei: songkhya = 0;
+sthir pechhon_x11: songkhya = 1;
+sthir pechhon_wayland: songkhya = 2;
 // Pirbaba GUI library, first slice (EN core; Bangla + Banglish
 // 1:1:1 surfaces follow in this file).
 //
@@ -116,8 +149,11 @@ sthir GHOTONA_CHAKA: songkhya = 8;
 // ligature glyphs, so conjunct parts overlay in one cell; this
 // is not HarfBuzz/Parley and not full Bangla typesetting.
 //
-// Not yet: Wayland, Windows, macOS, GPU, image blit, timers,
-// clipboard, OS accessibility tree (AT-SPI), table.
+// Depth2: menu/dialog/table, drag, clipboard (in-process +
+// X11 selection), bidi runs, font discovery + sfnt probe,
+// GPU probe, Wayland registry probe. Not yet: Wayland
+// surface, Windows, macOS, GPU renderer, TTF rasterizer,
+// image blit, timers, OS accessibility tree (AT-SPI).
 
 struct Canvas { priv st: i64 }
 struct Window { priv st: i64 }
@@ -1400,6 +1436,7 @@ fn candles_draw(cv: &Canvas, area: &Rect, candles: &Vec<Candle>, th: &Theme) -> 
   return n;
 }
 
+decl fn gui_x11_serve_selection(win: &Window, ev: i64) -> i64;
 // ---------- X11 platform (raw protocol, unix socket) ----------
 // Window rec: 0 fd,1 win,2 gc,3 root,4 rid_base,5 rid_mask,
 // 6 rid_next,7 w,8 h,9 depth,10 rshift,11 gshift,12 bshift,
@@ -1588,7 +1625,7 @@ fn gui_intern_atom(fd: i64, name: &str) -> i64 {
   return atom;
 }
 fn window_open(title: &str, w: i64, h: i64) -> Window {
-  let rec: i64 = gui_rec(18);
+  let rec: i64 = gui_rec(24);
   let s0: i64 = gui_set(rec, 0, 0 - 1);
   let disp: i64 = gui_display_num();
   if disp < 0 { return Window { st: rec }; }
@@ -1774,6 +1811,14 @@ fn window_open(title: &str, w: i64, h: i64) -> Window {
   let wm_proto: i64 = gui_intern_atom(fd, "WM_PROTOCOLS");
   let wm_del: i64 = gui_intern_atom(fd, "WM_DELETE_WINDOW");
   let s13: i64 = gui_set(rec, 13, wm_del);
+  let clip_atom: i64 = gui_intern_atom(fd, "CLIPBOARD");
+  let utf8_atom: i64 = gui_intern_atom(fd, "UTF8_STRING");
+  let targets_atom: i64 = gui_intern_atom(fd, "TARGETS");
+  let prop_atom: i64 = gui_intern_atom(fd, "GUI_CLIP");
+  let sa18: i64 = gui_set(rec, 18, clip_atom);
+  let sa19: i64 = gui_set(rec, 19, utf8_atom);
+  let sa20: i64 = gui_set(rec, 20, targets_atom);
+  let sa21: i64 = gui_set(rec, 21, prop_atom);
   let mut p2: i64 = 0;
   p2 = gui_put8(prop, p2, 18);
   p2 = gui_put8(prop, p2, 0);
@@ -1927,6 +1972,12 @@ fn window_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
     if gui_get32(buf, 12) == gui_get(win.st, 13) { ev.kind = GUI_EV_CLOSE; }
   }
   else if code == 17 { ev.kind = GUI_EV_CLOSE; }
+  else if code == 30 {
+    let served: i64 = gui_x11_serve_selection(win, buf);
+  }
+  else if code == 29 {
+    let s29: i64 = gui_set(win.st, 22, 0);
+  }
   let f3: i64 = std_free(buf);
   if ev.kind == GUI_EV_NONE { return 0; }
   return 1;
@@ -2134,14 +2185,24 @@ fn canvas_save_png_string(cv: &Canvas, path: &String) -> i64 {
 // 66 max w 67 max h 68 width pct 69 height pct 70 label ptr
 // 71 label len 72 live 73 placeholder ptr 74 placeholder len
 // 75 step 76 scroll dir 77 virtual item h 78 virtual total
-// 79 virtual first 80 retained scroll
+// 79 virtual first 80 retained scroll 81 drag action
+// 82 drop action 83 open 84 header 85 direction
 struct El { priv st: i64 }
 static mut GUI_EL_LIVE: i64 = 0;
 struct ViewRuntime { priv st: i64 }
 struct Spring { priv st: i64 }
+decl fn gui_bidi_visual_bytes(ptr: i64, len: i64, out: i64) -> i64;
+decl fn gui_bidi_base(ptr: i64, len: i64) -> i64;
+decl fn gui_find_open_dialog(rec: i64) -> i64;
+decl fn gui_find_open_menu(rec: i64) -> i64;
+decl fn runtime_copy(rt: &mut ViewRuntime, root: &El) -> i64;
+decl fn runtime_paste(rt: &mut ViewRuntime, root: &El) -> i64;
+decl fn runtime_drag_start(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64;
+decl fn runtime_drag_move(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64;
+decl fn runtime_drag_end(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64;
 
 fn gui_el_new_rec(kind: i64) -> i64 {
-  let rec: i64 = gui_rec(84);
+  let rec: i64 = gui_rec(96);
   unsafe { GUI_EL_LIVE = GUI_EL_LIVE + 1; }
   let a: i64 = gui_set(rec, 0, kind);
   let b: i64 = gui_set(rec, 7, 0 - 1);
@@ -2532,6 +2593,18 @@ fn gui_el_measure_w_raw(rec: i64) -> i64 {
   }
   if kind == EL_SLIDER { return 160; }
   if kind == EL_PROGRESS { return 160; }
+  if kind == EL_MENU {
+    return gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
+      gui_get(rec, 23)) + 36 + pad * 2;
+  }
+  if kind == EL_MENU_ITEM {
+    return gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
+      gui_get(rec, 23)) + 24 + pad * 2;
+  }
+  if kind == EL_TABLE_CELL {
+    return gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
+      gui_get(rec, 23)) + 16 + pad * 2;
+  }
   if kind == EL_INPUT {
     let mut tw2: i64 = gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
       gui_get(rec, 23));
@@ -2572,6 +2645,16 @@ fn gui_el_measure_w_raw(rec: i64) -> i64 {
     if cols > 1 { gaps3 = gui_get(rec, 12) * (cols - 1); }
     return best * cols + gaps3 + pad * 2;
   }
+  if kind == EL_TABLE {
+    let cols2: i64 = gui_max(1, gui_get(rec, 50));
+    return best * cols2 + pad * 2;
+  }
+  if kind == EL_MENU {
+    let mut mw: i64 = gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
+      gui_get(rec, 23)) + 36;
+    if best + pad * 2 > mw { mw = best + pad * 2; }
+    return mw;
+  }
   return best + pad * 2;
 }
 fn gui_el_measure_w(rec: i64) -> i64 {
@@ -2600,6 +2683,8 @@ fn gui_el_measure_h_raw(rec: i64) -> i64 {
   if kind == EL_SLIDER { return 28 + pad * 2; }
   if kind == EL_PROGRESS { return 12 + pad * 2; }
   if kind == EL_INPUT { return 36 + pad * 2; }
+  if kind == EL_MENU_ITEM { return 32 + pad * 2; }
+  if kind == EL_TABLE_CELL { return 28 + pad * 2; }
   let n: i64 = gui_get(rec, 26);
   let mut best: i64 = 0;
   let mut sum: i64 = 0;
@@ -2632,6 +2717,22 @@ fn gui_el_measure_h_raw(rec: i64) -> i64 {
     let mut gaps3: i64 = 0;
     if flow > 1 { gaps3 = gui_get(rec, 12) * (flow - 1); }
     return sum + gaps3 + pad * 2;
+  }
+  if kind == EL_MENU {
+    if gui_get(rec, 83) == 0 { return 36 + pad * 2; }
+    return 36 + sum + pad * 2;
+  }
+  if kind == EL_DIALOG {
+    if gui_get(rec, 83) == 0 { return 0; }
+    let mut gaps5: i64 = 0;
+    if flow > 1 { gaps5 = gui_get(rec, 12) * (flow - 1); }
+    return 28 + sum + gaps5 + pad * 2;
+  }
+  if kind == EL_TABLE {
+    let cols3: i64 = gui_max(1, gui_get(rec, 50));
+    let mut rows3: i64 = 0;
+    if flow > 0 { rows3 = (flow + cols3 - 1) / cols3; }
+    return best * rows3 + pad * 2;
   }
   if kind == EL_GRID {
     let cols: i64 = gui_max(1, gui_get(rec, 50));
@@ -2943,6 +3044,58 @@ fn gui_el_layout(rec: i64, x: i64, y: i64, w_in: i64, h_in: i64, seed: i64) -> i
     }
     return count;
   }
+  if kind == EL_MENU {
+    let mut cursor_m: i64 = cy + 36;
+    i = 0;
+    while i < n {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      if gui_get(ch, 16) == 0 {
+        let mut mh: i64 = 0;
+        if gui_get(rec, 83) == 1 { mh = gui_el_child_h(ch, chh, cw); }
+        count = count + gui_el_layout(ch, cx, cursor_m, cw, mh,
+          hash + i + 1);
+        cursor_m = cursor_m + mh;
+      }
+      i = i + 1;
+    }
+    return count;
+  }
+  if kind == EL_DIALOG {
+    if gui_get(rec, 83) == 0 {
+      i = 0;
+      while i < n {
+        let ch: i64 = gui_el_child_rec(rec, i);
+        if gui_get(ch, 16) == 0 {
+          count = count + gui_el_layout(ch, cx, cy, 0, 0, hash + i + 1);
+        }
+        i = i + 1;
+      }
+      return count;
+    }
+    let r5: i64 = gui_el_layout_col(rec, cx, cy + 28, cw,
+      gui_max(0, chh - 28), hash);
+    return count + r5;
+  }
+  if kind == EL_TABLE {
+    let cols: i64 = gui_max(1, gui_get(rec, 50));
+    let mut cell_w: i64 = cw / cols;
+    if cell_w < 0 { cell_w = 0; }
+    let mut idx: i64 = 0;
+    i = 0;
+    while i < n {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      if gui_get(ch, 16) == 0 {
+        let col: i64 = idx % cols;
+        let row: i64 = idx / cols;
+        let sh: i64 = gui_el_child_h(ch, chh, cell_w);
+        count = count + gui_el_layout(ch, cx + col * cell_w,
+          cy + row * sh, cell_w, sh, hash + i + 1);
+        idx = idx + 1;
+      }
+      i = i + 1;
+    }
+    return count;
+  }
   if kind == EL_ROW {
     if gui_get(rec, 51) == 1 {
       let mut cursor_x: i64 = cx;
@@ -3068,6 +3221,28 @@ fn gui_el_paint(rec: i64, cv: &Canvas, rt: i64) -> i64 {
       if gui_get(rec, 60) == 1 { fill = color_rgb(64, 156, 255); }
     }
   }
+  if kind == EL_MENU { if fill < 0 { fill = color_rgb(24, 30, 42); } }
+  if kind == EL_MENU_ITEM {
+    if fill < 0 {
+      fill = color_rgb(24, 30, 42);
+      if gui_get(rec, 60) == 1 { fill = color_rgb(52, 64, 84); }
+    }
+  }
+  if kind == EL_DIALOG { if fill < 0 { fill = color_rgb(24, 30, 42); } }
+  if kind == EL_TABLE { if fill < 0 { fill = color_rgb(16, 20, 28); } }
+  if kind == EL_TABLE_CELL {
+    if fill < 0 {
+      fill = color_rgb(16, 20, 28);
+      if gui_get(rec, 84) == 1 { fill = color_rgb(52, 64, 84); }
+      if gui_get(rec, 60) == 1 { fill = color_rgb(64, 156, 255); }
+    }
+  }
+  if kind == EL_DIALOG {
+    if gui_get(rec, 83) == 1 {
+      let scrim: i64 = canvas_rect(cv, 0, 0, canvas_width(cv),
+        canvas_height(cv), color_rgb(8, 10, 14));
+    }
+  }
   if fill >= 0 {
     let rr: RoundedRect = RoundedRect { x: x, y: y, w: w, h: h, radius: gui_get(rec, 11), color: fill };
     let f: i64 = gui_rounded_fill(cv, &rr);
@@ -3109,8 +3284,22 @@ fn gui_el_paint(rec: i64, cv: &Canvas, rt: i64) -> i64 {
       let fr: i64 = std_free(geom);
     }
     if gui_get(rec, 61) == 0 {
-      let t: i64 = gui_text_bytes(cv, x + pad, y + pad,
-        gui_get(rec, 3), gui_get(rec, 4), fg);
+      let mut dir: i64 = gui_get(rec, 85);
+      if dir == 0 { dir = gui_bidi_base(gui_get(rec, 3), gui_get(rec, 4)); }
+      if dir == TEXT_DIR_RTL {
+        let vbuf: i64 = std_alloc(gui_get(rec, 4) + 16);
+        let vn: i64 = gui_bidi_visual_bytes(gui_get(rec, 3),
+          gui_get(rec, 4), vbuf);
+        let tw9: i64 = gui_text_width_bytes(vbuf, vn, gui_get(rec, 23));
+        let mut tx9: i64 = x + w - pad - tw9;
+        if tx9 < x + pad { tx9 = x + pad; }
+        let t9: i64 = gui_text_bytes(cv, tx9, y + pad, vbuf, vn, fg);
+        let fr9: i64 = std_free(vbuf);
+      }
+      if dir != TEXT_DIR_RTL {
+        let t: i64 = gui_text_bytes(cv, x + pad, y + pad,
+          gui_get(rec, 3), gui_get(rec, 4), fg);
+      }
     }
     let rs: i64 = gui_set(cv.st, 3, old_scale);
   }
@@ -3224,6 +3413,47 @@ fn gui_el_paint(rec: i64, cv: &Canvas, rt: i64) -> i64 {
     let krr: RoundedRect = RoundedRect { x: knob_x, y: y + 2, w: 18, h: h - 4, radius: 9, color: fg };
     let knob: i64 = gui_rounded_fill(cv, &krr);
   }
+  if kind == EL_MENU {
+    let old_scale7: i64 = gui_get(cv.st, 3);
+    let ss7: i64 = gui_set(cv.st, 3, gui_get(rec, 23));
+    let t7: i64 = gui_text_bytes(cv, x + pad + 6, y + 10,
+      gui_get(rec, 3), gui_get(rec, 4), fg);
+    let mut arrow: &str = ">";
+    if gui_get(rec, 83) == 1 { arrow = "v"; }
+    let t7b: i64 = canvas_text(cv, x + w - 20, y + 10, arrow, fg);
+    let rs7: i64 = gui_set(cv.st, 3, old_scale7);
+    let bo7: i64 = canvas_rect_outline(cv, x, y, w, h, color_rgb(52, 64, 84));
+  }
+  if kind == EL_MENU_ITEM {
+    if h > 0 {
+      let old_scale8: i64 = gui_get(cv.st, 3);
+      let ss8: i64 = gui_set(cv.st, 3, gui_get(rec, 23));
+      let t8: i64 = gui_text_bytes(cv, x + pad + 6,
+        y + (h - 16 * gui_get(rec, 23)) / 2,
+        gui_get(rec, 3), gui_get(rec, 4), fg);
+      let rs8: i64 = gui_set(cv.st, 3, old_scale8);
+    }
+  }
+  if kind == EL_DIALOG {
+    if gui_get(rec, 83) == 1 {
+      let old_scale9: i64 = gui_get(cv.st, 3);
+      let ss9: i64 = gui_set(cv.st, 3, gui_get(rec, 23));
+      let t9b: i64 = gui_text_bytes(cv, x + pad, y + pad,
+        gui_get(rec, 3), gui_get(rec, 4), fg);
+      let rs9: i64 = gui_set(cv.st, 3, old_scale9);
+      let bo9: i64 = canvas_rect_outline(cv, x, y, w, h,
+        color_rgb(64, 156, 255));
+    }
+  }
+  if kind == EL_TABLE_CELL {
+    let bo10: i64 = canvas_rect_outline(cv, x, y, w, h, color_rgb(52, 64, 84));
+    let old_scale10: i64 = gui_get(cv.st, 3);
+    let ss10: i64 = gui_set(cv.st, 3, gui_get(rec, 23));
+    let t10: i64 = gui_text_bytes(cv, x + pad + 4,
+      y + (h - 16 * gui_get(rec, 23)) / 2,
+      gui_get(rec, 3), gui_get(rec, 4), fg);
+    let rs10: i64 = gui_set(cv.st, 3, old_scale10);
+  }
   let n: i64 = gui_get(rec, 26);
   let mut saved_clip: i64 = gui_rec(5);
   if kind == EL_SCROLL {
@@ -3235,9 +3465,14 @@ fn gui_el_paint(rec: i64, cv: &Canvas, rt: i64) -> i64 {
     let cl: i64 = canvas_clip(cv, x, y, w, h);
   }
   let mut i: i64 = 0;
+  let mut paint_children: i64 = 1;
+  if kind == EL_DIALOG { if gui_get(rec, 83) == 0 { paint_children = 0; } }
+  if kind == EL_MENU { if gui_get(rec, 83) == 0 { paint_children = 0; } }
   while i < n {
-    let ch: i64 = gui_el_child_rec(rec, i);
-    let p: i64 = gui_el_paint(ch, cv, rt);
+    if paint_children == 1 {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      let p: i64 = gui_el_paint(ch, cv, rt);
+    }
     i = i + 1;
   }
   if kind == EL_SCROLL {
@@ -3477,7 +3712,19 @@ fn runtime_frame(rt: &mut ViewRuntime, root: &El, w: i64, h: i64, dt_ms: i64) ->
   return count;
 }
 fn runtime_paint(rt: &ViewRuntime, root: &El, cv: &Canvas) -> i64 {
-  return gui_el_paint(root.st, cv, rt.st);
+  let p: i64 = gui_el_paint(root.st, cv, rt.st);
+  if gui_get(rt.st, 17) == 1 {
+    let gx: i64 = gui_get(rt.st, 21) + 12;
+    let gy: i64 = gui_get(rt.st, 22) + 12;
+    let rr: RoundedRect = RoundedRect { x: gx, y: gy, w: 120, h: 32,
+      radius: 8, color: color_rgb(64, 156, 255) };
+    let g: i64 = gui_rounded_fill(cv, &rr);
+    if gui_get(rt.st, 29) > 0 {
+      let t: i64 = gui_text_bytes(cv, gx + 8, gy + 8, gui_get(rt.st, 28),
+        gui_get(rt.st, 29), color_rgb(230, 236, 245));
+    }
+  }
+  return p;
 }
 fn runtime_last_action(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 3); }
 fn runtime_last_value(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 13); }
@@ -3492,6 +3739,8 @@ fn runtime_free(rt: &mut ViewRuntime) -> i64 {
   if ann != 0 { let f3: i64 = std_free(ann); }
   let inp: i64 = gui_get(rt.st, 15);
   if inp != 0 { let f4: i64 = std_free(inp); }
+  let drag_label: i64 = gui_get(rt.st, 28);
+  if drag_label != 0 { let f6: i64 = std_free(drag_label); }
   let f5: i64 = std_free(rt.st);
   rt.st = 0;
   return 1;
@@ -3529,7 +3778,7 @@ fn gui_slider_set_from_x(rt: i64, rec: i64, x: i64) -> i64 {
   let fr: i64 = std_free(rect);
   return v;
 }
-fn gui_el_hit(rt: i64, rec: i64, x: i64, y: i64) -> i64 {
+fn gui_el_hit(rt: i64, rec: i64, x: i64, y: i64, parent: i64) -> i64 {
   if gui_get(rec, 59) == 1 { return 0; }
   let rect: i64 = gui_rec(4);
   let r: i64 = gui_el_rect(rec, rect);
@@ -3539,11 +3788,17 @@ fn gui_el_hit(rt: i64, rec: i64, x: i64, y: i64) -> i64 {
   if gui_get(rec, 0) == EL_SCROLL {
     if inside == false { return 0; }
   }
+  if gui_get(rec, 0) == EL_DIALOG {
+    if gui_get(rec, 83) == 0 { return 0; }
+  }
+  if gui_get(rec, 0) == EL_MENU_ITEM {
+    if gui_get(rec, 32) == 0 { return 0; }
+  }
   let n: i64 = gui_get(rec, 26);
   let mut i: i64 = n - 1;
   while i >= 0 {
     let ch: i64 = gui_el_child_rec(rec, i);
-    let hit: i64 = gui_el_hit(rt, ch, x, y);
+    let hit: i64 = gui_el_hit(rt, ch, x, y, rec);
     if hit != 0 { return hit; }
     i = i - 1;
   }
@@ -3565,17 +3820,62 @@ fn gui_el_hit(rt: i64, rec: i64, x: i64, y: i64) -> i64 {
     if kind == EL_TAB {
       let t3: i64 = gui_set(rec, 60, 1);
     }
+    if kind == EL_MENU {
+      let t4: i64 = gui_set(rec, 83, 1 - gui_get(rec, 83));
+      if gui_get(rec, 19) != 0 { return gui_get(rec, 19); }
+      return 1;
+    }
+    if kind == EL_MENU_ITEM {
+      let t5: i64 = gui_set(rec, 60, 1);
+      if parent != 0 {
+        if gui_get(parent, 0) == EL_MENU {
+          let t6: i64 = gui_set(parent, 83, 0);
+        }
+      }
+    }
+    if kind == EL_TABLE_CELL {
+      let t7: i64 = gui_set(rec, 60, 1);
+      if parent != 0 {
+        if gui_get(parent, 0) == EL_TABLE {
+          let mut ci: i64 = 0;
+          let cn: i64 = gui_get(parent, 26);
+          while ci < cn {
+            if gui_el_child_rec(parent, ci) == rec {
+              let t8: i64 = gui_set(parent, 56, ci);
+            }
+            ci = ci + 1;
+          }
+        }
+      }
+    }
     if gui_get(rec, 19) != 0 { return gui_get(rec, 19); }
   }
   return 0;
 }
 fn runtime_click(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64 {
-  let action: i64 = gui_el_hit(rt.st, root.st, x, y);
+  let dialog: i64 = gui_find_open_dialog(root.st);
+  if dialog != 0 {
+    let rect: i64 = gui_rec(4);
+    let r: i64 = gui_el_rect(dialog, rect);
+    let inside: bool = gui_inside(x, y, gui_get(rect, 0), gui_get(rect, 1),
+      gui_get(rect, 2), gui_get(rect, 3));
+    let fr: i64 = std_free(rect);
+    if inside == false {
+      // modal: outside click is a close request, nothing else hits
+      let action0: i64 = gui_get(dialog, 19);
+      let s0: i64 = gui_set(rt.st, 3, action0);
+      return action0;
+    }
+  }
+  let action: i64 = gui_el_hit(rt.st, root.st, x, y, 0);
   let s: i64 = gui_set(rt.st, 3, action);
   return action;
 }
 fn runtime_move(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64 {
-  let action: i64 = gui_el_hit(rt.st, root.st, x, y);
+  if gui_get(rt.st, 17) == 1 {
+    return runtime_drag_move(rt, root, x, y);
+  }
+  let action: i64 = gui_el_hit(rt.st, root.st, x, y, 0);
   return action;
 }
 fn gui_el_wheel(rt: i64, rec: i64, x: i64, y: i64, delta: i64) -> i64 {
@@ -3625,6 +3925,12 @@ fn runtime_wheel(rt: &mut ViewRuntime, root: &El, x: i64, y: i64, delta: i64) ->
 fn gui_collect_focusable(rec: i64, out: i64, count: i64) -> i64 {
   let mut n: i64 = count;
   if gui_get(rec, 59) == 1 { return n; }
+  if gui_get(rec, 0) == EL_DIALOG {
+    if gui_get(rec, 83) == 0 { return n; }
+  }
+  if gui_get(rec, 0) == EL_MENU_ITEM {
+    if gui_get(rec, 32) == 0 { return n; }
+  }
   if gui_get(rec, 21) == 1 {
     if n < 256 {
       let a: i64 = gui_set(out, n * 4, gui_get(rec, 44));
@@ -3730,6 +4036,25 @@ fn runtime_text(rt: &mut ViewRuntime, root: &El, text: &str) -> i64 {
 fn runtime_key(rt: &mut ViewRuntime, root: &El, key: i64) -> i64 {
   if key == 9 { let a: i64 = runtime_focus_next(rt, root); return 0; }
   if key == 65289 { let a2: i64 = runtime_focus_prev(rt, root); return 0; }
+  if key == 1000003 { return runtime_copy(rt, root); }
+  if key == 1000016 { return runtime_paste(rt, root); }
+  if key == 65307 {
+    let dialog: i64 = gui_find_open_dialog(root.st);
+    if dialog != 0 {
+      let c1: i64 = gui_set(dialog, 83, 0);
+      let act: i64 = gui_get(dialog, 19);
+      let s1: i64 = gui_set(rt.st, 3, act);
+      return act;
+    }
+    let menu: i64 = gui_find_open_menu(root.st);
+    if menu != 0 {
+      let c2: i64 = gui_set(menu, 83, 0);
+      let act2: i64 = gui_get(menu, 19);
+      let s2: i64 = gui_set(rt.st, 3, act2);
+      return act2;
+    }
+    return 0;
+  }
   let out: i64 = gui_rec(1024);
   let n: i64 = gui_collect_focusable(root.st, out, 0);
   let idx: i64 = gui_focus_index(rt.st, out, n);
@@ -3757,6 +4082,10 @@ fn runtime_key(rt: &mut ViewRuntime, root: &El, key: i64) -> i64 {
       return action;
     } }
     return 0;
+  }
+  if kind == EL_MENU_ITEM {
+    if key == 65364 { let fn1: i64 = runtime_focus_next(rt, root); return 0; }
+    if key == 65362 { let fp1: i64 = runtime_focus_prev(rt, root); return 0; }
   }
   if kind == EL_SLIDER {
     let step: i64 = gui_max(1, gui_get(rec, 75));
@@ -3852,6 +4181,11 @@ fn gui_kind_name(kind: i64) -> &str {
   if kind == EL_SPACER { return "spacer"; }
   if kind == EL_TABS { return "tabs"; }
   if kind == EL_TAB { return "tab"; }
+  if kind == EL_MENU { return "menu"; }
+  if kind == EL_MENU_ITEM { return "menuitem"; }
+  if kind == EL_DIALOG { return "dialog"; }
+  if kind == EL_TABLE { return "table"; }
+  if kind == EL_TABLE_CELL { return "cell"; }
   return "box";
 }
 fn gui_tree_rec(rec: i64, depth: i64, out: &mut String) -> i64 {
@@ -3925,6 +4259,20 @@ fn gui_tree_rec(rec: i64, depth: i64, out: &mut String) -> i64 {
   }
   if gui_get(rec, 72) == 1 {
     let lv1: bool = string_push_str(out, " live");
+  }
+  if gui_get(rec, 0) == EL_MENU {
+    let op1: bool = string_push_str(out, " open=");
+    let op2: bool = gui_push_signed(out, gui_get(rec, 83));
+  }
+  if gui_get(rec, 0) == EL_DIALOG {
+    let op3: bool = string_push_str(out, " open=");
+    let op4: bool = gui_push_signed(out, gui_get(rec, 83));
+  }
+  if gui_get(rec, 81) != 0 {
+    let dr1: bool = string_push_str(out, " draggable");
+  }
+  if gui_get(rec, 82) != 0 {
+    let dr2: bool = string_push_str(out, " drop-target");
   }
   if gui_get(rec, 19) != 0 {
     let p1: bool = string_push_str(out, " action=");
@@ -4021,6 +4369,14 @@ fn gui_a11y_rec(rec: i64, depth: i64, out: &mut String) -> i64 {
     let v9: bool = string_push_str(out, " max=");
     let v10: bool = gui_push_signed(out, gui_get(rec, 58));
   }
+  if kind == EL_MENU {
+    let e1: bool = string_push_str(out, " expanded=");
+    let e2: bool = gui_push_signed(out, gui_get(rec, 83));
+  }
+  if kind == EL_DIALOG {
+    let e3: bool = string_push_str(out, " modal open=");
+    let e4: bool = gui_push_signed(out, gui_get(rec, 83));
+  }
   if gui_get(rec, 21) == 1 {
     let f1: bool = string_push_str(out, " focusable");
   }
@@ -4070,7 +4426,8 @@ fn runtime_announcement(rt: &ViewRuntime, out: &mut String) -> i64 {
 }
 // Scripted input, Rune --script style. Lines:
 //   click X Y | move X Y | key CODE | wait MS
-//   wheel X Y DELTA | type TEXT | focus
+//   wheel X Y DELTA | type TEXT | focus | drag X1 Y1 X2 Y2
+//   copy | paste
 // wait advances springs on the same tree in 16ms steps.
 fn gui_script_int(ptr: i64, len: i64, pos: i64, out: i64) -> i64 {
   let mut i: i64 = pos;
@@ -4161,6 +4518,25 @@ fn gui_runtime_script_ptr(rt: &mut ViewRuntime, root: &El, ptr: i64, len: i64) -
       let r3: i64 = gui_script_int(ptr, line_end, gui_get(out, 1), out);
       last = runtime_wheel(rt, root, x, y, gui_get(out, 0));
     }
+    if gui_word_eq(ptr, pos, wlen, "drag") {
+      let r1: i64 = gui_script_int(ptr, line_end, wend, out);
+      let x1: i64 = gui_get(out, 0);
+      let r2: i64 = gui_script_int(ptr, line_end, gui_get(out, 1), out);
+      let y1: i64 = gui_get(out, 0);
+      let r3: i64 = gui_script_int(ptr, line_end, gui_get(out, 1), out);
+      let x2: i64 = gui_get(out, 0);
+      let r4: i64 = gui_script_int(ptr, line_end, gui_get(out, 1), out);
+      let y2: i64 = gui_get(out, 0);
+      let ds: i64 = runtime_drag_start(rt, root, x1, y1);
+      let dm: i64 = runtime_drag_move(rt, root, x2, y2);
+      last = runtime_drag_end(rt, root, x2, y2);
+    }
+    if gui_word_eq(ptr, pos, wlen, "copy") {
+      last = runtime_copy(rt, root);
+    }
+    if gui_word_eq(ptr, pos, wlen, "paste") {
+      last = runtime_paste(rt, root);
+    }
     if gui_word_eq(ptr, pos, wlen, "focus") {
       let fa: i64 = runtime_focus_next(rt, root);
     }
@@ -4214,6 +4590,1354 @@ fn runtime_script_string(rt: &mut ViewRuntime, root: &El, script: &String) -> i6
   return gui_runtime_script_ptr(rt, root, ptr, string_len(script));
 }
 
+
+
+// ---------- depth2: menu/dialog/table/drag/clipboard/bidi ----------
+// El slots added: 81 drag action 82 drop action 83 open
+// 84 header 85 direction. Runtime slots added: 17 dragging
+// 18 drag action 19 drag start x 20 drag start y 21 drag x
+// 22 drag y 23 last drop action 24 drag source hash
+// 28 drag label ptr 29 drag label len.
+fn el_menu(text: &str) -> El {
+  let e: El = el_new(EL_MENU);
+  let s: i64 = el_text_set(&e, text);
+  let f: i64 = el_focusable(&e, 1);
+  let ro: i64 = el_role(&e, "menu");
+  let lb: i64 = el_label(&e, text);
+  return e;
+}
+fn el_menu_item(text: &str) -> El {
+  let e: El = el_new(EL_MENU_ITEM);
+  let s: i64 = el_text_set(&e, text);
+  let f: i64 = el_focusable(&e, 1);
+  let ro: i64 = el_role(&e, "menuitem");
+  let lb: i64 = el_label(&e, text);
+  return e;
+}
+fn el_dialog(title: &str) -> El {
+  let e: El = el_new(EL_DIALOG);
+  let s: i64 = el_text_set(&e, title);
+  let o: i64 = gui_set(e.st, 83, 1);
+  let p: i64 = el_padding(&e, 16);
+  let g: i64 = el_gap(&e, 10);
+  let r: i64 = el_radius(&e, 12);
+  let ro: i64 = el_role(&e, "dialog");
+  let lb: i64 = el_label(&e, title);
+  return e;
+}
+fn view_table(cols: i64) -> El {
+  let e: El = el_new(EL_TABLE);
+  let c: i64 = el_columns(&e, gui_max(1, cols));
+  let ro: i64 = el_role(&e, "table");
+  return e;
+}
+fn el_table_cell(text: &str) -> El {
+  let e: El = el_new(EL_TABLE_CELL);
+  let s: i64 = el_text_set(&e, text);
+  let f: i64 = el_focusable(&e, 1);
+  let ro: i64 = el_role(&e, "cell");
+  let lb: i64 = el_label(&e, text);
+  return e;
+}
+fn el_table_header(text: &str) -> El {
+  let e: El = el_table_cell(text);
+  let hd: i64 = gui_set(e.st, 84, 1);
+  let ro: i64 = el_role(&e, "columnheader");
+  return e;
+}
+fn el_open(e: &El, open: i64) -> i64 { return gui_set(e.st, 83, open); }
+fn el_is_open(e: &El) -> i64 { return gui_get(e.st, 83); }
+fn el_draggable(e: &El, action: i64) -> i64 {
+  let f: i64 = el_focusable(e, 1);
+  return gui_set(e.st, 81, action);
+}
+fn el_drop_target(e: &El, action: i64) -> i64 { return gui_set(e.st, 82, action); }
+fn el_direction(e: &El, dir: i64) -> i64 { return gui_set(e.st, 85, dir); }
+fn gui_find_open_dialog(rec: i64) -> i64 {
+  if gui_get(rec, 0) == EL_DIALOG {
+    if gui_get(rec, 83) == 1 { return rec; }
+  }
+  let n: i64 = gui_get(rec, 26);
+  let mut i: i64 = n - 1;
+  while i >= 0 {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    let hit: i64 = gui_find_open_dialog(ch);
+    if hit != 0 { return hit; }
+    i = i - 1;
+  }
+  return 0;
+}
+fn gui_find_open_menu(rec: i64) -> i64 {
+  if gui_get(rec, 0) == EL_MENU {
+    if gui_get(rec, 83) == 1 { return rec; }
+  }
+  let n: i64 = gui_get(rec, 26);
+  let mut i: i64 = 0;
+  while i < n {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    let hit: i64 = gui_find_open_menu(ch);
+    if hit != 0 { return hit; }
+    i = i + 1;
+  }
+  return 0;
+}
+// ---- clipboard: in-process store + X11 selection (below) ----
+static mut GUI_CLIP_PTR: i64 = 0;
+static mut GUI_CLIP_LEN: i64 = 0;
+fn gui_clip_set_bytes(ptr: i64, len: i64) -> i64 {
+  unsafe {
+    if GUI_CLIP_PTR != 0 { let fr: i64 = std_free(GUI_CLIP_PTR); }
+    GUI_CLIP_PTR = std_alloc(len + 8);
+    let mut i: i64 = 0;
+    while i < len {
+      store8(GUI_CLIP_PTR, i, load8(ptr, i));
+      i = i + 1;
+    }
+    store8(GUI_CLIP_PTR, len, 0);
+    GUI_CLIP_LEN = len;
+    return len;
+  }
+}
+fn clipboard_set(text: &str) -> i64 {
+  unsafe { return gui_clip_set_bytes(str_ptr(text), text.len()); }
+}
+fn clipboard_get(out: &mut String) -> i64 {
+  unsafe {
+    let mut i: i64 = 0;
+    while i < GUI_CLIP_LEN {
+      let p: bool = string_push_byte(out, load8(GUI_CLIP_PTR, i));
+      i = i + 1;
+    }
+    return GUI_CLIP_LEN;
+  }
+}
+fn clipboard_clear() -> i64 {
+  unsafe {
+    if GUI_CLIP_PTR != 0 { let fr: i64 = std_free(GUI_CLIP_PTR); }
+    GUI_CLIP_PTR = 0;
+    GUI_CLIP_LEN = 0;
+    return 1;
+  }
+}
+fn clipboard_has() -> i64 {
+  unsafe { if GUI_CLIP_LEN > 0 { return 1; } return 0; }
+}
+fn clipboard_len() -> i64 {
+  unsafe { return GUI_CLIP_LEN; }
+}
+fn gui_focused_rec(rt: &mut ViewRuntime, root: &El) -> i64 {
+  let out: i64 = gui_rec(1024);
+  let n: i64 = gui_collect_focusable(root.st, out, 0);
+  let idx: i64 = gui_focus_index(rt.st, out, n);
+  let mut rec: i64 = 0;
+  if idx >= 0 { rec = gui_get(out, idx * 4 + 2); }
+  let fr: i64 = std_free(out);
+  return rec;
+}
+fn runtime_copy(rt: &mut ViewRuntime, root: &El) -> i64 {
+  let rec: i64 = gui_focused_rec(rt, root);
+  if rec == 0 { return 0; }
+  if gui_get(rec, 4) == 0 { return 0; }
+  let n: i64 = gui_clip_set_bytes(gui_get(rec, 3), gui_get(rec, 4));
+  return n;
+}
+fn runtime_paste(rt: &mut ViewRuntime, root: &El) -> i64 {
+  let rec: i64 = gui_focused_rec(rt, root);
+  if rec == 0 { return 0; }
+  if gui_get(rec, 0) != EL_INPUT { return 0; }
+  unsafe {
+    if GUI_CLIP_LEN == 0 { return 0; }
+    let ap: i64 = gui_el_append_text(rec, GUI_CLIP_PTR, GUI_CLIP_LEN);
+  }
+  let st: i64 = gui_runtime_store_input(rt.st, rec);
+  let action: i64 = gui_get(rec, 19);
+  let s: i64 = gui_set(rt.st, 3, action);
+  return action;
+}
+// ---- drag and drop (pointer capture in the runtime) ----
+fn gui_find_drag_slot(rec: i64, x: i64, y: i64, slot: i64) -> i64 {
+  if gui_get(rec, 59) == 1 { return 0; }
+  if gui_get(rec, 0) == EL_DIALOG {
+    if gui_get(rec, 83) == 0 { return 0; }
+  }
+  let n: i64 = gui_get(rec, 26);
+  let mut i: i64 = n - 1;
+  while i >= 0 {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    let hit: i64 = gui_find_drag_slot(ch, x, y, slot);
+    if hit != 0 { return hit; }
+    i = i - 1;
+  }
+  let rect: i64 = gui_rec(4);
+  let r: i64 = gui_el_rect(rec, rect);
+  let inside: bool = gui_inside(x, y, gui_get(rect, 0), gui_get(rect, 1),
+    gui_get(rect, 2), gui_get(rect, 3));
+  let fr: i64 = std_free(rect);
+  if inside {
+    if gui_get(rec, slot) != 0 { return rec; }
+  }
+  return 0;
+}
+fn runtime_drag_start(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64 {
+  let rec: i64 = gui_find_drag_slot(root.st, x, y, 81);
+  if rec == 0 { return 0; }
+  let a: i64 = gui_set(rt.st, 17, 1);
+  let b: i64 = gui_set(rt.st, 18, gui_get(rec, 81));
+  let c: i64 = gui_set(rt.st, 19, x);
+  let d: i64 = gui_set(rt.st, 20, y);
+  let e: i64 = gui_set(rt.st, 21, x);
+  let f: i64 = gui_set(rt.st, 22, y);
+  let g: i64 = gui_set(rt.st, 24, gui_get(rec, 44));
+  let old: i64 = gui_get(rt.st, 28);
+  if old != 0 { let fr: i64 = std_free(old); }
+  let len: i64 = gui_get(rec, 4);
+  let buf: i64 = std_alloc(len + 8);
+  let mut i: i64 = 0;
+  while i < len {
+    unsafe { store8(buf, i, load8(gui_get(rec, 3), i)); }
+    i = i + 1;
+  }
+  let h: i64 = gui_set(rt.st, 28, buf);
+  let j: i64 = gui_set(rt.st, 29, len);
+  let k: i64 = gui_set(rt.st, 4, gui_get(rec, 44));
+  return gui_get(rec, 81);
+}
+fn runtime_drag_move(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64 {
+  if gui_get(rt.st, 17) == 0 { return 0; }
+  let a: i64 = gui_set(rt.st, 21, x);
+  let b: i64 = gui_set(rt.st, 22, y);
+  return gui_get(rt.st, 18);
+}
+fn runtime_drag_end(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64 {
+  if gui_get(rt.st, 17) == 0 { return 0; }
+  let a: i64 = gui_set(rt.st, 21, x);
+  let b: i64 = gui_set(rt.st, 22, y);
+  let rec: i64 = gui_find_drag_slot(root.st, x, y, 82);
+  let mut drop_action: i64 = 0;
+  if rec != 0 { drop_action = gui_get(rec, 82); }
+  let c: i64 = gui_set(rt.st, 17, 0);
+  let d: i64 = gui_set(rt.st, 23, drop_action);
+  if drop_action != 0 {
+    let e: i64 = gui_set(rt.st, 3, drop_action);
+    return drop_action;
+  }
+  return 0;
+}
+fn runtime_dragging(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 17); }
+fn runtime_drag_x(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 21); }
+fn runtime_drag_y(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 22); }
+fn runtime_last_drop(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 23); }
+// ---- bidi: UAX#9 subset (strong runs, base direction) ----
+// Classes: 1 strong LTR, 2 strong RTL, 0 neutral/weak.
+// HONEST LIMIT: no explicit embeddings/overrides, no Arabic
+// joining/shaping, no mirrored glyphs; runs only.
+fn gui_bidi_class(cp: i64) -> i64 {
+  if cp >= 1424 { if cp <= 1535 { return 2; } }
+  if cp >= 1536 { if cp <= 1791 {
+    if cp >= 1632 { if cp <= 1641 { return 0; } }
+    return 2;
+  } }
+  if cp >= 1872 { if cp <= 1919 { return 2; } }
+  if cp >= 2208 { if cp <= 2303 { return 2; } }
+  if cp >= 64285 { if cp <= 65023 { return 2; } }
+  if cp >= 65136 { if cp <= 65279 { return 2; } }
+  if cp >= 65 { if cp <= 90 { return 1; } }
+  if cp >= 97 { if cp <= 122 { return 1; } }
+  if cp >= 192 { if cp <= 591 { return 1; } }
+  if cp >= 880 { if cp <= 1023 { return 1; } }
+  if cp >= 1024 { if cp <= 1327 { return 1; } }
+  if cp >= 2304 { if cp <= 7935 { return 1; } }
+  if cp >= 19968 { if cp <= 40959 { return 1; } }
+  if cp >= 12352 { if cp <= 12447 { return 1; } }
+  if cp >= 44032 { if cp <= 55215 { return 1; } }
+  return 0;
+}
+fn gui_bidi_base(ptr: i64, len: i64) -> i64 {
+  let mut i: i64 = 0;
+  while i < len {
+    let cp: i64 = gui_utf8_cp(ptr, i);
+    let cls: i64 = gui_bidi_class(cp);
+    if cls == 2 { return TEXT_DIR_RTL; }
+    if cls == 1 { return TEXT_DIR_LTR; }
+    i = i + gui_utf8_len(ptr, i);
+  }
+  return TEXT_DIR_LTR;
+}
+fn text_direction(text: &str) -> i64 {
+  unsafe { return gui_bidi_base(str_ptr(text), text.len()); }
+}
+fn text_is_rtl(text: &str) -> i64 {
+  if text_direction(text) == TEXT_DIR_RTL { return 1; }
+  return 0;
+}
+fn gui_bidi_runs_bytes(ptr: i64, len: i64) -> i64 {
+  let mut runs: i64 = 0;
+  let mut prev: i64 = 0;
+  let mut i: i64 = 0;
+  while i < len {
+    let cp: i64 = gui_utf8_cp(ptr, i);
+    let cls: i64 = gui_bidi_class(cp);
+    if cls != 0 {
+      if cls != prev { runs = runs + 1; prev = cls; }
+    }
+    i = i + gui_utf8_len(ptr, i);
+  }
+  return runs;
+}
+fn text_bidi_runs(text: &str) -> i64 {
+  unsafe { return gui_bidi_runs_bytes(str_ptr(text), text.len()); }
+}
+// Write visual-order bytes to out (caller: len+16). Neutrals
+// between same-direction runs join them; neutrals between
+// different runs take the base direction. RTL runs reverse
+// by cluster so Bangla marks stay with their base.
+fn gui_bidi_visual_bytes(ptr: i64, len: i64, out: i64) -> i64 {
+  if len == 0 { return 0; }
+  let base: i64 = gui_bidi_base(ptr, len);
+  // cluster table: start, end, class (4 slots each)
+  let cap: i64 = len + 2;
+  let tab: i64 = gui_rec(cap * 4);
+  let mut n: i64 = 0;
+  let mut i: i64 = 0;
+  while i < len {
+    let end: i64 = gui_cluster_end(ptr, len, i);
+    let cp: i64 = gui_utf8_cp(ptr, i);
+    let a: i64 = gui_set(tab, n * 4, i);
+    let b: i64 = gui_set(tab, n * 4 + 1, end);
+    let c: i64 = gui_set(tab, n * 4 + 2, gui_bidi_class(cp));
+    n = n + 1;
+    i = end;
+  }
+  // resolve neutrals
+  let mut k: i64 = 0;
+  while k < n {
+    if gui_get(tab, k * 4 + 2) == 0 {
+      let mut before: i64 = 0;
+      let mut j: i64 = k - 1;
+      while j >= 0 {
+        if gui_get(tab, j * 4 + 2) != 0 { before = gui_get(tab, j * 4 + 2); j = 0 - 1; }
+        else { j = j - 1; }
+      }
+      let mut after: i64 = 0;
+      let mut j2: i64 = k + 1;
+      while j2 < n {
+        if gui_get(tab, j2 * 4 + 2) != 0 { after = gui_get(tab, j2 * 4 + 2); j2 = n; }
+        else { j2 = j2 + 1; }
+      }
+      let mut cls: i64 = base;
+      if before != 0 { if before == after { cls = before; } }
+      let s: i64 = gui_set(tab, k * 4 + 2, cls);
+    }
+    k = k + 1;
+  }
+  // run table: first cluster, count, class
+  let runs_tab: i64 = gui_rec((n + 1) * 4);
+  let mut rn: i64 = 0;
+  k = 0;
+  while k < n {
+    let cls: i64 = gui_get(tab, k * 4 + 2);
+    let mut cnt: i64 = 0;
+    while k + cnt < n {
+      if gui_get(tab, (k + cnt) * 4 + 2) != cls { break; }
+      cnt = cnt + 1;
+    }
+    let a: i64 = gui_set(runs_tab, rn * 4, k);
+    let b: i64 = gui_set(runs_tab, rn * 4 + 1, cnt);
+    let c: i64 = gui_set(runs_tab, rn * 4 + 2, cls);
+    rn = rn + 1;
+    k = k + cnt;
+  }
+  let mut pos: i64 = 0;
+  let mut ri: i64 = 0;
+  while ri < rn {
+    let mut r: i64 = ri;
+    if base == TEXT_DIR_RTL { r = rn - 1 - ri; }
+    let first: i64 = gui_get(runs_tab, r * 4);
+    let cnt: i64 = gui_get(runs_tab, r * 4 + 1);
+    let cls: i64 = gui_get(runs_tab, r * 4 + 2);
+    let mut ci: i64 = 0;
+    while ci < cnt {
+      let mut cidx: i64 = first + ci;
+      if cls == 2 { cidx = first + cnt - 1 - ci; }
+      let start: i64 = gui_get(tab, cidx * 4);
+      let end: i64 = gui_get(tab, cidx * 4 + 1);
+      pos = gui_copy_bytes(out, pos, ptr, start, end - start);
+      ci = ci + 1;
+    }
+    ri = ri + 1;
+  }
+  let f1: i64 = std_free(tab);
+  let f2: i64 = std_free(runs_tab);
+  return pos;
+}
+fn text_bidi_visual(text: &str, out: &mut String) -> i64 {
+  let buf: i64 = std_alloc(text.len() + 16);
+  let mut n: i64 = 0;
+  unsafe { n = gui_bidi_visual_bytes(str_ptr(text), text.len(), buf); }
+  let mut i: i64 = 0;
+  while i < n {
+    unsafe { let p: bool = string_push_byte(out, load8(buf, i)); }
+    i = i + 1;
+  }
+  let fr: i64 = std_free(buf);
+  return n;
+}
+// ---- font discovery: scan font dirs, parse sfnt headers ----
+// HONEST LIMIT: discovery + cmap/head probe only; rendering
+// still uses the embedded bitmap font (no TTF rasterizer).
+static mut GUI_FONT_TAB: i64 = 0;
+static mut GUI_FONT_N: i64 = 0;
+static mut GUI_FONT_DONE: i64 = 0;
+fn gui_font_ext(ptr: i64, len: i64) -> i64 {
+  if len < 4 { return 0; }
+  let mut b0: i64 = 0; let mut b1: i64 = 0;
+  let mut b2: i64 = 0; let mut b3: i64 = 0;
+  unsafe {
+    b0 = load8(ptr, len - 4); b1 = load8(ptr, len - 3);
+    b2 = load8(ptr, len - 2); b3 = load8(ptr, len - 1);
+  }
+  if b0 != 46 { return 0; }
+  if b1 == 116 { if b2 == 116 { if b3 == 102 { return 1; } } }
+  if b1 == 111 { if b2 == 116 { if b3 == 102 { return 1; } } }
+  if b1 == 116 { if b2 == 116 { if b3 == 99 { return 1; } } }
+  return 0;
+}
+fn gui_font_add(ptr: i64, len: i64) -> i64 {
+  unsafe {
+    if GUI_FONT_N >= 4096 { return 0; }
+    if GUI_FONT_TAB == 0 { GUI_FONT_TAB = gui_rec(4096 * 2); }
+    let copy: i64 = std_alloc(len + 8);
+    let mut i: i64 = 0;
+    while i < len {
+      store8(copy, i, load8(ptr, i));
+      i = i + 1;
+    }
+    store8(copy, len, 0);
+    let a: i64 = gui_set(GUI_FONT_TAB, GUI_FONT_N * 2, copy);
+    let b: i64 = gui_set(GUI_FONT_TAB, GUI_FONT_N * 2 + 1, len);
+    GUI_FONT_N = GUI_FONT_N + 1;
+    return 1;
+  }
+}
+// std fs path APIs take C strings via str_ptr; a String is
+// not NUL-terminated, so hand them a NUL-appended copy.
+fn gui_str_nul_copy(src: &String, out: &mut String) -> i64 {
+  let mut i: i64 = 0;
+  while i < string_len(src) {
+    let b: i64 = string_byte_at(src, i);
+    if b == 0 { i = string_len(src); }
+    else {
+      let p: bool = string_push_byte(out, b);
+      i = i + 1;
+    }
+  }
+  let z: bool = string_push_byte(out, 0);
+  return string_len(out);
+}
+fn gui_font_scan(path: &String, depth: i64) -> i64 {
+  if depth > 4 { return 0; }
+  let mut clean: String = string_new();
+  let ci: i64 = string_init(&mut clean);
+  let mut cj: i64 = 0;
+  while cj < string_len(path) {
+    let cb: i64 = string_byte_at(path, cj);
+    if cb == 0 { cj = string_len(path); }
+    else {
+      let cp: bool = string_push_byte(&mut clean, cb);
+      cj = cj + 1;
+    }
+  }
+  let mut cpath: String = string_new();
+  let cpi: i64 = string_init(&mut cpath);
+  let cpn: i64 = gui_str_nul_copy(&clean, &mut cpath);
+  let mut reader: DirReader = dir_reader_new();
+  let opened: Result<i64, i64> = dir_open(string_slice(&cpath), &mut reader);
+  let mut is_open: i64 = 0;
+  match opened { Ok(v) => { is_open = 1; } Err(e) => { is_open = 0; } }
+  if is_open == 0 { return 0; }
+  let mut count: i64 = 0;
+  let mut go: i64 = 1;
+  while go == 1 {
+    let mut name: String = string_new();
+    let ni: i64 = string_init(&mut name);
+    let step: Result<bool, i64> = dir_next(&mut reader, &mut name);
+    let mut more: i64 = 0;
+    match step { Ok(v) => { if v { more = 1; } } Err(e) => { more = 0; } }
+    if more == 0 { go = 0; }
+    if more == 1 {
+      count = count + 1;
+      let mut full: String = string_new();
+      let fi: i64 = string_init(&mut full);
+      let mut j: i64 = 0;
+      while j < string_len(&clean) {
+        let p: bool = string_push_byte(&mut full, string_byte_at(&clean, j));
+        j = j + 1;
+      }
+      let slash: bool = string_push_str(&mut full, "/");
+      j = 0;
+      while j < string_len(&name) {
+        let p2: bool = string_push_byte(&mut full, string_byte_at(&name, j));
+        j = j + 1;
+      }
+      let mut cfull: String = string_new();
+      let cfi: i64 = string_init(&mut cfull);
+      let cfn: i64 = gui_str_nul_copy(&full, &mut cfull);
+      if path_is_dir(string_slice(&cfull)) {
+        let r: i64 = gui_font_scan(&full, depth + 1);
+      }
+      if path_is_file(string_slice(&cfull)) {
+        let mut is_font: i64 = 0;
+        unsafe { is_font = gui_font_ext(string_data_ptr(&full), string_len(&full)); }
+        if is_font == 1 {
+          unsafe { let ad: i64 = gui_font_add(string_data_ptr(&full), string_len(&full)); }
+        }
+      }
+    }
+  }
+  let closed: i64 = dir_close(&mut reader);
+  return count;
+}
+fn gui_font_scan_str(path: &str) -> i64 {
+  let mut s: String = string_new();
+  let si: i64 = string_init(&mut s);
+  let p: bool = string_push_str(&mut s, path);
+  return gui_font_scan(&s, 0);
+}
+fn font_discover() -> i64 {
+  unsafe {
+    if GUI_FONT_DONE == 1 { return GUI_FONT_N; }
+    GUI_FONT_DONE = 1;
+  }
+  let a: i64 = gui_font_scan_str("/usr/share/fonts");
+  let b: i64 = gui_font_scan_str("/usr/local/share/fonts");
+  let mut home: String = string_new();
+  let hi: i64 = string_init(&mut home);
+  if env_get("HOME", &mut home) {
+    let mut p1: String = string_new();
+    let p1i: i64 = string_init(&mut p1);
+    let mut j: i64 = 0;
+    while j < string_len(&home) {
+      let p: bool = string_push_byte(&mut p1, string_byte_at(&home, j));
+      j = j + 1;
+    }
+    let s1: bool = string_push_str(&mut p1, "/.local/share/fonts");
+    let r1: i64 = gui_font_scan(&p1, 0);
+    let mut p2: String = string_new();
+    let p2i: i64 = string_init(&mut p2);
+    j = 0;
+    while j < string_len(&home) {
+      let p3: bool = string_push_byte(&mut p2, string_byte_at(&home, j));
+      j = j + 1;
+    }
+    let s2: bool = string_push_str(&mut p2, "/.fonts");
+    let r2: i64 = gui_font_scan(&p2, 0);
+  }
+  unsafe { return GUI_FONT_N; }
+}
+fn font_count() -> i64 {
+  let d: i64 = font_discover();
+  return d;
+}
+fn font_path_at(idx: i64, out: &mut String) -> i64 {
+  let d: i64 = font_discover();
+  unsafe {
+    if idx < 0 { return 0; }
+    if idx >= GUI_FONT_N { return 0; }
+    let ptr: i64 = gui_get(GUI_FONT_TAB, idx * 2);
+    let len: i64 = gui_get(GUI_FONT_TAB, idx * 2 + 1);
+    let mut i: i64 = 0;
+    while i < len {
+      let p: bool = string_push_byte(out, load8(ptr, i));
+      i = i + 1;
+    }
+    return len;
+  }
+}
+fn font_family_at(idx: i64, out: &mut String) -> i64 {
+  let mut path: String = string_new();
+  let pi: i64 = string_init(&mut path);
+  let n: i64 = font_path_at(idx, &mut path);
+  if n == 0 { return 0; }
+  let mut start: i64 = 0;
+  let mut i: i64 = 0;
+  while i < n {
+    if string_byte_at(&path, i) == 47 { start = i + 1; }
+    i = i + 1;
+  }
+  let mut end: i64 = n - 4;
+  if end < start { end = n; }
+  i = start;
+  while i < end {
+    let mut b: i64 = string_byte_at(&path, i);
+    if b == 45 { b = 32; }
+    if b == 95 { b = 32; }
+    let p: bool = string_push_byte(out, b);
+    i = i + 1;
+  }
+  return end - start;
+}
+fn gui_norm_byte(b: i64) -> i64 {
+  if b >= 65 { if b <= 90 { return b + 32; } }
+  return b;
+}
+fn gui_norm_contains(hay_ptr: i64, hay_len: i64, needle: &str) -> i64 {
+  // normalized substring: lower case, drop space/-/_ in both
+  let hay: i64 = std_alloc(hay_len + 8);
+  let mut hn: i64 = 0;
+  let mut i: i64 = 0;
+  while i < hay_len {
+    let mut b: i64 = 0;
+    unsafe { b = load8(hay_ptr, i); }
+    b = gui_norm_byte(b);
+    if b != 32 { if b != 45 { if b != 95 {
+      unsafe { store8(hay, hn, b); }
+      hn = hn + 1;
+    } } }
+    i = i + 1;
+  }
+  let nee: i64 = std_alloc(needle.len() + 8);
+  let mut nn: i64 = 0;
+  i = 0;
+  while i < needle.len() {
+    let mut b2: i64 = 0;
+    unsafe { b2 = load8(str_ptr(needle), i); }
+    b2 = gui_norm_byte(b2);
+    if b2 != 32 { if b2 != 45 { if b2 != 95 {
+      unsafe { store8(nee, nn, b2); }
+      nn = nn + 1;
+    } } }
+    i = i + 1;
+  }
+  if nn == 0 { return 0; }
+  let mut found: i64 = 0;
+  i = 0;
+  while i + nn <= hn {
+    let mut eq: i64 = 1;
+    let mut j: i64 = 0;
+    while j < nn {
+      let mut a: i64 = 0; let mut b3: i64 = 0;
+      unsafe { a = load8(hay, i + j); b3 = load8(nee, j); }
+      if a != b3 { eq = 0; }
+      j = j + 1;
+    }
+    if eq == 1 { found = 1; }
+    i = i + 1;
+  }
+  let f1: i64 = std_free(hay);
+  let f2: i64 = std_free(nee);
+  return found;
+}
+fn font_find(family: &str, out: &mut String) -> i64 {
+  let d: i64 = font_discover();
+  unsafe {
+    let mut i: i64 = 0;
+    while i < GUI_FONT_N {
+      let ptr: i64 = gui_get(GUI_FONT_TAB, i * 2);
+      let len: i64 = gui_get(GUI_FONT_TAB, i * 2 + 1);
+      if gui_norm_contains(ptr, len, family) == 1 {
+        let n: i64 = font_path_at(i, out);
+        return n;
+      }
+      i = i + 1;
+    }
+    return 0;
+  }
+}
+fn gui_be16(buf: i64, off: i64) -> i64 {
+  unsafe { return load8(buf, off) * 256 + load8(buf, off + 1); }
+}
+fn gui_be32(buf: i64, off: i64) -> i64 {
+  unsafe {
+    return load8(buf, off) * 16777216 + load8(buf, off + 1) * 65536
+      + load8(buf, off + 2) * 256 + load8(buf, off + 3);
+  }
+}
+// Load up to 8 MiB of a font file. out slots: 0 buf 1 len 2 base
+fn gui_font_load(path: &str, out: i64) -> i64 {
+  let pathbuf: i64 = gui_cstr(path);
+  let mut fd: i64 = 0;
+  unsafe { fd = syscall(2, pathbuf, 0, 0); }
+  let fr: i64 = std_free(pathbuf);
+  if fd < 0 { return 0 - 1; }
+  let cap: i64 = 8388608;
+  let buf: i64 = std_alloc(cap);
+  let mut len: i64 = 0;
+  let mut reading: i64 = 1;
+  while reading == 1 {
+    let mut rn: i64 = 0;
+    unsafe { rn = syscall(0, fd, buf + len, cap - len); }
+    if rn <= 0 { reading = 0; }
+    else { len = len + rn; if len >= cap { reading = 0; } }
+  }
+  let mut cl: i64 = 0;
+  unsafe { cl = syscall(3, fd, 0, 0); }
+  if len < 12 { let f2: i64 = std_free(buf); return 0 - 1; }
+  let mut base: i64 = 0;
+  let tag: i64 = gui_be32(buf, 0);
+  if tag == 1953658214 {
+    // 'ttcf': first font offset table at byte 12
+    base = gui_be32(buf, 12);
+    if base + 12 > len { let f3: i64 = std_free(buf); return 0 - 1; }
+  }
+  let a: i64 = gui_set(out, 0, buf);
+  let b: i64 = gui_set(out, 1, len);
+  let c: i64 = gui_set(out, 2, base);
+  return gui_be16(buf, base + 4);
+}
+fn gui_font_table(buf: i64, len: i64, base: i64, tag: &str, out: i64) -> i64 {
+  let n: i64 = gui_be16(buf, base + 4);
+  let mut i: i64 = 0;
+  while i < n {
+    let off: i64 = base + 12 + i * 16;
+    if off + 16 > len { return 0; }
+    let mut eq: i64 = 1;
+    let mut j: i64 = 0;
+    while j < 4 {
+      let mut a: i64 = 0; let mut b: i64 = 0;
+      unsafe { a = load8(buf, off + j); b = load8(str_ptr(tag), j); }
+      if a != b { eq = 0; }
+      j = j + 1;
+    }
+    if eq == 1 {
+      let s1: i64 = gui_set(out, 0, gui_be32(buf, off + 8));
+      let s2: i64 = gui_set(out, 1, gui_be32(buf, off + 12));
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn font_probe_file(path: &str) -> i64 {
+  let out: i64 = gui_rec(3);
+  let tables: i64 = gui_font_load(path, out);
+  if tables < 0 { let fr: i64 = std_free(out); return 0 - 1; }
+  let buf: i64 = gui_get(out, 0);
+  let f1: i64 = std_free(buf);
+  let f2: i64 = std_free(out);
+  return tables;
+}
+fn font_units_per_em(path: &str) -> i64 {
+  let out: i64 = gui_rec(3);
+  let tables: i64 = gui_font_load(path, out);
+  if tables < 0 { let fr: i64 = std_free(out); return 0; }
+  let buf: i64 = gui_get(out, 0);
+  let len: i64 = gui_get(out, 1);
+  let base: i64 = gui_get(out, 2);
+  let tab: i64 = gui_rec(2);
+  let mut upem: i64 = 0;
+  if gui_font_table(buf, len, base, "head", tab) == 1 {
+    let off: i64 = gui_get(tab, 0);
+    if off + 20 <= len { upem = gui_be16(buf, off + 18); }
+  }
+  let f1: i64 = std_free(tab);
+  let f2: i64 = std_free(buf);
+  let f3: i64 = std_free(out);
+  return upem;
+}
+fn gui_cmap_format12(buf: i64, len: i64, off: i64, cp: i64) -> i64 {
+  if off + 16 > len { return 0; }
+  let groups: i64 = gui_be32(buf, off + 12);
+  let mut lo: i64 = 0;
+  let mut hi: i64 = groups - 1;
+  while lo <= hi {
+    let mid: i64 = (lo + hi) / 2;
+    let goff: i64 = off + 16 + mid * 12;
+    if goff + 12 > len { return 0; }
+    let start: i64 = gui_be32(buf, goff);
+    let end: i64 = gui_be32(buf, goff + 4);
+    if cp < start { hi = mid - 1; }
+    else if cp > end { lo = mid + 1; }
+    else {
+      let glyph: i64 = gui_be32(buf, goff + 8) + (cp - start);
+      if glyph != 0 { return 1; }
+      return 0;
+    }
+  }
+  return 0;
+}
+fn gui_cmap_format4(buf: i64, len: i64, off: i64, cp: i64) -> i64 {
+  if cp > 65535 { return 0; }
+  if off + 14 > len { return 0; }
+  let seg_x2: i64 = gui_be16(buf, off + 6);
+  let segs: i64 = seg_x2 / 2;
+  let end_off: i64 = off + 14;
+  let start_off: i64 = end_off + seg_x2 + 2;
+  let delta_off: i64 = start_off + seg_x2;
+  let range_off: i64 = delta_off + seg_x2;
+  let mut i: i64 = 0;
+  while i < segs {
+    let end_code: i64 = gui_be16(buf, end_off + i * 2);
+    if cp <= end_code {
+      let start_code: i64 = gui_be16(buf, start_off + i * 2);
+      if cp < start_code { return 0; }
+      let delta: i64 = gui_be16(buf, delta_off + i * 2);
+      let ro: i64 = gui_be16(buf, range_off + i * 2);
+      if ro == 0 {
+        let glyph: i64 = (cp + delta) % 65536;
+        if glyph != 0 { return 1; }
+        return 0;
+      }
+      let glyph_off: i64 = range_off + i * 2 + ro + (cp - start_code) * 2;
+      if glyph_off + 2 > len { return 0; }
+      let glyph2: i64 = gui_be16(buf, glyph_off);
+      if glyph2 != 0 { return 1; }
+      return 0;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn font_has_codepoint(path: &str, cp: i64) -> i64 {
+  let out: i64 = gui_rec(3);
+  let tables: i64 = gui_font_load(path, out);
+  if tables < 0 { let fr: i64 = std_free(out); return 0; }
+  let buf: i64 = gui_get(out, 0);
+  let len: i64 = gui_get(out, 1);
+  let base: i64 = gui_get(out, 2);
+  let tab: i64 = gui_rec(2);
+  let mut found: i64 = 0;
+  if gui_font_table(buf, len, base, "cmap", tab) == 1 {
+    let cmap: i64 = gui_get(tab, 0);
+    if cmap + 4 <= len {
+      let subs: i64 = gui_be16(buf, cmap + 2);
+      let mut pass: i64 = 0;
+      while pass < 2 {
+        let mut i: i64 = 0;
+        while i < subs {
+          let rec: i64 = cmap + 4 + i * 8;
+          if rec + 8 <= len {
+            let sub_off: i64 = cmap + gui_be32(buf, rec + 4);
+            if sub_off + 2 <= len {
+              let fmt: i64 = gui_be16(buf, sub_off);
+              if pass == 0 {
+                if fmt == 12 {
+                  if gui_cmap_format12(buf, len, sub_off, cp) == 1 { found = 1; }
+                }
+              }
+              if pass == 1 {
+                if fmt == 4 {
+                  if gui_cmap_format4(buf, len, sub_off, cp) == 1 { found = 1; }
+                }
+              }
+            }
+          }
+          i = i + 1;
+        }
+        pass = pass + 1;
+      }
+    }
+  }
+  let f1: i64 = std_free(tab);
+  let f2: i64 = std_free(buf);
+  let f3: i64 = std_free(out);
+  return found;
+}
+// ---- GPU probe (capability only; renderer stays CPU) ----
+// Mask: 1 /dev/dri/card0 2 render node 4 libvulkan
+// 8 libEGL 16 libGL 32 Vulkan ICD dir present.
+fn gui_path_exists(path: &str) -> i64 {
+  let buf: i64 = gui_cstr(path);
+  let mut r: i64 = 0;
+  unsafe { r = syscall(21, buf, 0, 0); }
+  let fr: i64 = std_free(buf);
+  if r == 0 { return 1; }
+  return 0;
+}
+fn gpu_probe() -> i64 {
+  let mut mask: i64 = 0;
+  if gui_path_exists("/dev/dri/card0") == 1 { mask = mask + 1; }
+  if gui_path_exists("/dev/dri/renderD128") == 1 { mask = mask + 2; }
+  if gui_path_exists("/usr/lib/x86_64-linux-gnu/libvulkan.so.1") == 1 { mask = mask + 4; }
+  if gui_path_exists("/lib/x86_64-linux-gnu/libvulkan.so.1") == 1 {
+    if mask % 8 < 4 { mask = mask + 4; }
+  }
+  if gui_path_exists("/usr/lib/x86_64-linux-gnu/libEGL.so.1") == 1 { mask = mask + 8; }
+  if gui_path_exists("/usr/lib/x86_64-linux-gnu/libGL.so.1") == 1 { mask = mask + 16; }
+  if gui_path_exists("/usr/share/vulkan/icd.d") == 1 { mask = mask + 32; }
+  return mask;
+}
+fn gpu_available() -> i64 {
+  let mask: i64 = gpu_probe();
+  if mask % 4 != 0 {
+    if mask >= 4 { return 1; }
+  }
+  return 0;
+}
+fn gpu_renderer(out: &mut String) -> i64 {
+  let mask: i64 = gpu_probe();
+  let p: bool = string_push_str(out, "cpu software (gpu probe mask=");
+  let n: bool = gui_push_i64(out, mask);
+  let q: bool = string_push_str(out, ")");
+  return string_len(out);
+}
+// ---- Wayland: socket + registry probe (no window yet) ----
+// Mask: 1 wl_compositor 2 wl_shm 4 xdg_wm_base 8 wl_seat
+// 16 wl_output 32 wl_subcompositor. HONEST LIMIT: this
+// connects and enumerates globals; presenting a surface
+// (shm/xdg-shell) is the next slice, X11 stays the window.
+static mut GUI_WL_PTR: i64 = 0;
+static mut GUI_WL_LEN: i64 = 0;
+fn wayland_socket_path(out: &mut String) -> i64 {
+  let mut disp: String = string_new();
+  let di: i64 = string_init(&mut disp);
+  if env_get("WAYLAND_DISPLAY", &mut disp) == false { return 0; }
+  if string_len(&disp) == 0 { return 0; }
+  if string_byte_at(&disp, 0) == 47 {
+    let mut i: i64 = 0;
+    while i < string_len(&disp) {
+      let p: bool = string_push_byte(out, string_byte_at(&disp, i));
+      i = i + 1;
+    }
+    return string_len(out);
+  }
+  let mut runtime: String = string_new();
+  let ri: i64 = string_init(&mut runtime);
+  if env_get("XDG_RUNTIME_DIR", &mut runtime) == false { return 0; }
+  let mut j: i64 = 0;
+  while j < string_len(&runtime) {
+    let p2: bool = string_push_byte(out, string_byte_at(&runtime, j));
+    j = j + 1;
+  }
+  let slash: bool = string_push_str(out, "/");
+  j = 0;
+  while j < string_len(&disp) {
+    let p3: bool = string_push_byte(out, string_byte_at(&disp, j));
+    j = j + 1;
+  }
+  return string_len(out);
+}
+fn wayland_available() -> i64 {
+  let mut path: String = string_new();
+  let pi: i64 = string_init(&mut path);
+  let n: i64 = wayland_socket_path(&mut path);
+  if n == 0 { return 0; }
+  return gui_path_exists(string_slice(&path));
+}
+fn gui_backend() -> i64 {
+  if wayland_available() == 1 { return GUI_BACKEND_WAYLAND; }
+  if gui_has_display() { return GUI_BACKEND_X11; }
+  return GUI_BACKEND_HEADLESS;
+}
+fn gui_wl_global_bit(ptr: i64, len: i64) -> i64 {
+  if gui_word_eq(ptr, 0, len, "wl_compositor") { return 1; }
+  if gui_word_eq(ptr, 0, len, "wl_shm") { return 2; }
+  if gui_word_eq(ptr, 0, len, "xdg_wm_base") { return 4; }
+  if gui_word_eq(ptr, 0, len, "wl_seat") { return 8; }
+  if gui_word_eq(ptr, 0, len, "wl_output") { return 16; }
+  if gui_word_eq(ptr, 0, len, "wl_subcompositor") { return 32; }
+  return 0;
+}
+fn gui_wl_store_names(ptr: i64, len: i64) -> i64 {
+  unsafe {
+    if GUI_WL_PTR != 0 { let fr: i64 = std_free(GUI_WL_PTR); }
+    GUI_WL_PTR = std_alloc(len + 8);
+    let mut i: i64 = 0;
+    while i < len {
+      store8(GUI_WL_PTR, i, load8(ptr, i));
+      i = i + 1;
+    }
+    GUI_WL_LEN = len;
+    return len;
+  }
+}
+fn wayland_globals(out: &mut String) -> i64 {
+  unsafe {
+    let mut i: i64 = 0;
+    while i < GUI_WL_LEN {
+      let p: bool = string_push_byte(out, load8(GUI_WL_PTR, i));
+      i = i + 1;
+    }
+    return GUI_WL_LEN;
+  }
+}
+fn wayland_probe() -> i64 {
+  let mut path: String = string_new();
+  let pi: i64 = string_init(&mut path);
+  let n: i64 = wayland_socket_path(&mut path);
+  if n == 0 { return 0 - 1; }
+  let mut fd: i64 = 0;
+  unsafe { fd = syscall(41, 1, 1, 0); }
+  if fd < 0 { return 0 - 1; }
+  let addr: i64 = std_alloc(128);
+  let mut o: i64 = 0;
+  o = gui_put16(addr, o, 1);
+  let mut i: i64 = 0;
+  while i < string_len(&path) {
+    o = gui_put8(addr, o, string_byte_at(&path, i));
+    i = i + 1;
+  }
+  o = gui_put8(addr, o, 0);
+  let mut conn: i64 = 0;
+  unsafe { conn = syscall(42, fd, addr, o); }
+  let fa: i64 = std_free(addr);
+  if conn != 0 {
+    let mut cl: i64 = 0;
+    unsafe { cl = syscall(3, fd, 0, 0); }
+    return 0 - 1;
+  }
+  // wl_display.get_registry(new_id=2), wl_display.sync(new_id=3)
+  let req: i64 = std_alloc(64);
+  let mut q: i64 = 0;
+  q = gui_put32(req, q, 1);
+  q = gui_put16(req, q, 1);
+  q = gui_put16(req, q, 12);
+  q = gui_put32(req, q, 2);
+  q = gui_put32(req, q, 1);
+  q = gui_put16(req, q, 0);
+  q = gui_put16(req, q, 12);
+  q = gui_put32(req, q, 3);
+  let wr: i64 = gui_write_all(fd, req, q);
+  let fr: i64 = std_free(req);
+  let buf: i64 = std_alloc(65536);
+  let mut have: i64 = 0;
+  let mut mask: i64 = 0;
+  let mut names: String = string_new();
+  let ni: i64 = string_init(&mut names);
+  let mut done: i64 = 0;
+  let mut rounds: i64 = 0;
+  while done == 0 {
+    if rounds >= 20 { done = 1; }
+    else {
+      let pfd: i64 = std_alloc(16);
+      let mut po: i64 = 0;
+      po = gui_put32(pfd, po, fd);
+      po = gui_put16(pfd, po, 1);
+      po = gui_put16(pfd, po, 0);
+      let mut pr: i64 = 0;
+      unsafe { pr = syscall(7, pfd, 1, 250); }
+      let fp: i64 = std_free(pfd);
+      if pr <= 0 { done = 1; }
+      else {
+        let mut rn: i64 = 0;
+        unsafe { rn = syscall(0, fd, buf + have, 65536 - have); }
+        if rn <= 0 { done = 1; }
+        else {
+          have = have + rn;
+          let mut pos: i64 = 0;
+          let mut parsing: i64 = 1;
+          while parsing == 1 {
+            if pos + 8 > have { parsing = 0; }
+            else {
+              let obj: i64 = gui_get32(buf, pos);
+              let opcode: i64 = gui_get16(buf, pos + 4);
+              let size: i64 = gui_get16(buf, pos + 6);
+              if size < 8 { parsing = 0; done = 1; }
+              else if pos + size > have { parsing = 0; }
+              else {
+                if obj == 2 {
+                  if opcode == 0 {
+                    // global: name u32, interface string, version u32
+                    let slen: i64 = gui_get32(buf, pos + 12);
+                    if slen > 1 {
+                      if pos + 16 + slen <= have {
+                        let bit: i64 = gui_wl_global_bit(buf + pos + 16, slen - 1);
+                        if bit != 0 {
+                          if mask % (bit * 2) < bit { mask = mask + bit; }
+                        }
+                        if string_len(&names) > 0 {
+                          let sp: bool = string_push_str(&mut names, " ");
+                        }
+                        let mut j: i64 = 0;
+                        while j < slen - 1 {
+                          unsafe {
+                            let p: bool = string_push_byte(&mut names,
+                              load8(buf, pos + 16 + j));
+                          }
+                          j = j + 1;
+                        }
+                      }
+                    }
+                  }
+                }
+                if obj == 3 {
+                  if opcode == 0 { done = 1; }
+                }
+                pos = pos + size;
+              }
+            }
+          }
+          // keep the unparsed tail
+          let mut left: i64 = have - pos;
+          let mut j2: i64 = 0;
+          while j2 < left {
+            unsafe { store8(buf, j2, load8(buf, pos + j2)); }
+            j2 = j2 + 1;
+          }
+          have = left;
+        }
+      }
+    }
+    rounds = rounds + 1;
+  }
+  unsafe {
+    let stored: i64 = gui_wl_store_names(string_data_ptr(&names),
+      string_len(&names));
+  }
+  let fb: i64 = std_free(buf);
+  let mut cl2: i64 = 0;
+  unsafe { cl2 = syscall(3, fd, 0, 0); }
+  return mask;
+}
+// ---- X11 clipboard selection (CLIPBOARD / UTF8_STRING) ----
+// Window slots added: 18 CLIPBOARD atom 19 UTF8_STRING atom
+// 20 TARGETS atom 21 GUI_CLIP property atom 22 owner flag.
+// args rec: 0 win 1 prop 2 type 3 format 4 data ptr 5 data len
+fn gui_x11_change_property(fd: i64, args: i64) -> i64 {
+  let win: i64 = gui_get(args, 0);
+  let prop: i64 = gui_get(args, 1);
+  let typ: i64 = gui_get(args, 2);
+  let format: i64 = gui_get(args, 3);
+  let data_ptr: i64 = gui_get(args, 4);
+  let data_len: i64 = gui_get(args, 5);
+  let units: i64 = data_len / (format / 8);
+  let total: i64 = 24 + ((data_len + 3) / 4) * 4;
+  let buf: i64 = std_alloc(total + 64);
+  let mut o: i64 = 0;
+  o = gui_put8(buf, o, 18);
+  o = gui_put8(buf, o, 0);
+  o = gui_put16(buf, o, total / 4);
+  o = gui_put32(buf, o, win);
+  o = gui_put32(buf, o, prop);
+  o = gui_put32(buf, o, typ);
+  o = gui_put8(buf, o, format);
+  o = gui_put8(buf, o, 0);
+  o = gui_put8(buf, o, 0);
+  o = gui_put8(buf, o, 0);
+  o = gui_put32(buf, o, units);
+  let mut i: i64 = 0;
+  while i < data_len {
+    unsafe { o = gui_put8(buf, o, load8(data_ptr, i)); }
+    i = i + 1;
+  }
+  while o < total { o = gui_put8(buf, o, 0); }
+  let wr: i64 = gui_write_all(fd, buf, total);
+  let fr: i64 = std_free(buf);
+  return wr;
+}
+fn gui_x11_serve_selection(win: &Window, ev: i64) -> i64 {
+  // SelectionRequest: time+4 owner+8 requestor+12 selection+16
+  // target+20 property+24
+  let fd: i64 = gui_get(win.st, 0);
+  let requestor: i64 = gui_get32(ev, 12);
+  let selection: i64 = gui_get32(ev, 16);
+  let target: i64 = gui_get32(ev, 20);
+  let mut prop: i64 = gui_get32(ev, 24);
+  let mut served: i64 = 0;
+  if target == gui_get(win.st, 20) {
+    let data: i64 = gui_rec(3);
+    let a: i64 = gui_set(data, 0, gui_get(win.st, 20));
+    let b: i64 = gui_set(data, 1, gui_get(win.st, 19));
+    let c: i64 = gui_set(data, 2, 31);
+    // gui_rec slots are i64; atoms must be packed u32
+    let packed: i64 = std_alloc(32);
+    let mut o: i64 = 0;
+    o = gui_put32(packed, o, gui_get(win.st, 20));
+    o = gui_put32(packed, o, gui_get(win.st, 19));
+    o = gui_put32(packed, o, 31);
+    let cargs: i64 = gui_rec(6);
+    let ca0: i64 = gui_set(cargs, 0, requestor);
+    let ca1: i64 = gui_set(cargs, 1, prop);
+    let ca2: i64 = gui_set(cargs, 2, 4);
+    let ca3: i64 = gui_set(cargs, 3, 32);
+    let ca4: i64 = gui_set(cargs, 4, packed);
+    let ca5: i64 = gui_set(cargs, 5, 12);
+    let wr: i64 = gui_x11_change_property(fd, cargs);
+    let fcargs: i64 = std_free(cargs);
+    let f1: i64 = std_free(data);
+    let f2: i64 = std_free(packed);
+    served = 1;
+  }
+  if target == gui_get(win.st, 19) { served = 2; }
+  if target == 31 { served = 2; }
+  if served == 2 {
+    let cargs2: i64 = gui_rec(6);
+    let cb0: i64 = gui_set(cargs2, 0, requestor);
+    let cb1: i64 = gui_set(cargs2, 1, prop);
+    let cb2: i64 = gui_set(cargs2, 2, target);
+    let cb3: i64 = gui_set(cargs2, 3, 8);
+    unsafe {
+      let cb4: i64 = gui_set(cargs2, 4, GUI_CLIP_PTR);
+      let cb5: i64 = gui_set(cargs2, 5, GUI_CLIP_LEN);
+    }
+    let wr2: i64 = gui_x11_change_property(fd, cargs2);
+    let fcargs2: i64 = std_free(cargs2);
+    served = 1;
+  }
+  if served == 0 { prop = 0; }
+  // SendEvent SelectionNotify to the requestor
+  let buf: i64 = std_alloc(64);
+  let mut o2: i64 = 0;
+  o2 = gui_put8(buf, o2, 25);
+  o2 = gui_put8(buf, o2, 0);
+  o2 = gui_put16(buf, o2, 11);
+  o2 = gui_put32(buf, o2, requestor);
+  o2 = gui_put32(buf, o2, 0);
+  o2 = gui_put8(buf, o2, 31);
+  o2 = gui_put8(buf, o2, 0);
+  o2 = gui_put16(buf, o2, 0);
+  o2 = gui_put32(buf, o2, gui_get32(ev, 4));
+  o2 = gui_put32(buf, o2, requestor);
+  o2 = gui_put32(buf, o2, selection);
+  o2 = gui_put32(buf, o2, target);
+  o2 = gui_put32(buf, o2, prop);
+  let mut pad: i64 = 0;
+  while pad < 12 {
+    o2 = gui_put8(buf, o2, 0);
+    pad = pad + 1;
+  }
+  let wr3: i64 = gui_write_all(fd, buf, o2);
+  let fr: i64 = std_free(buf);
+  return served;
+}
+fn window_clipboard_set(win: &Window, text: &str) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let n: i64 = clipboard_set(text);
+  let fd: i64 = gui_get(win.st, 0);
+  let buf: i64 = std_alloc(32);
+  let mut o: i64 = 0;
+  o = gui_put8(buf, o, 22);
+  o = gui_put8(buf, o, 0);
+  o = gui_put16(buf, o, 4);
+  o = gui_put32(buf, o, gui_get(win.st, 1));
+  o = gui_put32(buf, o, gui_get(win.st, 18));
+  o = gui_put32(buf, o, 0);
+  let wr: i64 = gui_write_all(fd, buf, o);
+  let fr: i64 = std_free(buf);
+  let s: i64 = gui_set(win.st, 22, 1);
+  return n;
+}
+fn window_clipboard_pump(win: &mut Window) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let fd: i64 = gui_get(win.st, 0);
+  let pfd: i64 = std_alloc(16);
+  let mut o: i64 = 0;
+  o = gui_put32(pfd, o, fd);
+  o = gui_put16(pfd, o, 1);
+  o = gui_put16(pfd, o, 0);
+  let mut pr: i64 = 0;
+  unsafe { pr = syscall(7, pfd, 1, 50); }
+  let fr: i64 = std_free(pfd);
+  if pr <= 0 { return 0; }
+  let buf: i64 = std_alloc(64);
+  let r: i64 = gui_read_exact(fd, buf, 32);
+  if r < 32 { let f2: i64 = std_free(buf); return 0; }
+  let mut code: i64 = 0;
+  unsafe { code = load8(buf, 0) % 128; }
+  let mut served: i64 = 0;
+  if code == 30 { served = gui_x11_serve_selection(win, buf); }
+  if code == 29 {
+    let s: i64 = gui_set(win.st, 22, 0);
+  }
+  let f3: i64 = std_free(buf);
+  return served;
+}
+fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let fd: i64 = gui_get(win.st, 0);
+  let buf: i64 = std_alloc(64);
+  let mut o: i64 = 0;
+  o = gui_put8(buf, o, 24);
+  o = gui_put8(buf, o, 0);
+  o = gui_put16(buf, o, 6);
+  o = gui_put32(buf, o, gui_get(win.st, 1));
+  o = gui_put32(buf, o, gui_get(win.st, 18));
+  o = gui_put32(buf, o, gui_get(win.st, 19));
+  o = gui_put32(buf, o, gui_get(win.st, 21));
+  o = gui_put32(buf, o, 0);
+  let wr: i64 = gui_write_all(fd, buf, o);
+  let mut result: i64 = 0;
+  let mut rounds: i64 = 0;
+  while rounds < 40 {
+    if result != 0 { rounds = 40; }
+    else {
+      let pfd: i64 = std_alloc(16);
+      let mut po: i64 = 0;
+      po = gui_put32(pfd, po, fd);
+      po = gui_put16(pfd, po, 1);
+      po = gui_put16(pfd, po, 0);
+      let mut pr: i64 = 0;
+      unsafe { pr = syscall(7, pfd, 1, 100); }
+      let fp: i64 = std_free(pfd);
+      if pr > 0 {
+        let ev: i64 = std_alloc(64);
+        let r: i64 = gui_read_exact(fd, ev, 32);
+        if r == 32 {
+          let mut code: i64 = 0;
+          unsafe { code = load8(ev, 0) % 128; }
+          if code == 30 {
+            // we own it ourselves: serve, then notify arrives
+            let served: i64 = gui_x11_serve_selection(win, ev);
+          }
+          if code == 31 {
+            let prop: i64 = gui_get32(ev, 20);
+            if prop == 0 { result = 0 - 1; }
+            else {
+              // GetProperty, delete after read
+              let mut q: i64 = 0;
+              q = gui_put8(buf, q, 20);
+              q = gui_put8(buf, q, 1);
+              q = gui_put16(buf, q, 6);
+              q = gui_put32(buf, q, gui_get(win.st, 1));
+              q = gui_put32(buf, q, prop);
+              q = gui_put32(buf, q, 0);
+              q = gui_put32(buf, q, 0);
+              q = gui_put32(buf, q, 262144);
+              let wr2: i64 = gui_write_all(fd, buf, q);
+              let mut got_reply: i64 = 0;
+              let mut tries: i64 = 0;
+              while tries < 40 {
+                if got_reply != 0 { tries = 40; }
+                else {
+                  let rep: i64 = std_alloc(64);
+                  let rr: i64 = gui_read_exact(fd, rep, 32);
+                  if rr < 32 { tries = 40; result = 0 - 1; }
+                  else {
+                    let mut rcode: i64 = 0;
+                    unsafe { rcode = load8(rep, 0) % 128; }
+                    if rcode == 30 {
+                      let served2: i64 = gui_x11_serve_selection(win, rep);
+                    }
+                    if rcode == 1 {
+                      let mut format: i64 = 0;
+                      unsafe { format = load8(rep, 1); }
+                      let value_len: i64 = gui_get32(rep, 16);
+                      let extra: i64 = gui_get32(rep, 4) * 4;
+                      let data: i64 = std_alloc(extra + 64);
+                      let dr: i64 = gui_read_exact(fd, data, extra);
+                      let mut nbytes: i64 = value_len;
+                      if format == 16 { nbytes = value_len * 2; }
+                      if format == 32 { nbytes = value_len * 4; }
+                      if nbytes > extra { nbytes = extra; }
+                      let mut i: i64 = 0;
+                      while i < nbytes {
+                        unsafe {
+                          let p: bool = string_push_byte(out, load8(data, i));
+                        }
+                        i = i + 1;
+                      }
+                      let stored: i64 = gui_clip_set_bytes(data, nbytes);
+                      let fdata: i64 = std_free(data);
+                      result = nbytes;
+                      if result == 0 { result = 0 - 1; }
+                      got_reply = 1;
+                    }
+                  }
+                  let frep: i64 = std_free(rep);
+                }
+                tries = tries + 1;
+              }
+            }
+          }
+        }
+        let fev: i64 = std_free(ev);
+      }
+    }
+    rounds = rounds + 1;
+  }
+  let fr: i64 = std_free(buf);
+  if result < 0 { return 0; }
+  return result;
+}
 
 // ---- Bangla API (১:১:১ wrappers over the EN core) ----
 কাঠামো ক্যানভাস { গোপন st: সংখ্যা }
@@ -6470,5 +8194,468 @@ kaj chalok_ghoshona_nao(rt: &drishyo_chalok, out: &bodlano nijlekha) -> songkhya
   dhoro r: songkhya = runtime_announcement(&tmp_rt, &bodlano tmp_out);
   bhule_jao(tmp_rt);
   dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+// ---- depth2 trilingual wrappers (1:1:1) ----
+কাজ উপাদান_মেনু(text: &লেখা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_menu(text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_মেনু_জিনিস(text: &লেখা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_menu_item(text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_সংলাপ(text: &লেখা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_dialog(text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ দৃশ্য_ছক(v: সংখ্যা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = view_table(v);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_ছক_ঘর(text: &লেখা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_table_cell(text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_ছক_শিরোনাম(text: &লেখা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_table_header(text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_খোলা_বসাও(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_open(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_খোলা_কি(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_is_open(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_টানযোগ্য(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_draggable(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_ছাড়ার_জায়গা(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_drop_target(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_দিক(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_direction(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ ক্লিপবোর্ড_বসাও(text: &লেখা) -> সংখ্যা { ফেরত clipboard_set(text); }
+কাজ ক্লিপবোর্ড_নাও(out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = clipboard_get(&বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ ক্লিপবোর্ড_মুছো() -> সংখ্যা { ফেরত clipboard_clear(); }
+কাজ ক্লিপবোর্ড_আছে_কি() -> সংখ্যা { ফেরত clipboard_has(); }
+কাজ ক্লিপবোর্ড_দৈর্ঘ্য() -> সংখ্যা { ফেরত clipboard_len(); }
+কাজ চালক_নকল(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_root: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_copy(&বদলানো tmp_rt, &tmp_root);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_root);
+  ফেরত r;
+}
+কাজ চালক_বসাও(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_root: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_paste(&বদলানো tmp_rt, &tmp_root);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_root);
+  ফেরত r;
+}
+কাজ চালক_টানা_শুরু(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, x: সংখ্যা, y: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_root: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_drag_start(&বদলানো tmp_rt, &tmp_root, x, y);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_root);
+  ফেরত r;
+}
+কাজ চালক_টানা_নড়া(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, x: সংখ্যা, y: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_root: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_drag_move(&বদলানো tmp_rt, &tmp_root, x, y);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_root);
+  ফেরত r;
+}
+কাজ চালক_টানা_শেষ(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, x: সংখ্যা, y: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_root: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_drag_end(&বদলানো tmp_rt, &tmp_root, x, y);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_root);
+  ফেরত r;
+}
+কাজ চালক_টানছে_কি(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_dragging(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_টানা_x(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_drag_x(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_টানা_y(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_drag_y(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_শেষ_ছাড়া(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_last_drop(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ লেখা_দিক(text: &লেখা) -> সংখ্যা { ফেরত text_direction(text); }
+কাজ লেখা_ডানমুখী_কি(text: &লেখা) -> সংখ্যা { ফেরত text_is_rtl(text); }
+কাজ লেখা_দ্বিমুখী_খণ্ড(text: &লেখা) -> সংখ্যা { ফেরত text_bidi_runs(text); }
+কাজ লেখা_দ্বিমুখী_দৃশ্য(text: &লেখা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = text_bidi_visual(text, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ হরফ_খোঁজো() -> সংখ্যা { ফেরত font_discover(); }
+কাজ হরফ_সংখ্যা() -> সংখ্যা { ফেরত font_count(); }
+কাজ হরফ_পথ_এ(idx: সংখ্যা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = font_path_at(idx, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ হরফ_পরিবার_এ(idx: সংখ্যা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = font_family_at(idx, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ হরফ_খুঁজে_নাও(text: &লেখা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = font_find(text, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ হরফ_ফাইল_যাচাই(text: &লেখা) -> সংখ্যা { ফেরত font_probe_file(text); }
+কাজ হরফ_একক_মাপ(text: &লেখা) -> সংখ্যা { ফেরত font_units_per_em(text); }
+কাজ হরফ_চিহ্ন_আছে_কি(text: &লেখা, v: সংখ্যা) -> সংখ্যা { ফেরত font_has_codepoint(text, v); }
+কাজ জিপিইউ_যাচাই() -> সংখ্যা { ফেরত gpu_probe(); }
+কাজ জিপিইউ_আছে_কি() -> সংখ্যা { ফেরত gpu_available(); }
+কাজ জিপিইউ_আঁকিয়ে(out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = gpu_renderer(&বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ ওয়েল্যান্ড_সকেট_পথ(out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = wayland_socket_path(&বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ ওয়েল্যান্ড_আছে_কি() -> সংখ্যা { ফেরত wayland_available(); }
+কাজ ওয়েল্যান্ড_যাচাই() -> সংখ্যা { ফেরত wayland_probe(); }
+কাজ ওয়েল্যান্ড_সব_জিনিস(out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = wayland_globals(&বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ পেছনের_ব্যবস্থা() -> সংখ্যা { ফেরত gui_backend(); }
+কাজ জানালা_ক্লিপবোর্ড_বসাও(win: &জানালা, text: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_clipboard_set(&tmp_win, text);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_ক্লিপবোর্ড_নাও(win: &বদলানো জানালা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = window_clipboard_get(&বদলানো tmp_win, &বদলানো tmp_out);
+  win.st = tmp_win.st;
+  ভুলে_যাও(tmp_win);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ জানালা_ক্লিপবোর্ড_সেবা(win: &বদলানো জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_clipboard_pump(&বদলানো tmp_win);
+  win.st = tmp_win.st;
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+kaj upadan_menu(text: &lekha) -> upadan {
+  dhoro bodlano tmp_r: El = el_menu(text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_menu_jinish(text: &lekha) -> upadan {
+  dhoro bodlano tmp_r: El = el_menu_item(text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_songlap(text: &lekha) -> upadan {
+  dhoro bodlano tmp_r: El = el_dialog(text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj drishyo_chhok(v: songkhya) -> upadan {
+  dhoro bodlano tmp_r: El = view_table(v);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_chhok_ghor(text: &lekha) -> upadan {
+  dhoro bodlano tmp_r: El = el_table_cell(text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_chhok_shironam(text: &lekha) -> upadan {
+  dhoro bodlano tmp_r: El = el_table_header(text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_khola_bosao(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_open(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_khola_ki(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_is_open(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_tanjoggo(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_draggable(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_chharar_jayga(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_drop_target(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_dik(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_direction(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj clipboard_bosao(text: &lekha) -> songkhya { ferot clipboard_set(text); }
+kaj clipboard_nao(out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = clipboard_get(&bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj clipboard_muchho() -> songkhya { ferot clipboard_clear(); }
+kaj clipboard_achhe_ki() -> songkhya { ferot clipboard_has(); }
+kaj clipboard_doirgho() -> songkhya { ferot clipboard_len(); }
+kaj chalok_nokol(rt: &bodlano drishyo_chalok, root: &upadan) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_root: El = El { st: root.st };
+  dhoro r: songkhya = runtime_copy(&bodlano tmp_rt, &tmp_root);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_root);
+  ferot r;
+}
+kaj chalok_bosao(rt: &bodlano drishyo_chalok, root: &upadan) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_root: El = El { st: root.st };
+  dhoro r: songkhya = runtime_paste(&bodlano tmp_rt, &tmp_root);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_root);
+  ferot r;
+}
+kaj chalok_tana_shuru(rt: &bodlano drishyo_chalok, root: &upadan, x: songkhya, y: songkhya) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_root: El = El { st: root.st };
+  dhoro r: songkhya = runtime_drag_start(&bodlano tmp_rt, &tmp_root, x, y);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_root);
+  ferot r;
+}
+kaj chalok_tana_nora(rt: &bodlano drishyo_chalok, root: &upadan, x: songkhya, y: songkhya) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_root: El = El { st: root.st };
+  dhoro r: songkhya = runtime_drag_move(&bodlano tmp_rt, &tmp_root, x, y);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_root);
+  ferot r;
+}
+kaj chalok_tana_shesh(rt: &bodlano drishyo_chalok, root: &upadan, x: songkhya, y: songkhya) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_root: El = El { st: root.st };
+  dhoro r: songkhya = runtime_drag_end(&bodlano tmp_rt, &tmp_root, x, y);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_root);
+  ferot r;
+}
+kaj chalok_tanchhe_ki(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_dragging(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_tana_x(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_drag_x(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_tana_y(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_drag_y(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_shesh_chhara(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_last_drop(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj lekha_dik(text: &lekha) -> songkhya { ferot text_direction(text); }
+kaj lekha_danmukhi_ki(text: &lekha) -> songkhya { ferot text_is_rtl(text); }
+kaj lekha_dwimukhi_khondo(text: &lekha) -> songkhya { ferot text_bidi_runs(text); }
+kaj lekha_dwimukhi_drishyo(text: &lekha, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = text_bidi_visual(text, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj horof_khojo() -> songkhya { ferot font_discover(); }
+kaj horof_songkhya() -> songkhya { ferot font_count(); }
+kaj horof_poth_e(idx: songkhya, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = font_path_at(idx, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj horof_poribar_e(idx: songkhya, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = font_family_at(idx, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj horof_khuje_nao(text: &lekha, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = font_find(text, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj horof_fail_jachai(text: &lekha) -> songkhya { ferot font_probe_file(text); }
+kaj horof_ekok_map(text: &lekha) -> songkhya { ferot font_units_per_em(text); }
+kaj horof_chinho_achhe_ki(text: &lekha, v: songkhya) -> songkhya { ferot font_has_codepoint(text, v); }
+kaj gpu_jachai() -> songkhya { ferot gpu_probe(); }
+kaj gpu_achhe_ki() -> songkhya { ferot gpu_available(); }
+kaj gpu_ankiye(out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = gpu_renderer(&bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj wayland_socket_poth(out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = wayland_socket_path(&bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj wayland_achhe_ki() -> songkhya { ferot wayland_available(); }
+kaj wayland_jachai() -> songkhya { ferot wayland_probe(); }
+kaj wayland_sob_jinish(out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = wayland_globals(&bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj pechhoner_bebostha() -> songkhya { ferot gui_backend(); }
+kaj janala_clipboard_bosao(win: &janala, text: &lekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_clipboard_set(&tmp_win, text);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_clipboard_nao(win: &bodlano janala, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = window_clipboard_get(&bodlano tmp_win, &bodlano tmp_out);
+  win.st = tmp_win.st;
+  bhule_jao(tmp_win);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj janala_clipboard_seba(win: &bodlano janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_clipboard_pump(&bodlano tmp_win);
+  win.st = tmp_win.st;
+  bhule_jao(tmp_win);
   ferot r;
 }

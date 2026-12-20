@@ -1,0 +1,307 @@
+use std;
+use gui;
+// Depth2 example: menu/dialog/table/drag/clipboard/bidi +
+// font/GPU/Wayland probes.
+// Headless: --check (exit 42), --tree, --a11y, --snap out.png,
+// --script "drag 60 230 260 230", --probe.
+// X11: [--frames N]; --clipboard-serve TEXT (own selection,
+// pump), --clipboard-get (print selection).
+fn view(menu_open: i64, dialog_open: i64) -> El {
+  let th: Theme = theme_dark();
+  let title: El = el_text("Depth2 বাংলা");
+  let t1: i64 = el_key(&title, "title");
+  let t2: i64 = el_font_scale(&title, 2);
+  let t3: i64 = el_color(&title, th.fg);
+  let menu: El = el_menu("File");
+  let m1: i64 = el_key(&menu, "menu");
+  let m2: i64 = el_size(&menu, 180, 0 - 1);
+  let m3: i64 = el_open(&menu, menu_open);
+  let m4: i64 = el_on_press(&menu, 41);
+  let m5: i64 = el_color(&menu, th.fg);
+  let item1: El = el_menu_item("Open");
+  let i1: i64 = el_on_press(&item1, 42);
+  let i2: i64 = el_color(&item1, th.fg);
+  let item2: El = el_menu_item("Save");
+  let i3: i64 = el_on_press(&item2, 43);
+  let i4: i64 = el_color(&item2, th.fg);
+  let mc1: i64 = el_child(&menu, &item1);
+  let mc2: i64 = el_child(&menu, &item2);
+  let table: El = view_table(3);
+  let tb1: i64 = el_key(&table, "table");
+  let tb2: i64 = el_size(&table, 420, 0 - 1);
+  let h1: El = el_table_header("Symbol");
+  let h2: El = el_table_header("Price");
+  let h3: El = el_table_header("PnL");
+  let c1: El = el_table_cell("BTC");
+  let c1a: i64 = el_on_press(&c1, 51);
+  let c2: El = el_table_cell("97000");
+  let c3: El = el_table_cell("+120");
+  let c4: El = el_table_cell("ETH");
+  let c5: El = el_table_cell("3400");
+  let c6: El = el_table_cell("-30");
+  let cells: i64 = el_child(&table, &h1);
+  let cells2: i64 = el_child(&table, &h2);
+  let cells3: i64 = el_child(&table, &h3);
+  let cells4: i64 = el_child(&table, &c1);
+  let cells5: i64 = el_child(&table, &c2);
+  let cells6: i64 = el_child(&table, &c3);
+  let cells7: i64 = el_child(&table, &c4);
+  let cells8: i64 = el_child(&table, &c5);
+  let cells9: i64 = el_child(&table, &c6);
+  let drag_row: El = view_row();
+  let dr1: i64 = el_gap(&drag_row, 16);
+  let card: El = el_card();
+  let d1: i64 = el_key(&card, "drag-card");
+  let d2: i64 = el_size(&card, 140, 64);
+  let d3: i64 = el_fill(&card, th.accent);
+  let d4: i64 = el_draggable(&card, 61);
+  let card_text: El = el_text("Drag me");
+  let d5: i64 = el_color(&card_text, th.fg);
+  let d6: i64 = el_child(&card, &card_text);
+  let zone: El = el_card();
+  let z1: i64 = el_key(&zone, "drop-zone");
+  let z2: i64 = el_size(&zone, 180, 64);
+  let z3: i64 = el_fill(&zone, th.panel);
+  let z4: i64 = el_border(&zone, th.border);
+  let z5: i64 = el_drop_target(&zone, 62);
+  let zone_text: El = el_text("Drop here");
+  let z6: i64 = el_color(&zone_text, th.muted);
+  let z7: i64 = el_child(&zone, &zone_text);
+  let drc1: i64 = el_child(&drag_row, &card);
+  let drc2: i64 = el_child(&drag_row, &zone);
+  let input: El = el_input("hello");
+  let n1: i64 = el_key(&input, "name");
+  let n2: i64 = el_size(&input, 260, 36);
+  let n3: i64 = el_on_press(&input, 63);
+  let n4: i64 = el_label(&input, "Name");
+  let n5: i64 = el_color(&input, th.fg);
+  let bidi: El = el_text("abc אבג 123");
+  let b1: i64 = el_key(&bidi, "bidi");
+  let b2: i64 = el_size(&bidi, 420, 20);
+  let b3: i64 = el_color(&bidi, th.fg);
+  let root: El = view_col();
+  let k1: i64 = el_key(&root, "root");
+  let k2: i64 = el_full(&root);
+  let k3: i64 = el_gap(&root, 12);
+  let k4: i64 = el_padding(&root, 16);
+  let k5: i64 = el_fill(&root, th.bg);
+  let k6: i64 = el_child(&root, &title);
+  let k7: i64 = el_child(&root, &menu);
+  let k8: i64 = el_child(&root, &table);
+  let k9: i64 = el_child(&root, &drag_row);
+  let k10: i64 = el_child(&root, &input);
+  let k11: i64 = el_child(&root, &bidi);
+  if dialog_open == 1 {
+    let dialog: El = el_dialog("Confirm order?");
+    let dg1: i64 = el_key(&dialog, "dialog");
+    let dg2: i64 = el_size(&dialog, 320, 0 - 1);
+    let dg3: i64 = el_absolute(&dialog, 80, 180);
+    let dg4: i64 = el_on_press(&dialog, 71);
+    let dg5: i64 = el_fill(&dialog, th.panel);
+    let dg6: i64 = el_color(&dialog, th.fg);
+    let yes: El = el_button("Yes");
+    let y1: i64 = el_on_press(&yes, 72);
+    let no: El = el_button("No");
+    let no1: i64 = el_on_press(&no, 73);
+    let dgc1: i64 = el_child(&dialog, &yes);
+    let dgc2: i64 = el_child(&dialog, &no);
+    let k12: i64 = el_child(&root, &dialog);
+  }
+  return root;
+}
+fn arg_string(idx: i64, out: &mut String) -> i64 {
+  let ok: bool = arg_copy(idx, out);
+  return string_len(out);
+}
+fn probe() -> i64 {
+  print("backend="); println_i64(gui_backend());
+  print("gpu_mask="); println_i64(gpu_probe());
+  print("gpu_available="); println_i64(gpu_available());
+  let mut renderer: String = string_new();
+  let ri: i64 = string_init(&mut renderer);
+  let rn: i64 = gpu_renderer(&mut renderer);
+  print("renderer="); let rp: i64 = print_string(&renderer); println("");
+  print("wayland_available="); println_i64(wayland_available());
+  print("wayland_mask="); println_i64(wayland_probe());
+  let mut globals: String = string_new();
+  let gi: i64 = string_init(&mut globals);
+  let gn: i64 = wayland_globals(&mut globals);
+  print("wayland_globals="); let gp: i64 = print_string(&globals); println("");
+  print("fonts="); println_i64(font_discover());
+  let mut first: String = string_new();
+  let f1i: i64 = string_init(&mut first);
+  let f1n: i64 = font_path_at(0, &mut first);
+  print("font0="); let f1p: i64 = print_string(&first); println("");
+  let mut fam: String = string_new();
+  let fami: i64 = string_init(&mut fam);
+  let famn: i64 = font_family_at(0, &mut fam);
+  print("family0="); let famp: i64 = print_string(&fam); println("");
+  let mut found: String = string_new();
+  let fi: i64 = string_init(&mut found);
+  let fn2: i64 = font_find("DejaVu Sans", &mut found);
+  print("dejavu="); let fp: i64 = print_string(&found); println("");
+  if fn2 > 0 {
+    print("dejavu_tables="); println_i64(font_probe_file(string_slice(&found)));
+    print("dejavu_upem="); println_i64(font_units_per_em(string_slice(&found)));
+    print("dejavu_has_a="); println_i64(font_has_codepoint(string_slice(&found), 97));
+    print("dejavu_has_bn="); println_i64(font_has_codepoint(string_slice(&found), 2453));
+  }
+  return 0;
+}
+fn main() -> i64 {
+  let mut rt: ViewRuntime = runtime_new();
+  let mut menu_open: i64 = 0;
+  let mut dialog_open: i64 = 0;
+  if args_count() > 1 {
+    if arg_eq(1, "--probe") { return probe(); }
+    if arg_eq(1, "--tree") {
+      let root: El = view(1, 1);
+      let fr: i64 = runtime_frame(&mut rt, &root, 480, 640, 16);
+      let mut tree: String = string_new();
+      let ti: i64 = string_init(&mut tree);
+      let tc: i64 = view_tree(&root, &mut tree);
+      let pr: i64 = print_string(&tree);
+      return 0;
+    }
+    if arg_eq(1, "--a11y") {
+      let root: El = view(1, 1);
+      let fr: i64 = runtime_frame(&mut rt, &root, 480, 640, 16);
+      let mut tree: String = string_new();
+      let ti: i64 = string_init(&mut tree);
+      let tc: i64 = a11y_tree(&root, &mut tree);
+      let pr: i64 = print_string(&tree);
+      return 0;
+    }
+    if arg_eq(1, "--snap") {
+      let root: El = view(1, 1);
+      let fr: i64 = runtime_frame(&mut rt, &root, 480, 640, 16);
+      let mut cv: Canvas = canvas_new(480, 640);
+      let pa: i64 = runtime_paint(&rt, &root, &cv);
+      let mut path: String = string_new();
+      let pi: i64 = string_init(&mut path);
+      let pl: i64 = arg_string(2, &mut path);
+      let mut saved: i64 = 0;
+      if pl > 0 { saved = canvas_save_png_string(&cv, &path); }
+      if pl == 0 { saved = canvas_save_png(&cv, "depth2.png"); }
+      println("snap saved");
+      return 1 - saved;
+    }
+    if arg_eq(1, "--script") {
+      let root: El = view(0, 0);
+      let fr: i64 = runtime_frame(&mut rt, &root, 480, 640, 16);
+      let mut script: String = string_new();
+      let si: i64 = string_init(&mut script);
+      let sl: i64 = arg_string(2, &mut script);
+      let action: i64 = runtime_script_string(&mut rt, &root, &script);
+      print("action="); println_i64(action);
+      print("drop="); println_i64(runtime_last_drop(&rt));
+      return 0;
+    }
+    if arg_eq(1, "--clipboard-serve") {
+      let mut win: Window = window_open("Pirbaba Clipboard", 320, 200);
+      if window_is_open(&win) == false { eprintln("no X11 display"); return 4; }
+      let mut text: String = string_new();
+      let ti: i64 = string_init(&mut text);
+      let tl: i64 = arg_string(2, &mut text);
+      let set: i64 = window_clipboard_set(&win, string_slice(&text));
+      println("clipboard serving");
+      let mut served: i64 = 0;
+      let mut rounds: i64 = 0;
+      while rounds < 200 {
+        let s: i64 = window_clipboard_pump(&mut win);
+        if s == 1 { served = served + 1; }
+        if served >= 1 { rounds = 200; }
+        rounds = rounds + 1;
+      }
+      let closed: i64 = window_close(&mut win);
+      if served >= 1 { return 42; }
+      return 5;
+    }
+    if arg_eq(1, "--clipboard-get") {
+      let mut win: Window = window_open("Pirbaba Clipboard Get", 320, 200);
+      if window_is_open(&win) == false { eprintln("no X11 display"); return 4; }
+      let mut out: String = string_new();
+      let oi: i64 = string_init(&mut out);
+      let n: i64 = window_clipboard_get(&mut win, &mut out);
+      let pr: i64 = print_string(&out);
+      println("");
+      let closed: i64 = window_close(&mut win);
+      if n > 0 { return 42; }
+      return 5;
+    }
+    if arg_eq(1, "--check") {
+      let root: El = view(0, 0);
+      let fr: i64 = runtime_frame(&mut rt, &root, 480, 640, 16);
+      let mut cv: Canvas = canvas_new(480, 640);
+      let pa: i64 = runtime_paint(&rt, &root, &cv);
+      let png: i64 = canvas_save_png(&cv, "depth2.png");
+      if png != 1 { return 2; }
+      let fonts: i64 = font_discover();
+      if fonts <= 0 { return 3; }
+      println("depth2 check ok");
+      return 42;
+    }
+  }
+  let mut frames: i64 = 0 - 1;
+  if args_count() > 2 {
+    if arg_eq(1, "--frames") {
+      let mut fs: String = string_new();
+      let fi: i64 = string_init(&mut fs);
+      let fl: i64 = arg_string(2, &mut fs);
+      let mut i: i64 = 0;
+      frames = 0;
+      while i < string_len(&fs) {
+        let b: i64 = string_byte_at(&fs, i);
+        if b >= 48 { if b <= 57 { frames = frames * 10 + (b - 48); } }
+        i = i + 1;
+      }
+    }
+  }
+  let mut win: Window = window_open("Pirbaba GUI Depth2", 480, 640);
+  if window_is_open(&win) == false {
+    eprintln("no X11 display");
+    return 4;
+  }
+  let mut cv: Canvas = canvas_new(480, 640);
+  let mut polls: i64 = 0;
+  let mut running: i64 = 1;
+  while running == 1 {
+    let root: El = view(menu_open, dialog_open);
+    let fr: i64 = runtime_frame(&mut rt, &root, 480, 640, 16);
+    let pa: i64 = runtime_paint(&rt, &root, &cv);
+    let pres: i64 = window_present(&win, &cv);
+    let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+    let got: i64 = window_poll(&mut win, 16, &mut ev);
+    polls = polls + 1;
+    if got == 1 {
+      if ev.kind == GUI_EV_CLOSE { running = 0; }
+      if ev.kind == GUI_EV_MOUSE_DOWN {
+        let ds: i64 = runtime_drag_start(&mut rt, &root, ev.x, ev.y);
+        if ds == 0 {
+          let action: i64 = runtime_click(&mut rt, &root, ev.x, ev.y);
+          if action == 41 { menu_open = 1 - menu_open; }
+          if action == 42 { menu_open = 0; dialog_open = 1; }
+          if action == 43 { menu_open = 0; }
+          if action == 71 { dialog_open = 0; }
+          if action == 72 { dialog_open = 0; }
+          if action == 73 { dialog_open = 0; }
+        }
+      }
+      if ev.kind == GUI_EV_MOUSE_MOVE {
+        let dm: i64 = runtime_move(&mut rt, &root, ev.x, ev.y);
+      }
+      if ev.kind == GUI_EV_MOUSE_UP {
+        let de: i64 = runtime_drag_end(&mut rt, &root, ev.x, ev.y);
+      }
+      if ev.kind == GUI_EV_KEY {
+        let action2: i64 = runtime_key(&mut rt, &root, ev.key);
+        if action2 == 71 { dialog_open = 0; }
+        if action2 == 41 { menu_open = 0; }
+      }
+    }
+    if frames >= 0 { if polls >= frames { running = 0; } }
+  }
+  let closed: i64 = window_close(&mut win);
+  if frames >= 0 { return 42; }
+  return 0;
+}

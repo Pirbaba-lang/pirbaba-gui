@@ -78,7 +78,7 @@ sqlite `:memory:`) and `examples/hello`, tests in `tests/`
   (`canvas_text` / `ক্যানভাস_লেখা` / `kyanbhas_lekha`, …).
   Bangla and Banglish parity programs in `tests/bn`,
   `tests/banglish` exit 42.
-- **Packaging**: `pirbaba.toml` (`gui` 0.3.0, entry
+- **Packaging**: `pirbaba.toml` (`gui` 0.4.0, entry
   `src/lib.prr`); path-dependency consumption proven by the
   examples. Prebuilt `.prlib` proven 2026-12-20: the library
   now imports only `std::env` + `std::fs` (not all of `use
@@ -228,4 +228,87 @@ User gate: "GUI aro depth" (more depth), Rune parity matrix in
   wheel/keys). Tests: `sh tests/run.sh` — 27/27 local
   (builds, dashboard pixels, bn/banglish parity, declarative
   view + depth asserts, rune_switch + depth headless, X11
+  under Xvfb).
+
+## Depth2 slice (2026-12-20): menu/dialog/table/clipboard/drag/bidi/font/GPU/Wayland probe
+
+User gate: "GUI aro depth" again. Package version 0.4.0.
+48 new public names, trilingual 1:1:1
+(`উপাদান_মেনু`/`upadan_menu`, `ক্লিপবোর্ড_বসাও`/
+`clipboard_bosao`, `হরফ_খোঁজো`/`horof_khojo`, ...).
+Example `examples/depth2`
+(`--check/--tree/--a11y/--snap/--script/--probe`,
+`--clipboard-serve TEXT`, `--clipboard-get`, X11 window).
+
+- **Menu/dialog/table**: `el_menu` + `el_menu_item` (header
+  toggles, items lay out only when open, item click selects +
+  closes + returns its action, Up/Down focus, Escape closes),
+  `el_dialog` (modal scrim, title area, outside click returns
+  the dialog action as close request and hits nothing else,
+  Escape closes, closed dialog is not painted/hit/focused),
+  `view_table(cols)` + `el_table_header`/`el_table_cell`
+  (equal columns, 28px cells, header/selected fill, click
+  selects and stores the cell index in the table value).
+  `el_open/el_is_open`. Tree/a11y dumps carry
+  `open=`/`expanded=`/`modal`.
+- **Drag and drop**: `el_draggable(action)`,
+  `el_drop_target(action)`, `runtime_drag_start/move/end`,
+  `runtime_dragging/drag_x/drag_y/last_drop`, drag ghost
+  painted at pointer +12,+12, script `drag X1 Y1 X2 Y2`.
+  Deepest target wins; disabled and closed-dialog subtrees
+  are skipped.
+- **Clipboard**: in-process store
+  (`clipboard_set/get/clear/has/len`), `runtime_copy` /
+  `runtime_paste` through the focused input, script
+  `copy`/`paste`, and real X11 CLIPBOARD selection ownership:
+  `window_clipboard_set` owns the selection,
+  `window_clipboard_pump` serves SelectionRequest
+  (TARGETS/UTF8_STRING/STRING), `window_clipboard_get`
+  converts and reads the property. Proven inter-process
+  under Xvfb in `tests/run.sh`. Honest limits: Ctrl+C/Ctrl+V
+  are not modifier-wired yet (X11 events carry no modifiers
+  in this slice; internal key codes 1000003/1000016 drive
+  copy/paste), and other X events arriving during
+  `window_clipboard_get` may be discarded.
+- **Bidi**: UAX #9 subset over strong LTR/RTL runs
+  (Hebrew/Arabic ranges; Arabic-Indic digits weak),
+  `text_direction/text_is_rtl/text_bidi_runs/
+  text_bidi_visual`, `el_direction(TEXT_DIR_AUTO/LTR/RTL)`;
+  RTL text paints in visual order, right-aligned. Honest
+  limits: no explicit embeddings/overrides, no Arabic
+  joining/shaping or mirrored glyphs, and the embedded
+  bitmap font has no Arabic/Hebrew glyphs (fallback cells).
+- **Font discovery + sfnt probe**: `font_discover` scans
+  `/usr/share/fonts`, `/usr/local/share/fonts`,
+  `$HOME/.local/share/fonts`, `$HOME/.fonts` (depth <= 4,
+  .ttf/.otf/.ttc, cap 4096; 1849 found on this VM),
+  `font_count/font_path_at/font_family_at/font_find`
+  (family is the filename stem, not the sfnt `name` table),
+  `font_probe_file` (sfnt table count, TTC first font),
+  `font_units_per_em` (`head` table), `font_has_codepoint`
+  (cmap format 12, then 4). Honest limit: discovery/probe
+  only — rendering still uses the embedded 16x16 bitmap
+  font, no TTF rasterizer, no fontconfig.
+- **GPU probe**: `gpu_probe` mask (DRI card/render nodes,
+  libvulkan/libEGL/libGL presence, Vulkan ICD dir),
+  `gpu_available`, `gpu_renderer` honestly reports CPU
+  software rendering with the mask. No GPU renderer yet.
+- **Wayland probe**: `wayland_socket_path/
+  wayland_available`, `wayland_probe` connects to the
+  compositor socket, sends `wl_display.get_registry` +
+  `sync`, parses globals (`wl_compositor/wl_shm/
+  xdg_wm_base/wl_seat/wl_output/wl_subcompositor` mask),
+  `wayland_globals` lists interface names, `gui_backend`
+  reports headless/X11/Wayland preference. Proven against
+  `tests/fake_wayland`, a fake compositor fixture
+  (mask 15). Honest limit: registry probe only — no
+  Wayland surface/shm/xdg-shell window or input yet; X11
+  remains the only real window backend, so `gui_backend`
+  reporting Wayland does not mean `window_open` presents
+  there. Real-desktop verdict is still the user's.
+- Tests: `sh tests/run.sh` — 40/40 local (builds incl.
+  depth2 + fake_wayland, dashboard pixels, bn/banglish
+  parity incl. depth2 slice, declarative view + depth +
+  depth2 asserts, depth/depth2 headless modes, Wayland
+  registry probe, X11 windows + inter-process clipboard
   under Xvfb).

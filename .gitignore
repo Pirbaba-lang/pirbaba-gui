@@ -11,3 +11,5 @@ tests/banglish/gui_test_banglish
 examples/rune_switch/rune_switch
 examples/depth/depth
 tests/view/gui_test_view
+examples/depth2/depth2
+tests/fake_wayland/fake_wayland

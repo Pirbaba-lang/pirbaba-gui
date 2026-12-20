@@ -1,0 +1,8 @@
+[package]
+name = "depth2"
+version = "0.1.0"
+entry = "main.prr"
+output = "depth2"
+
+[dependencies]
+gui = { path = "../.." }

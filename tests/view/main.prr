@@ -357,5 +357,223 @@ fn main() -> i64 {
   if el_live_count() != live2 - 2 { return 74; }
   let mf2: i64 = el_free(&mut manual);
   if mf2 != 0 { return 75; }
+  // ---- depth2: menu/dialog/table/drag/clipboard/bidi ----
+  let menu: El = el_menu("File");
+  let mn1: i64 = el_key(&menu, "menu");
+  let mn2: i64 = el_size(&menu, 180, 0 - 1);
+  let mn3: i64 = el_on_press(&menu, 41);
+  let item1: El = el_menu_item("Open");
+  let mi1: i64 = el_on_press(&item1, 42);
+  let item2: El = el_menu_item("Save");
+  let mi2: i64 = el_on_press(&item2, 43);
+  let mc1: i64 = el_child(&menu, &item1);
+  let mc2: i64 = el_child(&menu, &item2);
+  let menu_root: El = view_col();
+  let mrc: i64 = el_child(&menu_root, &menu);
+  let mut rt6: ViewRuntime = runtime_new();
+  let mfr: i64 = runtime_frame(&mut rt6, &menu_root, 200, 160, 16);
+  if el_is_open(&menu) != 0 { return 80; }
+  if el_rect_h(&menu) != 36 { return 81; }
+  let menu_click: i64 = runtime_click(&mut rt6, &menu_root, 20, 18);
+  if menu_click != 41 { return 82; }
+  if el_is_open(&menu) != 1 { return 83; }
+  let mut settle: i64 = 0;
+  while settle < 30 {
+    let mfr2: i64 = runtime_frame(&mut rt6, &menu_root, 200, 160, 100);
+    settle = settle + 1;
+  }
+  if el_rect_h(&menu) != 100 { return 84; }
+  if el_rect_y(&item2) != 68 { return 85; }
+  let item_click: i64 = runtime_click(&mut rt6, &menu_root, 20, 84);
+  if item_click != 43 { return 86; }
+  if el_is_open(&menu) != 0 { return 87; }
+  // menu keyboard: open, tab to item, down, enter
+  let menu2: El = el_menu("Edit");
+  let mm1: i64 = el_open(&menu2, 1);
+  let mm2: i64 = el_on_press(&menu2, 41);
+  let mitem1: El = el_menu_item("Copy");
+  let mm3: i64 = el_on_press(&mitem1, 44);
+  let mitem2: El = el_menu_item("Paste");
+  let mm4: i64 = el_on_press(&mitem2, 45);
+  let mmc1: i64 = el_child(&menu2, &mitem1);
+  let mmc2: i64 = el_child(&menu2, &mitem2);
+  let mut rt7: ViewRuntime = runtime_new();
+  let mmfr: i64 = runtime_frame(&mut rt7, &menu2, 200, 160, 16);
+  let tab1: i64 = runtime_key(&mut rt7, &menu2, 9);
+  let tab2: i64 = runtime_key(&mut rt7, &menu2, 9);
+  if runtime_focused_action(&rt7, &menu2) != 44 { return 88; }
+  let down: i64 = runtime_key(&mut rt7, &menu2, 65364);
+  if runtime_focused_action(&rt7, &menu2) != 45 { return 89; }
+  let enter: i64 = runtime_key(&mut rt7, &menu2, 13);
+  if enter != 45 { return 90; }
+  let esc: i64 = runtime_key(&mut rt7, &menu2, 65307);
+  if esc != 41 { return 91; }
+  if el_is_open(&menu2) != 0 { return 92; }
+  // table: layout, header, cell select + parent value
+  let table: El = view_table(3);
+  let tb1: i64 = el_size(&table, 420, 0 - 1);
+  let th1: El = el_table_header("Symbol");
+  let th2: El = el_table_header("Price");
+  let th3: El = el_table_header("PnL");
+  let tc1: El = el_table_cell("BTC");
+  let tc1a: i64 = el_on_press(&tc1, 51);
+  let tc2: El = el_table_cell("97000");
+  let tc3: El = el_table_cell("+120");
+  let tcc1: i64 = el_child(&table, &th1);
+  let tcc2: i64 = el_child(&table, &th2);
+  let tcc3: i64 = el_child(&table, &th3);
+  let tcc4: i64 = el_child(&table, &tc1);
+  let tcc5: i64 = el_child(&table, &tc2);
+  let tcc6: i64 = el_child(&table, &tc3);
+  let table_root: El = view_col();
+  let trc: i64 = el_child(&table_root, &table);
+  let mut rt8: ViewRuntime = runtime_new();
+  let tfr: i64 = runtime_frame(&mut rt8, &table_root, 420, 120, 16);
+  if el_rect_h(&table) != 56 { return 93; }
+  if el_rect_x(&tc2) != 140 { return 94; }
+  if el_rect_y(&tc1) != 28 { return 95; }
+  let cell_click: i64 = runtime_click(&mut rt8, &table_root, 20, 42);
+  if cell_click != 51 { return 96; }
+  if el_get_value(&table) != 3 { return 97; }
+  // dialog modal: outside click blocked, escape closes
+  let droot: El = view_col();
+  let droot_full: i64 = el_full(&droot);
+  let behind: El = el_button("Behind");
+  let bh1: i64 = el_on_press(&behind, 99);
+  let dialog: El = el_dialog("Confirm?");
+  let dg1: i64 = el_size(&dialog, 300, 0 - 1);
+  let dg2: i64 = el_absolute(&dialog, 60, 80);
+  let dg3: i64 = el_on_press(&dialog, 71);
+  let yes: El = el_button("Yes");
+  let ys1: i64 = el_on_press(&yes, 72);
+  let dgc: i64 = el_child(&dialog, &yes);
+  let drc1: i64 = el_child(&droot, &behind);
+  let drc2: i64 = el_child(&droot, &dialog);
+  let mut rt9: ViewRuntime = runtime_new();
+  let dfr2: i64 = runtime_frame(&mut rt9, &droot, 480, 400, 16);
+  let outside: i64 = runtime_click(&mut rt9, &droot, 20, 18);
+  if outside != 71 { return 98; }
+  let yes_click: i64 = runtime_click(&mut rt9, &droot,
+    el_rect_x(&yes) + 10, el_rect_y(&yes) + 18);
+  if yes_click != 72 { return 99; }
+  let desc: i64 = runtime_key(&mut rt9, &droot, 65307);
+  if desc != 71 { return 100; }
+  if el_is_open(&dialog) != 0 { return 101; }
+  let behind_click: i64 = runtime_click(&mut rt9, &droot, 20, 18);
+  if behind_click != 99 { return 102; }
+  // drag and drop + script drag + ghost paint
+  let drag_root: El = view_row();
+  let drag_card: El = el_card();
+  let dc1: i64 = el_size(&drag_card, 140, 64);
+  let dc2: i64 = el_draggable(&drag_card, 61);
+  let drag_text: El = el_text("Drag me");
+  let dc3: i64 = el_child(&drag_card, &drag_text);
+  let drop_zone: El = el_card();
+  let dz1: i64 = el_size(&drop_zone, 180, 64);
+  let dz2: i64 = el_drop_target(&drop_zone, 62);
+  let drc3: i64 = el_child(&drag_root, &drag_card);
+  let drc4: i64 = el_child(&drag_root, &drop_zone);
+  let mut rt10: ViewRuntime = runtime_new();
+  let drag_fr: i64 = runtime_frame(&mut rt10, &drag_root, 400, 100, 16);
+  let ds: i64 = runtime_drag_start(&mut rt10, &drag_root, 60, 30);
+  if ds != 61 { return 103; }
+  if runtime_dragging(&rt10) != 1 { return 104; }
+  let dm: i64 = runtime_drag_move(&mut rt10, &drag_root, 230, 30);
+  if runtime_drag_x(&rt10) != 230 { return 105; }
+  let mut cv4: Canvas = canvas_new(400, 100);
+  let cv4_clear: i64 = canvas_fill(&cv4, color_rgb(10, 10, 10));
+  let ghost_paint: i64 = runtime_paint(&rt10, &drag_root, &cv4);
+  if canvas_pixel(&cv4, 300, 58) != color_rgb(64, 156, 255) { return 106; }
+  let de: i64 = runtime_drag_end(&mut rt10, &drag_root, 230, 30);
+  if de != 62 { return 107; }
+  if runtime_last_drop(&rt10) != 62 { return 108; }
+  if runtime_dragging(&rt10) != 0 { return 109; }
+  let drag_script: i64 = runtime_script(&mut rt10, &drag_root,
+    "drag 60 30 230 30\n");
+  if drag_script != 62 { return 110; }
+  let miss_script: i64 = runtime_script(&mut rt10, &drag_root,
+    "drag 60 30 390 90\n");
+  if miss_script != 0 { return 111; }
+  // clipboard: set/get/clear + copy/paste through focused input
+  let clip_set: i64 = clipboard_set("বাংলা clip");
+  if clipboard_has() != 1 { return 112; }
+  let mut clip_out: String = string_new();
+  let clip_i: i64 = string_init(&mut clip_out);
+  let clip_n: i64 = clipboard_get(&mut clip_out);
+  if clip_n != clipboard_len() { return 113; }
+  if clip_n != 20 { return 114; }
+  let clip_root: El = view_col();
+  let clip_input: El = el_input("hello");
+  let ci1: i64 = el_size(&clip_input, 240, 36);
+  let ci2: i64 = el_on_press(&clip_input, 63);
+  let crc: i64 = el_child(&clip_root, &clip_input);
+  let mut rt11: ViewRuntime = runtime_new();
+  let clip_fr: i64 = runtime_frame(&mut rt11, &clip_root, 300, 80, 16);
+  let clip_focus: i64 = runtime_focus_next(&mut rt11, &clip_root);
+  let copied: i64 = runtime_copy(&mut rt11, &clip_root);
+  if copied != 5 { return 115; }
+  let pasted: i64 = runtime_script(&mut rt11, &clip_root, "paste\n");
+  if pasted != 63 { return 116; }
+  let mut clip_in: String = string_new();
+  let clip_ii: i64 = string_init(&mut clip_in);
+  let clip_inn: i64 = runtime_input_text(&rt11, &mut clip_in);
+  if clip_inn != 10 { return 117; }
+  let clip_key_copy: i64 = runtime_key(&mut rt11, &clip_root, 1000003);
+  if clip_key_copy != 10 { return 118; }
+  let clip_clear: i64 = clipboard_clear();
+  if clipboard_has() != 0 { return 119; }
+  // bidi: direction, runs, visual order
+  if text_direction("hello") != TEXT_DIR_LTR { return 120; }
+  if text_direction("אבג") != TEXT_DIR_RTL { return 121; }
+  if text_is_rtl("مرحبا") != 1 { return 122; }
+  if text_bidi_runs("abc אבג 123") != 2 { return 123; }
+  if text_bidi_runs("אבג abc") != 2 { return 124; }
+  let mut visual: String = string_new();
+  let visual_i: i64 = string_init(&mut visual);
+  let visual_n: i64 = text_bidi_visual("abc אבג", &mut visual);
+  if visual_n != 10 { return 125; }
+  // visual: abc + space + reversed Hebrew (גבא)
+  if string_byte_at(&visual, 4) != 215 { return 126; }
+  if string_byte_at(&visual, 5) != 146 { return 127; }
+  let mut visual2: String = string_new();
+  let visual2_i: i64 = string_init(&mut visual2);
+  let visual2_n: i64 = text_bidi_visual("אבג abc", &mut visual2);
+  if visual2_n != 10 { return 128; }
+  // RTL base: Latin run moves after the reversed Hebrew run
+  if string_byte_at(&visual2, 0) != 97 { return 129; }
+  // font discovery + sfnt probe (system fonts on this machine)
+  let fonts: i64 = font_discover();
+  if fonts <= 0 { return 130; }
+  if font_count() != fonts { return 131; }
+  let mut font0: String = string_new();
+  let font0_i: i64 = string_init(&mut font0);
+  let font0_n: i64 = font_path_at(0, &mut font0);
+  if font0_n <= 0 { return 132; }
+  let mut family0: String = string_new();
+  let family0_i: i64 = string_init(&mut family0);
+  let family0_n: i64 = font_family_at(0, &mut family0);
+  if family0_n <= 0 { return 133; }
+  let mut dejavu: String = string_new();
+  let dejavu_i: i64 = string_init(&mut dejavu);
+  let dejavu_n: i64 = font_find("DejaVu Sans", &mut dejavu);
+  if dejavu_n <= 0 { return 134; }
+  if font_probe_file(string_slice(&dejavu)) <= 0 { return 135; }
+  if font_units_per_em(string_slice(&dejavu)) <= 0 { return 136; }
+  if font_has_codepoint(string_slice(&dejavu), 97) != 1 { return 137; }
+  if font_has_codepoint(string_slice(&dejavu), 1114111) != 0 { return 138; }
+  if font_probe_file("/nonexistent/font.ttf") != 0 - 1 { return 139; }
+  // GPU / Wayland / backend probes (capability, honest)
+  let gpu_mask: i64 = gpu_probe();
+  if gpu_mask < 0 { return 140; }
+  let mut renderer: String = string_new();
+  let renderer_i: i64 = string_init(&mut renderer);
+  let renderer_n: i64 = gpu_renderer(&mut renderer);
+  if renderer_n <= 0 { return 141; }
+  let backend: i64 = gui_backend();
+  if backend < 0 { return 142; }
+  if backend > 2 { return 143; }
+  if wayland_available() == 0 {
+    if wayland_probe() != 0 - 1 { return 144; }
+  }
   return 42;
 }
