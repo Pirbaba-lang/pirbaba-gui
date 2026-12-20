@@ -1,0 +1,8 @@
+[package]
+name = "win32_hello"
+version = "0.1.0"
+entry = "main.prr"
+output = "win32_hello"
+
+[dependencies]
+gui_win32 = { path = "../../packages/gui_win32" }

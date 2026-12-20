@@ -1,6 +1,8 @@
-// Win32 hello: spliced after src/platform/win32.prr, built
-// --target windows. Bounded pump: exits 42 after 20 polls or
-// on close, whichever first (host-stub test injects events).
+// Win32 hello: imports the gui_win32 package module
+// (depth11, no splice), built for its target. Bounded
+// pump: exits 42 after 20 polls or on close (host-stub
+// test injects events).
+use gui_win32;
 static hello_clip: [u8; 128];
 fn main() -> i64 {
   if window_backend() != 3 { return 1; }

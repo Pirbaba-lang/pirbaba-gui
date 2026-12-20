@@ -1,0 +1,8 @@
+[package]
+name = "cocoa_hello"
+version = "0.1.0"
+entry = "main.prr"
+output = "cocoa_hello"
+
+[dependencies]
+gui_cocoa = { path = "../../packages/gui_cocoa" }

@@ -1,53 +1,60 @@
-// Pirbaba GUI -- macOS (Cocoa) window backend, depth8.
+// Pirbaba GUI -- macOS (Cocoa) window backend package
+// gui_cocoa (depth11: proper module, splice removed).
 //
-// Standalone subset module, NOT imported by the Linux library
-// (src/lib.prr cannot compile for the Mach-O subset). Splice it
-// in front of your program and build --target macos:
+// NOT imported by the Linux library (gui src/lib.prr cannot
+// compile for the Mach-O subset). Depend and import:
 //
-//   cat src/platform/cocoa.prr examples/cocoa_hello/main.prr > app.prr
-//   pirbaba build --target macos app.prr app
+//   [dependencies]
+//   gui_cocoa = { path = "packages/gui_cocoa" }
 //
-// The subset has no f64/struct-by-value (NSRect is 4 doubles in
-// xmm0-3, call_ptr passes GPRs only), so every struct/double
-// crossing goes through NSInvocation: setArgument:atIndex:
-// copies argument bytes from a static buffer, getReturnValue:
-// writes struct/double returns into one. That covers
-// initWithContentRect:styleMask:backing:defer:, frame,
-// locationInWindow, backingScaleFactor, deltaY and
-// setContentsScale: with exact values. Everything else is
-// direct objc_msgSend (declared 6-arg, zero-padded: subset
-// call_ptr misplaces arg1 on x86 targets -- compiler bug,
-// see docs/BACKENDS.md). Present is a CALayer
-// contents CGImage (CGBitmapContext over the framebuffer).
+//   use gui_cocoa;
+//   pirbaba fetch
+//   pirbaba build --target macos main.prr app
 //
-// Same API as src/platform/win32.prr (one window, singleton):
+// The subset has no f64/struct-by-value (NSRect is 4 doubles
+// in xmm0-3, call_ptr passes GPRs only), so every
+// struct/double crossing goes through NSInvocation:
+// setArgument:atIndex: copies argument bytes from a static
+// buffer, getReturnValue: writes struct/double returns into
+// one. That covers initWithContentRect:styleMask:backing:
+// defer:, frame, locationInWindow, backingScaleFactor,
+// deltaY and setContentsScale: with exact values. Everything
+// else is direct objc_msgSend (declared 6-arg, zero-padded).
+// Present is a CALayer contents CGImage (CGBitmapContext
+// over the framebuffer).
+//
+// Same API as gui_win32 (one window, singleton, 32 public
+// fns per language EN=Bangla=Banglish 1:1:1):
 // window_open(title_utf8_ptr,w,h), window_is_open/backend(4)/
 // width/height/pixels/fill/rect/set_pixel/pixel/present,
-// window_poll(timeout_ms) -> kind (Linux GUI_EV_* numbers:
-// 9 preedit 10 commit 11 focus 12 timer added depth8),
-// window_event(field) 0 x 1 y 2 key 3 button 4 w 5 h,
-// window_close, window_scale_milli, clipboard set/get,
-// window_ctl(op,a,b) same ops as win32 (1 timer_set(ms,
-// repeat) poll-deadline, 2 now_ms clock_gettime monotonic,
-// 3 cursor, 4 title, 5 close_allow, 6 text_get, 7 ime_caret
-// stored, 8 text_enable). KEY: button 1 down (key = keyCode),
-// 0 up, 2 char (key = codepoint, UTF-8 decoded). WHEEL: key
-// = delta in Win32 units (120/notch). Mouse y flipped to
-// top-left; fb is a fixed logical canvas, layer gravity
-// resizeAspect letterboxes it, mouse inverse-mapped.
-// Depth8: runtime delegate + NSView subclasses (one
-// multiplexed IMP) -- windowShouldClose: veto, willClose,
-// didResize, become/resign key focus, NSTextInputClient
+// window_poll(timeout_ms) -> kind (Linux GUI_EV_* numbers),
+// window_event_x/y/key/button/w/h (or window_event(field)),
+// window_close, window_scale_milli, clipboard set/get, and
+// the named control API: window_timer_set(ms,repeat)
+// poll-deadline, window_now_ms clock_gettime monotonic,
+// window_cursor_set, window_title_set, window_close_allow,
+// window_text_get, window_ime_caret_set (stored),
+// window_text_enable. window_ctl(op,a,b) is the DEPRECATED
+// depth8 multiplexed form (ops 1..8 in that order).
+// KEY: button 1 down (key = keyCode), 0 up, 2 char (key =
+// codepoint, UTF-8 decoded). WHEEL: key = delta in Win32
+// units (120/notch). Mouse y flipped to top-left; fb is a
+// fixed logical canvas, layer gravity resizeAspect
+// letterboxes it, mouse inverse-mapped.
+// Runtime delegate + NSView subclasses (one multiplexed
+// IMP): windowShouldClose: veto, willClose, didResize,
+// become/resign key focus, NSTextInputClient
 // insertText/setMarkedText/unmarkText. Blocked by subset:
 // struct/double IMP returns (selectedRange/markedRange
 // length, firstRectForCharacterRange:) and 7th param of
-// setMarkedText (replacementRange.length) -- see BACKENDS.
+// setMarkedText (replacementRange.length) -- see
+// docs/BACKENDS.md in the gui repo.
 //
 // Proof status: host-stub executed (tests/platform_verify.py
 // interprets objc_msgSend selectors, NSInvocation argument
 // buffers and CG calls, injects scripted NSEvents). NOT yet
 // run on real macOS -- that verdict is still owed.
-
+//
 extern "/System/Library/Frameworks/AppKit.framework/AppKit" {
   fn NSApplicationMain(argc: i64, argv: i64) -> i64;
 }
@@ -102,8 +109,41 @@ static cocoa_retbuf: [u8; 256];
 static cocoa_preedit: [u8; 768];
 static cocoa_commit: [u8; 768];
 static cocoa_ts: [u8; 16];
+static cocoa_selcache: [u8; 2560];
 
 
+// Depth11 selector cache: 160 (name ptr, SEL) pairs, keyed
+// by string content (literal sites may not share rodata).
+// Count in cocoa_state slot 51. sel_registerName itself is
+// already interned by libobjc; this avoids the repeated
+// name lookup on poll/present/IMP paths (115 call sites).
+fn cocoa_sel(name: i64) -> i64 {
+  let count: i64 = load64(cocoa_state, 51);
+  let mut i: i64 = 0;
+  while i < count {
+    let cached: i64 = load64(cocoa_selcache, i * 2);
+    let mut j: i64 = 0;
+    let mut same: i64 = 1;
+    while same == 1 {
+      let a: i64 = load8(name, j);
+      let b: i64 = load8(cached, j);
+      if a != b { same = 0; }
+      if a == b {
+        if a == 0 { same = 2; }
+      }
+      j = j + 1;
+    }
+    if same == 2 { return load64(cocoa_selcache, i * 2 + 1); }
+    i = i + 1;
+  }
+  let sel: i64 = sel_registerName(name);
+  if count < 160 {
+    let s0: i64 = store64(cocoa_selcache, count * 2, name);
+    let s1: i64 = store64(cocoa_selcache, count * 2 + 1, sel);
+    let s2: i64 = store64(cocoa_state, 51, count + 1);
+  }
+  return sel;
+}
 fn cocoa_push_ev(kind: i64, x: i64, y: i64, key: i64, button: i64) -> i64 {
   let tail: i64 = load64(cocoa_state, 9);
   let next: i64 = (tail + 1) % 64;
@@ -164,89 +204,89 @@ fn cocoa_milli(v0: i64, dir: i64) -> i64 {
 // kind 1: rect(a) + 3 i64 (b,c,slot40), return value
 // kind 2: double-milli arg (a), ret 1
 fn cocoa_invoke(obj: i64, sel: i64, kind: i64, a: i64, b: i64, c: i64) -> i64 {
-  let sig: i64 = objc_msgSend(obj, sel_registerName("methodSignatureForSelector:"), sel, 0, 0, 0);
+  let sig: i64 = objc_msgSend(obj, cocoa_sel("methodSignatureForSelector:"), sel, 0, 0, 0);
   if sig == 0 { return 0; }
-  let inv: i64 = objc_msgSend(NSClassFromString("NSInvocation"), sel_registerName("invocationWithMethodSignature:"), sig, 0, 0, 0);
+  let inv: i64 = objc_msgSend(NSClassFromString("NSInvocation"), cocoa_sel("invocationWithMethodSignature:"), sig, 0, 0, 0);
   if inv == 0 { return 0; }
-  let s0: i64 = objc_msgSend(inv, sel_registerName("setTarget:"), obj, 0, 0, 0);
-  let s1: i64 = objc_msgSend(inv, sel_registerName("setSelector:"), sel, 0, 0, 0);
+  let s0: i64 = objc_msgSend(inv, cocoa_sel("setTarget:"), obj, 0, 0, 0);
+  let s1: i64 = objc_msgSend(inv, cocoa_sel("setSelector:"), sel, 0, 0, 0);
   if kind == 1 {
     let st: i64 = store64_byte(cocoa_argbuf, 128, b);
     let st2: i64 = store64_byte(cocoa_argbuf, 136, c);
-    let s2: i64 = objc_msgSend(inv, sel_registerName("setArgument:atIndex:"), a, 2, 0, 0);
-    let s3: i64 = objc_msgSend(inv, sel_registerName("setArgument:atIndex:"), cocoa_argbuf + 128, 3, 0, 0);
-    let s4: i64 = objc_msgSend(inv, sel_registerName("setArgument:atIndex:"), cocoa_argbuf + 136, 4, 0, 0);
-    let s5: i64 = objc_msgSend(inv, sel_registerName("setArgument:atIndex:"), cocoa_argbuf + 144, 5, 0, 0);
+    let s2: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), a, 2, 0, 0);
+    let s3: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), cocoa_argbuf + 128, 3, 0, 0);
+    let s4: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), cocoa_argbuf + 136, 4, 0, 0);
+    let s5: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), cocoa_argbuf + 144, 5, 0, 0);
   }
   if kind == 2 {
     let bits: i64 = cocoa_milli(a, 1);
     let st: i64 = store64_byte(cocoa_argbuf, 160, bits);
-    let s2: i64 = objc_msgSend(inv, sel_registerName("setArgument:atIndex:"), cocoa_argbuf + 160, 2, 0, 0);
+    let s2: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), cocoa_argbuf + 160, 2, 0, 0);
   }
-  let run: i64 = objc_msgSend(inv, sel_registerName("invoke"), 0, 0, 0, 0);
+  let run: i64 = objc_msgSend(inv, cocoa_sel("invoke"), 0, 0, 0, 0);
   if kind == 2 { return 1; }
-  let gr: i64 = objc_msgSend(inv, sel_registerName("getReturnValue:"), cocoa_retbuf, 0, 0, 0);
+  let gr: i64 = objc_msgSend(inv, cocoa_sel("getReturnValue:"), cocoa_retbuf, 0, 0, 0);
   if kind == 1 { return load64_byte(cocoa_retbuf, 0); }
   return 1;
 }
 
 fn cocoa_imp(self_id: i64, sel: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
-  if sel == sel_registerName("windowShouldClose:") {
+  if sel == cocoa_sel("windowShouldClose:") {
     return load64(cocoa_state, 21);
   }
-  if sel == sel_registerName("windowWillClose:") {
+  if sel == cocoa_sel("windowWillClose:") {
     if load64(cocoa_state, 17) == 0 {
       let a0: i64 = store64(cocoa_state, 17, 1);
       let p: i64 = cocoa_push_ev(2, 0, 0, 0, 0);
     }
     return 0;
   }
-  if sel == sel_registerName("windowDidResize:") {
+  if sel == cocoa_sel("windowDidResize:") {
     let r: i64 = cocoa_check_resize();
     return 0;
   }
-  if sel == sel_registerName("windowDidBecomeKey:") {
+  if sel == cocoa_sel("windowDidBecomeKey:") {
     let p: i64 = cocoa_push_ev(11, 0, 0, 0, 1);
     return 0;
   }
-  if sel == sel_registerName("windowDidResignKey:") {
+  if sel == cocoa_sel("windowDidResignKey:") {
     let p: i64 = cocoa_push_ev(11, 0, 0, 0, 0);
     return 0;
   }
-  if sel == sel_registerName("acceptsFirstResponder") { return 1; }
-  if sel == sel_registerName("hasMarkedText") {
+  if sel == cocoa_sel("acceptsFirstResponder") { return 1; }
+  if sel == cocoa_sel("hasMarkedText") {
     if load64(cocoa_state, 23) > 0 { return 1; }
     return 0;
   }
-  if sel == sel_registerName("selectedRange") { return 9223372036854775807; }
-  if sel == sel_registerName("markedRange") { return 9223372036854775807; }
-  if sel == sel_registerName("firstRectForCharacterRange:actualRange:") { return 0; }
-  if sel == sel_registerName("characterIndexForPoint:") { return 9223372036854775807; }
-  if sel == sel_registerName("validAttributesForMarkedText") {
-    return objc_msgSend(NSClassFromString("NSArray"), sel_registerName("array"), 0, 0, 0, 0);
+  if sel == cocoa_sel("selectedRange") { return 9223372036854775807; }
+  if sel == cocoa_sel("markedRange") { return 9223372036854775807; }
+  if sel == cocoa_sel("firstRectForCharacterRange:actualRange:") { return 0; }
+  if sel == cocoa_sel("characterIndexForPoint:") { return 9223372036854775807; }
+  if sel == cocoa_sel("validAttributesForMarkedText") {
+    return objc_msgSend(NSClassFromString("NSArray"), cocoa_sel("array"), 0, 0, 0, 0);
   }
-  if sel == sel_registerName("attributedSubstringForProposedRange:actualRange:") { return 0; }
-  if sel == sel_registerName("doCommandBySelector:") { return 0; }
-  if sel == sel_registerName("keyDown:") {
-    let ic: i64 = objc_msgSend(self_id, sel_registerName("inputContext"), 0, 0, 0, 0);
+  if sel == cocoa_sel("attributedSubstringForProposedRange:actualRange:") { return 0; }
+  if sel == cocoa_sel("doCommandBySelector:") { return 0; }
+  if sel == cocoa_sel("keyDown:") {
+    let ic: i64 = objc_msgSend(self_id, cocoa_sel("inputContext"), 0, 0, 0, 0);
     if ic != 0 {
-      let handled: i64 = objc_msgSend(ic, sel_registerName("handleEvent:"), a, 0, 0, 0);
+      let handled: i64 = objc_msgSend(ic, cocoa_sel("handleEvent:"), a, 0, 0, 0);
     }
     return 0;
   }
-  if sel == sel_registerName("insertText:replacementRange:") {
+  if sel == cocoa_sel("insertText:replacementRange:") {
     let n: i64 = cocoa_copy_text(a, cocoa_commit);
     let a0: i64 = store64(cocoa_state, 24, n);
     let p: i64 = cocoa_push_ev(10, 0, 0, n, 0);
     return 0;
   }
-  if sel == sel_registerName("setMarkedText:selectedRange:replacementRange:") {
+  if sel == cocoa_sel("setMarkedText:selectedRange:replacementRange:") {
     let n: i64 = cocoa_copy_text(a, cocoa_preedit);
     let a0: i64 = store64(cocoa_state, 23, n);
     let p: i64 = cocoa_push_ev(9, 0, 0, n, 0);
     return 0;
   }
-  if sel == sel_registerName("unmarkText") {
+  if sel == cocoa_sel("unmarkText") {
     let a0: i64 = store64(cocoa_state, 23, 0);
     let p: i64 = cocoa_push_ev(9, 0, 0, 0, 0);
     return 0;
@@ -255,12 +295,12 @@ fn cocoa_imp(self_id: i64, sel: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
 }
 fn cocoa_copy_text(obj: i64, out: i64) -> i64 {
   let mut str: i64 = obj;
-  let is_str: i64 = objc_msgSend(obj, sel_registerName("isKindOfClass:"), NSClassFromString("NSString"), 0, 0, 0);
+  let is_str: i64 = objc_msgSend(obj, cocoa_sel("isKindOfClass:"), NSClassFromString("NSString"), 0, 0, 0);
   if is_str == 0 {
-    str = objc_msgSend(obj, sel_registerName("string"), 0, 0, 0, 0);
+    str = objc_msgSend(obj, cocoa_sel("string"), 0, 0, 0, 0);
   }
   if str == 0 { return 0; }
-  let utf8: i64 = objc_msgSend(str, sel_registerName("UTF8String"), 0, 0, 0, 0);
+  let utf8: i64 = objc_msgSend(str, cocoa_sel("UTF8String"), 0, 0, 0, 0);
   if utf8 == 0 { return 0; }
   let mut n: i64 = 0;
   while load8(utf8, n) != 0 {
@@ -279,11 +319,11 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
   if h < 1 { return 0; }
   let app_cls: i64 = NSClassFromString("NSApplication");
   if app_cls == 0 { return 0; }
-  let app: i64 = objc_msgSend(app_cls, sel_registerName("sharedApplication"), 0, 0, 0, 0);
+  let app: i64 = objc_msgSend(app_cls, cocoa_sel("sharedApplication"), 0, 0, 0, 0);
   if app == 0 { return 0; }
   let a0: i64 = store64(cocoa_state, 1, app);
-  let pol: i64 = objc_msgSend(app, sel_registerName("setActivationPolicy:"), 0, 0, 0, 0);
-  let fin: i64 = objc_msgSend(app, sel_registerName("finishLaunching"), 0, 0, 0, 0);
+  let pol: i64 = objc_msgSend(app, cocoa_sel("setActivationPolicy:"), 0, 0, 0, 0);
+  let fin: i64 = objc_msgSend(app, cocoa_sel("finishLaunching"), 0, 0, 0, 0);
   let fb: i64 = malloc(w * h * 4);
   if fb == 0 { return 0; }
   let a1: i64 = store64(cocoa_state, 2, fb);
@@ -301,55 +341,55 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
   let a24: i64 = store64(cocoa_state, 26, 0);
   let a25: i64 = store64(cocoa_state, 28, 0);
   let win_cls: i64 = NSClassFromString("NSWindow");
-  let raw: i64 = objc_msgSend(win_cls, sel_registerName("alloc"), 0, 0, 0, 0);
+  let raw: i64 = objc_msgSend(win_cls, cocoa_sel("alloc"), 0, 0, 0, 0);
   if raw == 0 { return 0; }
   let r0: i64 = store64_byte(cocoa_argbuf, 0, cocoa_milli(0, 1));
   let r1: i64 = store64_byte(cocoa_argbuf, 8, cocoa_milli(0, 1));
   let r2: i64 = store64_byte(cocoa_argbuf, 16, cocoa_milli(w * 1000, 1));
   let r3: i64 = store64_byte(cocoa_argbuf, 24, cocoa_milli(h * 1000, 1));
-  let sel_init: i64 = sel_registerName("initWithContentRect:styleMask:backing:defer:");
+  let sel_init: i64 = cocoa_sel("initWithContentRect:styleMask:backing:defer:");
   let st9: i64 = store64_byte(cocoa_argbuf, 144, 0);
   let win: i64 = cocoa_invoke(raw, sel_init, 1, cocoa_argbuf, 15, 2);
   if win == 0 { return 0; }
   let a9: i64 = store64(cocoa_state, 0, win);
-  let title_str: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), title, 0, 0, 0);
-  let t0: i64 = objc_msgSend(win, sel_registerName("setTitle:"), title_str, 0, 0, 0);
-  let t1: i64 = objc_msgSend(win, sel_registerName("setReleasedWhenClosed:"), 0, 0, 0, 0);
-  let t2: i64 = objc_msgSend(win, sel_registerName("setAcceptsMouseMovedEvents:"), 1, 0, 0, 0);
+  let title_str: i64 = objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), title, 0, 0, 0);
+  let t0: i64 = objc_msgSend(win, cocoa_sel("setTitle:"), title_str, 0, 0, 0);
+  let t1: i64 = objc_msgSend(win, cocoa_sel("setReleasedWhenClosed:"), 0, 0, 0, 0);
+  let t2: i64 = objc_msgSend(win, cocoa_sel("setAcceptsMouseMovedEvents:"), 1, 0, 0, 0);
   let mut dcls: i64 = objc_getClass("PirbabaGuiDelegate");
   if dcls == 0 {
     dcls = objc_allocateClassPair(objc_getClass("NSObject"), "PirbabaGuiDelegate", 0);
     if dcls != 0 {
-      let dm0: i64 = class_addMethod(dcls, sel_registerName("windowShouldClose:"), cocoa_imp, "c@:@");
-      let dm1: i64 = class_addMethod(dcls, sel_registerName("windowWillClose:"), cocoa_imp, "v@:@");
-      let dm2: i64 = class_addMethod(dcls, sel_registerName("windowDidResize:"), cocoa_imp, "v@:@");
-      let dm3: i64 = class_addMethod(dcls, sel_registerName("windowDidBecomeKey:"), cocoa_imp, "v@:@");
-      let dm4: i64 = class_addMethod(dcls, sel_registerName("windowDidResignKey:"), cocoa_imp, "v@:@");
+      let dm0: i64 = class_addMethod(dcls, cocoa_sel("windowShouldClose:"), cocoa_imp, "c@:@");
+      let dm1: i64 = class_addMethod(dcls, cocoa_sel("windowWillClose:"), cocoa_imp, "v@:@");
+      let dm2: i64 = class_addMethod(dcls, cocoa_sel("windowDidResize:"), cocoa_imp, "v@:@");
+      let dm3: i64 = class_addMethod(dcls, cocoa_sel("windowDidBecomeKey:"), cocoa_imp, "v@:@");
+      let dm4: i64 = class_addMethod(dcls, cocoa_sel("windowDidResignKey:"), cocoa_imp, "v@:@");
       let dr: i64 = objc_registerClassPair(dcls);
     }
   }
   if dcls != 0 {
-    let delegate: i64 = objc_msgSend(objc_msgSend(dcls, sel_registerName("alloc"), 0, 0, 0, 0), sel_registerName("init"), 0, 0, 0, 0);
+    let delegate: i64 = objc_msgSend(objc_msgSend(dcls, cocoa_sel("alloc"), 0, 0, 0, 0), cocoa_sel("init"), 0, 0, 0, 0);
     let a26: i64 = store64(cocoa_state, 20, delegate);
-    let sd: i64 = objc_msgSend(win, sel_registerName("setDelegate:"), delegate, 0, 0, 0);
+    let sd: i64 = objc_msgSend(win, cocoa_sel("setDelegate:"), delegate, 0, 0, 0);
   }
   let mut vcls: i64 = objc_getClass("PirbabaGuiView");
   if vcls == 0 {
     vcls = objc_allocateClassPair(objc_getClass("NSView"), "PirbabaGuiView", 0);
     if vcls != 0 {
-      let vm0: i64 = class_addMethod(vcls, sel_registerName("insertText:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}");
-      let vm1: i64 = class_addMethod(vcls, sel_registerName("setMarkedText:selectedRange:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}{NSRange=QQ}");
-      let vm2: i64 = class_addMethod(vcls, sel_registerName("unmarkText"), cocoa_imp, "v@:");
-      let vm3: i64 = class_addMethod(vcls, sel_registerName("keyDown:"), cocoa_imp, "v@:@");
-      let vm4: i64 = class_addMethod(vcls, sel_registerName("acceptsFirstResponder"), cocoa_imp, "c@:");
-      let vm5: i64 = class_addMethod(vcls, sel_registerName("hasMarkedText"), cocoa_imp, "c@:");
-      let vm6: i64 = class_addMethod(vcls, sel_registerName("selectedRange"), cocoa_imp, "{NSRange=QQ}@:");
-      let vm7: i64 = class_addMethod(vcls, sel_registerName("markedRange"), cocoa_imp, "{NSRange=QQ}@:");
-      let vm8: i64 = class_addMethod(vcls, sel_registerName("firstRectForCharacterRange:actualRange:"), cocoa_imp, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{NSRange=QQ}^{NSRange=QQ}");
-      let vm9: i64 = class_addMethod(vcls, sel_registerName("characterIndexForPoint:"), cocoa_imp, "Q@:{CGPoint=dd}");
-      let vm10: i64 = class_addMethod(vcls, sel_registerName("doCommandBySelector:"), cocoa_imp, "v@::");
-      let vm11: i64 = class_addMethod(vcls, sel_registerName("validAttributesForMarkedText"), cocoa_imp, "@@:");
-      let vm12: i64 = class_addMethod(vcls, sel_registerName("attributedSubstringForProposedRange:actualRange:"), cocoa_imp, "@@:{NSRange=QQ}^{NSRange=QQ}");
+      let vm0: i64 = class_addMethod(vcls, cocoa_sel("insertText:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}");
+      let vm1: i64 = class_addMethod(vcls, cocoa_sel("setMarkedText:selectedRange:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}{NSRange=QQ}");
+      let vm2: i64 = class_addMethod(vcls, cocoa_sel("unmarkText"), cocoa_imp, "v@:");
+      let vm3: i64 = class_addMethod(vcls, cocoa_sel("keyDown:"), cocoa_imp, "v@:@");
+      let vm4: i64 = class_addMethod(vcls, cocoa_sel("acceptsFirstResponder"), cocoa_imp, "c@:");
+      let vm5: i64 = class_addMethod(vcls, cocoa_sel("hasMarkedText"), cocoa_imp, "c@:");
+      let vm6: i64 = class_addMethod(vcls, cocoa_sel("selectedRange"), cocoa_imp, "{NSRange=QQ}@:");
+      let vm7: i64 = class_addMethod(vcls, cocoa_sel("markedRange"), cocoa_imp, "{NSRange=QQ}@:");
+      let vm8: i64 = class_addMethod(vcls, cocoa_sel("firstRectForCharacterRange:actualRange:"), cocoa_imp, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{NSRange=QQ}^{NSRange=QQ}");
+      let vm9: i64 = class_addMethod(vcls, cocoa_sel("characterIndexForPoint:"), cocoa_imp, "Q@:{CGPoint=dd}");
+      let vm10: i64 = class_addMethod(vcls, cocoa_sel("doCommandBySelector:"), cocoa_imp, "v@::");
+      let vm11: i64 = class_addMethod(vcls, cocoa_sel("validAttributesForMarkedText"), cocoa_imp, "@@:");
+      let vm12: i64 = class_addMethod(vcls, cocoa_sel("attributedSubstringForProposedRange:actualRange:"), cocoa_imp, "@@:{NSRange=QQ}^{NSRange=QQ}");
       let proto: i64 = objc_getProtocol("NSTextInputClient");
       if proto != 0 {
         let ap: i64 = class_addProtocol(vcls, proto);
@@ -357,31 +397,31 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
       let vr: i64 = objc_registerClassPair(vcls);
     }
   }
-  let mut view: i64 = objc_msgSend(win, sel_registerName("contentView"), 0, 0, 0, 0);
+  let mut view: i64 = objc_msgSend(win, cocoa_sel("contentView"), 0, 0, 0, 0);
   if vcls != 0 {
-    view = objc_msgSend(objc_msgSend(vcls, sel_registerName("alloc"), 0, 0, 0, 0), sel_registerName("init"), 0, 0, 0, 0);
-    let scv: i64 = objc_msgSend(win, sel_registerName("setContentView:"), view, 0, 0, 0);
-    let arm: i64 = objc_msgSend(view, sel_registerName("setAutoresizingMask:"), 18, 0, 0, 0);
+    view = objc_msgSend(objc_msgSend(vcls, cocoa_sel("alloc"), 0, 0, 0, 0), cocoa_sel("init"), 0, 0, 0, 0);
+    let scv: i64 = objc_msgSend(win, cocoa_sel("setContentView:"), view, 0, 0, 0);
+    let arm: i64 = objc_msgSend(view, cocoa_sel("setAutoresizingMask:"), 18, 0, 0, 0);
   }
   let a27: i64 = store64(cocoa_state, 38, view);
-  let t3: i64 = objc_msgSend(view, sel_registerName("setWantsLayer:"), 1, 0, 0, 0);
-  let t3b: i64 = objc_msgSend(view, sel_registerName("setLayerContentsRedrawPolicy:"), 0, 0, 0, 0);
-  let layer: i64 = objc_msgSend(view, sel_registerName("layer"), 0, 0, 0, 0);
+  let t3: i64 = objc_msgSend(view, cocoa_sel("setWantsLayer:"), 1, 0, 0, 0);
+  let t3b: i64 = objc_msgSend(view, cocoa_sel("setLayerContentsRedrawPolicy:"), 0, 0, 0, 0);
+  let layer: i64 = objc_msgSend(view, cocoa_sel("layer"), 0, 0, 0, 0);
   let a10: i64 = store64(cocoa_state, 18, layer);
-  let t3c: i64 = objc_msgSend(layer, sel_registerName("setOpaque:"), 1, 0, 0, 0);
-  let grav_str: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), "resizeAspect", 0, 0, 0);
-  let t4: i64 = objc_msgSend(layer, sel_registerName("setContentsGravity:"), grav_str, 0, 0, 0);
+  let t3c: i64 = objc_msgSend(layer, cocoa_sel("setOpaque:"), 1, 0, 0, 0);
+  let grav_str: i64 = objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), "resizeAspect", 0, 0, 0);
+  let t4: i64 = objc_msgSend(layer, cocoa_sel("setContentsGravity:"), grav_str, 0, 0, 0);
   let scale: i64 = window_scale_milli();
   let a28: i64 = store64(cocoa_state, 39, scale);
-  let t5: i64 = cocoa_invoke(layer, sel_registerName("setContentsScale:"), 2, scale, 0, 0);
+  let t5: i64 = cocoa_invoke(layer, cocoa_sel("setContentsScale:"), 2, scale, 0, 0);
   let cs: i64 = CGColorSpaceCreateDeviceRGB();
   let a11: i64 = store64(cocoa_state, 19, cs);
   let ctx: i64 = CGBitmapContextCreate(fb, w, h, 8, w * 4, cs, 8198);
   if ctx == 0 { return 0; }
   let a12: i64 = store64(cocoa_state, 7, ctx);
-  let t6: i64 = objc_msgSend(win, sel_registerName("center"), 0, 0, 0, 0);
-  let t7: i64 = objc_msgSend(win, sel_registerName("makeKeyAndOrderFront:"), 0, 0, 0, 0);
-  let t8: i64 = objc_msgSend(app, sel_registerName("activateIgnoringOtherApps:"), 1, 0, 0, 0);
+  let t6: i64 = objc_msgSend(win, cocoa_sel("center"), 0, 0, 0, 0);
+  let t7: i64 = objc_msgSend(win, cocoa_sel("makeKeyAndOrderFront:"), 0, 0, 0, 0);
+  let t8: i64 = objc_msgSend(app, cocoa_sel("activateIgnoringOtherApps:"), 1, 0, 0, 0);
   return 1;
 }
 fn window_is_open() -> i64 {
@@ -453,11 +493,11 @@ fn window_present() -> i64 {
   if img == 0 { return 0; }
   let layer: i64 = load64(cocoa_state, 18);
   let tx_cls: i64 = NSClassFromString("CATransaction");
-  let b0: i64 = objc_msgSend(tx_cls, sel_registerName("begin"), 0, 0, 0, 0);
-  let b1: i64 = objc_msgSend(tx_cls, sel_registerName("setDisableActions:"), 1, 0, 0, 0);
-  let s: i64 = objc_msgSend(layer, sel_registerName("setContents:"), img, 0, 0, 0);
-  let b2: i64 = objc_msgSend(tx_cls, sel_registerName("commit"), 0, 0, 0, 0);
-  let b3: i64 = objc_msgSend(tx_cls, sel_registerName("flush"), 0, 0, 0, 0);
+  let b0: i64 = objc_msgSend(tx_cls, cocoa_sel("begin"), 0, 0, 0, 0);
+  let b1: i64 = objc_msgSend(tx_cls, cocoa_sel("setDisableActions:"), 1, 0, 0, 0);
+  let s: i64 = objc_msgSend(layer, cocoa_sel("setContents:"), img, 0, 0, 0);
+  let b2: i64 = objc_msgSend(tx_cls, cocoa_sel("commit"), 0, 0, 0, 0);
+  let b3: i64 = objc_msgSend(tx_cls, cocoa_sel("flush"), 0, 0, 0, 0);
   let r: i64 = CGImageRelease(img);
   return 1;
 }
@@ -468,9 +508,9 @@ fn cocoa_check_resize() -> i64 {
   let scale: i64 = window_scale_milli();
   if scale != load64(cocoa_state, 39) {
     let a9: i64 = store64(cocoa_state, 39, scale);
-    let su: i64 = cocoa_invoke(load64(cocoa_state, 18), sel_registerName("setContentsScale:"), 2, scale, 0, 0);
+    let su: i64 = cocoa_invoke(load64(cocoa_state, 18), cocoa_sel("setContentsScale:"), 2, scale, 0, 0);
   }
-  let ok: i64 = cocoa_invoke(view, sel_registerName("bounds"), 0, 0, 0, 0);
+  let ok: i64 = cocoa_invoke(view, cocoa_sel("bounds"), 0, 0, 0, 0);
   if ok == 0 { return 0; }
   let w: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 16), 0) / 1000;
   let h: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 24), 0) / 1000;
@@ -484,14 +524,14 @@ fn cocoa_check_resize() -> i64 {
   return cocoa_push_ev(7, 0, 0, 0, 0);
 }
 fn cocoa_translate(ev: i64) -> i64 {
-  let kind: i64 = objc_msgSend(ev, sel_registerName("type"), 0, 0, 0, 0);
+  let kind: i64 = objc_msgSend(ev, cocoa_sel("type"), 0, 0, 0, 0);
   if kind == 10 {
-    let code: i64 = objc_msgSend(ev, sel_registerName("keyCode"), 0, 0, 0, 0);
+    let code: i64 = objc_msgSend(ev, cocoa_sel("keyCode"), 0, 0, 0, 0);
     let p: i64 = cocoa_push_ev(3, 0, 0, code, 1);
     if load64(cocoa_state, 22) == 0 {
-      let chars: i64 = objc_msgSend(ev, sel_registerName("characters"), 0, 0, 0, 0);
+      let chars: i64 = objc_msgSend(ev, cocoa_sel("characters"), 0, 0, 0, 0);
       if chars != 0 {
-        let utf8: i64 = objc_msgSend(chars, sel_registerName("UTF8String"), 0, 0, 0, 0);
+        let utf8: i64 = objc_msgSend(chars, cocoa_sel("UTF8String"), 0, 0, 0, 0);
         if utf8 != 0 {
           let b0: i64 = load8(utf8, 0);
           let mut cp: i64 = b0;
@@ -509,7 +549,7 @@ fn cocoa_translate(ev: i64) -> i64 {
     return 1;
   }
   if kind == 11 {
-    let code: i64 = objc_msgSend(ev, sel_registerName("keyCode"), 0, 0, 0, 0);
+    let code: i64 = objc_msgSend(ev, cocoa_sel("keyCode"), 0, 0, 0, 0);
     return cocoa_push_ev(3, 0, 0, code, 0);
   }
   let mut out_kind: i64 = 0;
@@ -526,7 +566,7 @@ fn cocoa_translate(ev: i64) -> i64 {
   if kind == 27 { out_kind = 6; button = 2; }
   if kind == 22 { out_kind = 8; }
   if out_kind == 0 { return 0; }
-  let ok: i64 = cocoa_invoke(ev, sel_registerName("locationInWindow"), 0, 0, 0, 0);
+  let ok: i64 = cocoa_invoke(ev, cocoa_sel("locationInWindow"), 0, 0, 0, 0);
   let cx: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 0), 0) / 1000;
   let yb: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 8), 0) / 1000;
   let cy: i64 = load64(cocoa_state, 6) - yb;
@@ -548,7 +588,7 @@ fn cocoa_translate(ev: i64) -> i64 {
   if x >= fw { x = fw - 1; }
   if y >= fh { y = fh - 1; }
   if out_kind == 8 {
-    let dok: i64 = cocoa_invoke(ev, sel_registerName("deltaY"), 0, 0, 0, 0);
+    let dok: i64 = cocoa_invoke(ev, cocoa_sel("deltaY"), 0, 0, 0, 0);
     let dm: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 0), 0);
     return cocoa_push_ev(8, x, y, dm * 120 / 1000, 0);
   }
@@ -556,7 +596,7 @@ fn cocoa_translate(ev: i64) -> i64 {
 }
 fn window_poll(timeout_ms: i64) -> i64 {
   if load64(cocoa_state, 26) > 0 {
-    let now0: i64 = window_ctl(2, 0, 0);
+    let now0: i64 = window_now_ms();
     if now0 >= load64(cocoa_state, 25) {
       if load64(cocoa_state, 27) == 1 {
         let a0: i64 = store64(cocoa_state, 25, now0 + load64(cocoa_state, 26));
@@ -574,7 +614,7 @@ fn window_poll(timeout_ms: i64) -> i64 {
   }
   let rs: i64 = cocoa_check_resize();
   if cocoa_pop_ev() == 1 { return load64(cocoa_state, 10); }
-  let visible: i64 = objc_msgSend(win, sel_registerName("isVisible"), 0, 0, 0, 0);
+  let visible: i64 = objc_msgSend(win, cocoa_sel("isVisible"), 0, 0, 0, 0);
   if visible == 0 {
     if load64(cocoa_state, 17) == 0 {
       let a0: i64 = store64(cocoa_state, 17, 1);
@@ -587,25 +627,25 @@ fn window_poll(timeout_ms: i64) -> i64 {
   let date_cls: i64 = NSClassFromString("NSDate");
   let mut guard: i64 = 0;
   while guard < 32 {
-    let past: i64 = objc_msgSend(date_cls, sel_registerName("distantPast"), 0, 0, 0, 0);
-    let mode: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), "kCFRunLoopDefaultMode", 0, 0, 0);
-    let ev: i64 = objc_msgSend(app, sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:"), 0 - 1, past, mode, 1);
+    let past: i64 = objc_msgSend(date_cls, cocoa_sel("distantPast"), 0, 0, 0, 0);
+    let mode: i64 = objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), "kCFRunLoopDefaultMode", 0, 0, 0);
+    let ev: i64 = objc_msgSend(app, cocoa_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), 0 - 1, past, mode, 1);
     if ev == 0 { guard = 32; }
     if ev != 0 {
-      let ev_type: i64 = objc_msgSend(ev, sel_registerName("type"), 0, 0, 0, 0);
+      let ev_type: i64 = objc_msgSend(ev, cocoa_sel("type"), 0, 0, 0, 0);
       let mut send_it: i64 = 1;
       if ev_type == 12 { send_it = 0; }
       if ev_type == 10 { if load64(cocoa_state, 22) == 0 { send_it = 0; } }
       if ev_type == 11 { if load64(cocoa_state, 22) == 0 { send_it = 0; } }
       if send_it == 1 {
-        let send: i64 = objc_msgSend(app, sel_registerName("sendEvent:"), ev, 0, 0, 0);
+        let send: i64 = objc_msgSend(app, cocoa_sel("sendEvent:"), ev, 0, 0, 0);
       }
       let tr: i64 = cocoa_translate(ev);
       guard = guard + 1;
     }
   }
   if load64(cocoa_state, 28) > 0 {
-    let reapply: i64 = window_ctl(3, load64(cocoa_state, 28) - 1, 0);
+    let reapply: i64 = window_cursor_set(load64(cocoa_state, 28) - 1);
   }
   let pool_pop: i64 = objc_autoreleasePoolPop(pool);
   if cocoa_pop_ev() == 1 { return load64(cocoa_state, 10); }
@@ -626,7 +666,7 @@ fn window_close() -> i64 {
   let win: i64 = load64(cocoa_state, 0);
   if win != 0 {
     let a0: i64 = store64(cocoa_state, 0, 0);
-    let c: i64 = objc_msgSend(win, sel_registerName("close"), 0, 0, 0, 0);
+    let c: i64 = objc_msgSend(win, cocoa_sel("close"), 0, 0, 0, 0);
   }
   let ctx: i64 = load64(cocoa_state, 7);
   if ctx != 0 {
@@ -648,31 +688,31 @@ fn window_close() -> i64 {
 fn window_scale_milli() -> i64 {
   let win: i64 = load64(cocoa_state, 0);
   if win == 0 { return 1000; }
-  let ok: i64 = cocoa_invoke(win, sel_registerName("backingScaleFactor"), 0, 0, 0, 0);
+  let ok: i64 = cocoa_invoke(win, cocoa_sel("backingScaleFactor"), 0, 0, 0, 0);
   let milli: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 0), 0);
   if milli < 100 { return 1000; }
   return milli;
 }
 fn window_clipboard_set(text: i64) -> i64 {
   let pb_cls: i64 = NSClassFromString("NSPasteboard");
-  let pb: i64 = objc_msgSend(pb_cls, sel_registerName("generalPasteboard"), 0, 0, 0, 0);
+  let pb: i64 = objc_msgSend(pb_cls, cocoa_sel("generalPasteboard"), 0, 0, 0, 0);
   if pb == 0 { return 0; }
-  let clear: i64 = objc_msgSend(pb, sel_registerName("clearContents"), 0, 0, 0, 0);
-  let text_str: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), text, 0, 0, 0);
-  let type_str: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), "public.utf8-plain-text", 0, 0, 0);
-  let ok: i64 = objc_msgSend(pb, sel_registerName("setString:forType:"), text_str, type_str, 0, 0);
+  let clear: i64 = objc_msgSend(pb, cocoa_sel("clearContents"), 0, 0, 0, 0);
+  let text_str: i64 = objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), text, 0, 0, 0);
+  let type_str: i64 = objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), "public.utf8-plain-text", 0, 0, 0);
+  let ok: i64 = objc_msgSend(pb, cocoa_sel("setString:forType:"), text_str, type_str, 0, 0);
   if ok == 0 { return 0; }
   return 1;
 }
 fn window_clipboard_get(out: i64, cap: i64) -> i64 {
   if cap < 1 { return 0; }
   let pb_cls: i64 = NSClassFromString("NSPasteboard");
-  let pb: i64 = objc_msgSend(pb_cls, sel_registerName("generalPasteboard"), 0, 0, 0, 0);
+  let pb: i64 = objc_msgSend(pb_cls, cocoa_sel("generalPasteboard"), 0, 0, 0, 0);
   if pb == 0 { return 0; }
-  let type_str: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), "public.utf8-plain-text", 0, 0, 0);
-  let str: i64 = objc_msgSend(pb, sel_registerName("stringForType:"), type_str, 0, 0, 0);
+  let type_str: i64 = objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), "public.utf8-plain-text", 0, 0, 0);
+  let str: i64 = objc_msgSend(pb, cocoa_sel("stringForType:"), type_str, 0, 0, 0);
   if str == 0 { return 0; }
-  let utf8: i64 = objc_msgSend(str, sel_registerName("UTF8String"), 0, 0, 0, 0);
+  let utf8: i64 = objc_msgSend(str, cocoa_sel("UTF8String"), 0, 0, 0, 0);
   if utf8 == 0 { return 0; }
   let mut n: i64 = 0;
   while load8(utf8, n) != 0 {
@@ -708,17 +748,17 @@ fn window_ctl(op: i64, a: i64, b: i64) -> i64 {
     if a == 2 { name = "IBeamCursor"; }
     if a == 3 { name = "crosshairCursor"; }
     if a == 4 { name = "openHandCursor"; }
-    let cur: i64 = objc_msgSend(NSClassFromString("NSCursor"), sel_registerName(name), 0, 0, 0, 0);
+    let cur: i64 = objc_msgSend(NSClassFromString("NSCursor"), cocoa_sel(name), 0, 0, 0, 0);
     if cur == 0 { return 0; }
     let s0: i64 = store64(cocoa_state, 28, a + 1);
-    let set: i64 = objc_msgSend(cur, sel_registerName("set"), 0, 0, 0, 0);
+    let set: i64 = objc_msgSend(cur, cocoa_sel("set"), 0, 0, 0, 0);
     return 1;
   }
   if op == 4 {
     let win: i64 = load64(cocoa_state, 0);
     if win == 0 { return 0; }
-    let str: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), a, 0, 0, 0);
-    let t: i64 = objc_msgSend(win, sel_registerName("setTitle:"), str, 0, 0, 0);
+    let str: i64 = objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), a, 0, 0, 0);
+    let t: i64 = objc_msgSend(win, cocoa_sel("setTitle:"), str, 0, 0, 0);
     return 1;
   }
   if op == 5 {
@@ -754,13 +794,31 @@ fn window_ctl(op: i64, a: i64, b: i64) -> i64 {
     if a == 1 {
       let win: i64 = load64(cocoa_state, 0);
       if win != 0 {
-        let fr: i64 = objc_msgSend(win, sel_registerName("makeFirstResponder:"), load64(cocoa_state, 38), 0, 0, 0);
+        let fr: i64 = objc_msgSend(win, cocoa_sel("makeFirstResponder:"), load64(cocoa_state, 38), 0, 0, 0);
       }
     }
     return 1;
   }
   return 0;
 }
+
+// ---- depth11 named control API (replaces window_ctl ops as
+// the public surface; window_ctl stays as a deprecated
+// compatibility wrapper below) ----
+fn window_timer_set(ms: i64, repeat: i64) -> i64 { return window_ctl(1, ms, repeat); }
+fn window_now_ms() -> i64 { return window_ctl(2, 0, 0); }
+fn window_cursor_set(kind: i64) -> i64 { return window_ctl(3, kind, 0); }
+fn window_title_set(title: i64) -> i64 { return window_ctl(4, title, 0); }
+fn window_close_allow(allow: i64) -> i64 { return window_ctl(5, allow, 0); }
+fn window_text_get(out: i64, cap: i64) -> i64 { return window_ctl(6, out, cap); }
+fn window_ime_caret_set(x: i64, y: i64) -> i64 { return window_ctl(7, x, y); }
+fn window_text_enable(enable: i64) -> i64 { return window_ctl(8, enable, 0); }
+fn window_event_x() -> i64 { return window_event(0); }
+fn window_event_y() -> i64 { return window_event(1); }
+fn window_event_key() -> i64 { return window_event(2); }
+fn window_event_button() -> i64 { return window_event(3); }
+fn window_event_w() -> i64 { return window_event(4); }
+fn window_event_h() -> i64 { return window_event(5); }
 
 // ---- Bangla surface (1:1:1) ----
 কাজ জানালা_খোলো(title: সংখ্যা, w: সংখ্যা, h: সংখ্যা) -> সংখ্যা { ফেরত window_open(title, w, h); }
@@ -781,6 +839,20 @@ fn window_ctl(op: i64, a: i64, b: i64) -> i64 {
 কাজ জানালা_ক্লিপবোর্ড_বসাও(text: সংখ্যা) -> সংখ্যা { ফেরত window_clipboard_set(text); }
 কাজ জানালা_ক্লিপবোর্ড_নাও(out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_clipboard_get(out, cap); }
 কাজ জানালা_নিয়ন্ত্রণ(op: সংখ্যা, a: সংখ্যা, b: সংখ্যা) -> সংখ্যা { ফেরত window_ctl(op, a, b); }
+কাজ জানালা_সময়_বসাও(ms: সংখ্যা, repeat: সংখ্যা) -> সংখ্যা { ফেরত window_timer_set(ms, repeat); }
+কাজ জানালা_এখন_মিলিসেকেন্ড() -> সংখ্যা { ফেরত window_now_ms(); }
+কাজ জানালা_কার্সর_বসাও(kind: সংখ্যা) -> সংখ্যা { ফেরত window_cursor_set(kind); }
+কাজ জানালা_শিরোনাম_বসাও(title: সংখ্যা) -> সংখ্যা { ফেরত window_title_set(title); }
+কাজ জানালা_বন্ধ_অনুমতি(allow: সংখ্যা) -> সংখ্যা { ফেরত window_close_allow(allow); }
+কাজ জানালা_লেখা_নাও(out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_text_get(out, cap); }
+কাজ জানালা_আইএমই_কার্সর_বসাও(x: সংখ্যা, y: সংখ্যা) -> সংখ্যা { ফেরত window_ime_caret_set(x, y); }
+কাজ জানালা_লেখা_চালু(enable: সংখ্যা) -> সংখ্যা { ফেরত window_text_enable(enable); }
+কাজ জানালা_ঘটনা_এক্স() -> সংখ্যা { ফেরত window_event_x(); }
+কাজ জানালা_ঘটনা_ওয়াই() -> সংখ্যা { ফেরত window_event_y(); }
+কাজ জানালা_ঘটনা_চাবি() -> সংখ্যা { ফেরত window_event_key(); }
+কাজ জানালা_ঘটনা_বোতাম() -> সংখ্যা { ফেরত window_event_button(); }
+কাজ জানালা_ঘটনা_প্রস্থ() -> সংখ্যা { ফেরত window_event_w(); }
+কাজ জানালা_ঘটনা_উচ্চতা() -> সংখ্যা { ফেরত window_event_h(); }
 
 // ---- Banglish surface (1:1:1) ----
 kaj janala_kholo(title: songkhya, w: songkhya, h: songkhya) -> songkhya { ferot window_open(title, w, h); }
@@ -801,3 +873,17 @@ kaj janala_map_hajarangsho() -> songkhya { ferot window_scale_milli(); }
 kaj janala_clipboard_bosao(text: songkhya) -> songkhya { ferot window_clipboard_set(text); }
 kaj janala_clipboard_nao(out: songkhya, cap: songkhya) -> songkhya { ferot window_clipboard_get(out, cap); }
 kaj janala_niontron(op: songkhya, a: songkhya, b: songkhya) -> songkhya { ferot window_ctl(op, a, b); }
+kaj janala_somoy_bosao(ms: songkhya, repeat: songkhya) -> songkhya { ferot window_timer_set(ms, repeat); }
+kaj janala_ekhon_milisekend() -> songkhya { ferot window_now_ms(); }
+kaj janala_cursor_bosao(kind: songkhya) -> songkhya { ferot window_cursor_set(kind); }
+kaj janala_shironam_bosao(title: songkhya) -> songkhya { ferot window_title_set(title); }
+kaj janala_bondho_onumoti(allow: songkhya) -> songkhya { ferot window_close_allow(allow); }
+kaj janala_lekha_nao(out: songkhya, cap: songkhya) -> songkhya { ferot window_text_get(out, cap); }
+kaj janala_ime_cursor_bosao(x: songkhya, y: songkhya) -> songkhya { ferot window_ime_caret_set(x, y); }
+kaj janala_lekha_chalu(enable: songkhya) -> songkhya { ferot window_text_enable(enable); }
+kaj janala_ghotona_x() -> songkhya { ferot window_event_x(); }
+kaj janala_ghotona_y() -> songkhya { ferot window_event_y(); }
+kaj janala_ghotona_chabi() -> songkhya { ferot window_event_key(); }
+kaj janala_ghotona_botam() -> songkhya { ferot window_event_button(); }
+kaj janala_ghotona_prostho() -> songkhya { ferot window_event_w(); }
+kaj janala_ghotona_uchchota() -> songkhya { ferot window_event_h(); }

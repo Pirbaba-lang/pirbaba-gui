@@ -1,6 +1,8 @@
-// Cocoa hello: spliced after src/platform/cocoa.prr, built
-// --target macos. Bounded pump: exits 42 after 20 polls or
-// on close (host-stub test injects scripted NSEvents).
+// Cocoa hello: imports the gui_cocoa package module
+// (depth11, no splice), built for its target. Bounded
+// pump: exits 42 after 20 polls or on close (host-stub
+// test injects events).
+use gui_cocoa;
 static hello_clip: [u8; 128];
 fn main() -> i64 {
   if window_backend() != 4 { return 1; }

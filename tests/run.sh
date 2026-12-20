@@ -170,32 +170,38 @@ if command -v Xvfb >/dev/null 2>&1; then
 else
   echo "skip X11 window tests (no Xvfb)"
 fi
-# depth8 platform backends: splice module + example (subset
-# mod/use exists since compiler 3af1a211; splice removal is a
-# separate gate), build PE/Mach-O, host-stub execute with recording
-# Win32/Cocoa stubs + injected input (tests/platform_verify.py).
-# NOT real Windows/macOS runs.
-cat src/platform/win32.prr examples/win32_hello/main.prr > "$TMP/win32_hello.prr"
-if "$PIRBABA" build --target windows "$TMP/win32_hello.prr" "$TMP/win32_hello.exe" >"$TMP/out" 2>&1; then
-  pass=$((pass+1)); echo "ok build win32_hello (PE, user32/gdi32 imports)"
+# depth11 platform backends: proper packages
+# (packages/gui_win32, packages/gui_cocoa) imported via
+# mod/use path dependencies -- no cat splice anywhere.
+# Fetch vendors the package, build PE/Mach-O, host-stub
+# execute with recording Win32/Cocoa stubs + injected input
+# (tests/platform_verify.py). NOT real Windows/macOS runs.
+fetch_pkg() { # dir
+  (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null)
+}
+for pkg in examples/win32_hello examples/cocoa_hello examples/platform_parity; do
+  if fetch_pkg "$pkg"; then pass=$((pass+1)); echo "ok fetch $pkg (platform package)"
+  else fail=$((fail+1)); echo "FAIL fetch $pkg"; fi
+done
+if "$PIRBABA" build --target windows examples/win32_hello/main.prr "$TMP/win32_hello.exe" >"$TMP/out" 2>&1; then
+  pass=$((pass+1)); echo "ok build win32_hello (PE, gui_win32 module)"
 else fail=$((fail+1)); echo "FAIL build win32_hello"; cat "$TMP/out"; fi
 check "win32 backend host-stub (letterbox/ime/timer/focus)" 0 python3 tests/platform_verify.py pe "$TMP/win32_hello.exe" 42
-cat src/platform/win32.prr tests/platform_parity_win32.prr > "$TMP/win32_parity.prr"
-if "$PIRBABA" build --target windows "$TMP/win32_parity.prr" "$TMP/win32_parity.exe" >"$TMP/out" 2>&1; then
-  pass=$((pass+1)); echo "ok build win32 parity (Bangla/Banglish)"
+check "win32 dynamic-DPI fallback host-stub (pre-1607)" 0 env PIRBABA_STUB_NO_DPI_PROC=1 python3 tests/platform_verify.py pe "$TMP/win32_hello.exe" 42
+if "$PIRBABA" build --target windows examples/platform_parity/win32.prr "$TMP/win32_parity.exe" >"$TMP/out" 2>&1; then
+  pass=$((pass+1)); echo "ok build win32 parity (Bangla/Banglish named API)"
 else fail=$((fail+1)); echo "FAIL build win32 parity"; cat "$TMP/out"; fi
 check "win32 parity + event translation host-stub" 0 python3 tests/platform_verify.py pe "$TMP/win32_parity.exe" 42
-cat src/platform/cocoa.prr examples/cocoa_hello/main.prr > "$TMP/cocoa_hello.prr"
-if "$PIRBABA" build --target macos "$TMP/cocoa_hello.prr" "$TMP/cocoa_hello.macho" >"$TMP/out" 2>&1; then
-  pass=$((pass+1)); echo "ok build cocoa_hello (Mach-O, AppKit/libobjc binds)"
+if "$PIRBABA" build --target macos examples/cocoa_hello/main.prr "$TMP/cocoa_hello.macho" >"$TMP/out" 2>&1; then
+  pass=$((pass+1)); echo "ok build cocoa_hello (Mach-O, gui_cocoa module)"
 else fail=$((fail+1)); echo "FAIL build cocoa_hello"; cat "$TMP/out"; fi
 check "cocoa backend host-stub (delegate/ime/timer/focus)" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_hello.macho" 42
-cat src/platform/cocoa.prr tests/platform_parity_cocoa.prr > "$TMP/cocoa_parity.prr"
-if "$PIRBABA" build --target macos "$TMP/cocoa_parity.prr" "$TMP/cocoa_parity.macho" >"$TMP/out" 2>&1; then
-  pass=$((pass+1)); echo "ok build cocoa parity (Bangla/Banglish)"
+if "$PIRBABA" build --target macos examples/platform_parity/cocoa.prr "$TMP/cocoa_parity.macho" >"$TMP/out" 2>&1; then
+  pass=$((pass+1)); echo "ok build cocoa parity (Bangla/Banglish named API)"
 else fail=$((fail+1)); echo "FAIL build cocoa parity"; cat "$TMP/out"; fi
 check "cocoa parity + event translation host-stub" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_parity.macho" 42
-check "platform fn budget headroom (62/512 each)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('src/platform/win32.prr','src/platform/cocoa.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
+check "platform fn budget headroom (win32 104, cocoa 105, of 512)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('packages/gui_win32/src/lib.prr','packages/gui_cocoa/src/lib.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
+check "no splice cat in run.sh/docs/examples" 1 grep -rn "cat src/platfor[m]" tests/run.sh docs/BACKENDS.md README.md examples/win32_hello examples/cocoa_hello examples/platform_parity packages
 check "event kinds 11-16 trilingual consts" 0 grep -q "GUI_EV_DRAG_DROP: i64 = 16" src/lib.prr
 echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

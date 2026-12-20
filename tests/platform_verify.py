@@ -22,6 +22,7 @@ Usage: platform_verify.py pe <file.exe> <expected-exit>
        platform_verify.py macho <file> <expected-exit>
 """
 import ctypes
+import os
 import struct
 import sys
 
@@ -105,6 +106,8 @@ class Win32Stub:
 
     # kernel32
     def do_GetModuleHandleW(self, name, *r):
+        check(name == 0 or wide_at(name) == "user32.dll",
+              "GetModuleHandleW name")
         return 0x400000
 
     def do_VirtualAlloc(self, addr, size, kind, protect, *r):
@@ -181,12 +184,21 @@ class Win32Stub:
         return 0x5000
 
     def do_GetProcAddress(self, lib, name, *r):
+        check(lib == 0x400000, "GetProcAddress lib %#x" % lib)
         check(cstr_at(name) == b"GetDpiForWindow",
               "GetProcAddress name %r" % cstr_at(name))
+        if os.environ.get("PIRBABA_STUB_NO_DPI_PROC"):
+            return 0  # pre-1607: exercise GetDeviceCaps fallback
         return self.dpi_proc_addr
 
     def do_GetDpiForWindow(self, hwnd, *r):
+        check(hwnd == self.hwnd,
+              "GetDpiForWindow hwnd %#x (call_ptr arg1)" % hwnd)
         return 144  # 150%
+
+    def do_GetDeviceCaps(self, dc, index, *r):
+        check(index == 88, "GetDeviceCaps LOGPIXELSX %d" % index)
+        return 144  # system DPI fallback, also 150%
 
     # user32
     def do_RegisterClassExW(self, wc, *r):
@@ -566,8 +578,11 @@ def verify_pe(path, expected):
     for needed in ("RegisterClassExW", "CreateWindowExW",
                    "PeekMessageW", "DispatchMessageW",
                    "StretchBlt", "CreateDIBSection", "SetTimer",
-                   "ImmGetCompositionStringW", "ExitProcess"):
+                   "ImmGetCompositionStringW", "ExitProcess",
+                   "GetProcAddress", "GetDeviceCaps"):
         check(needed in fnames, "import %s present" % needed)
+    check("GetDpiForWindow" not in fnames,
+          "GetDpiForWindow must stay dynamic (no 1607 floor)")
 
     base = mmap_at(image_base, (size_image + 0xFFF) & ~0xFFF)
     check(base == image_base, "mapped at ImageBase")
@@ -651,8 +666,11 @@ def verify_pe(path, expected):
     check(p_orange == 4294934528, "pixel(40,50) orange %#x" % p_orange)
     check(stub.clipboard_text == "pirbaba-win32-42",
           "clipboard round-trip %r" % stub.clipboard_text)
+    dpi_call = ("GetDeviceCaps"
+                if os.environ.get("PIRBABA_STUB_NO_DPI_PROC")
+                else "GetDpiForWindow")
     for needed in ("BeginPaint", "EndPaint", "DestroyWindow",
-                   "PostQuitMessage", "GetDpiForWindow",
+                   "PostQuitMessage", dpi_call,
                    "SetClipboardData", "GetClipboardData",
                    "ScreenToClient", "CreateDIBSection",
                    "StretchBlt", "DeleteObject", "DeleteDC"):

@@ -1,0 +1,6 @@
+[package]
+name = "gui_win32"
+version = "0.13.0"
+entry = "src/lib.prr"
+description = "Pirbaba GUI Windows (Win32) window backend, subset target"
+license = "MIT"

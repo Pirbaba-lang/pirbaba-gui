@@ -21,3 +21,6 @@ examples/shaping/shaping
 examples/shaped_view/shaped_view
 examples/focus_timer/focus_timer
 examples/dnd_primary/dnd_primary
+examples/win32_hello/win32_hello
+examples/cocoa_hello/cocoa_hello
+examples/platform_parity/platform_parity

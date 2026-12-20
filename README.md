@@ -554,15 +554,13 @@ and `examples/shaped_view` (new).
 ## Depth7 slice (2026-12-20): Windows + macOS backends
 
 User gate: "GUI Windows macOS backend". Package version
-0.9.0. Separate subset modules `src/platform/win32.prr` and
-`src/platform/cocoa.prr` (the Linux `src/lib.prr` cannot
-compile for PE/Mach-O, and the subset has no `mod`, so each
-module is spliced in front of the app: `cat
-src/platform/win32.prr examples/win32_hello/main.prr >
-app.prr && pirbaba build --target windows app.prr app.exe`).
-Same singleton API both platforms, 17 public functions
-trilingual 1:1:1, parity programs
-`tests/platform_parity_{win32,cocoa}.prr`.
+0.9.0. Separate subset modules for Win32 and Cocoa (the
+Linux `src/lib.prr` cannot compile for PE/Mach-O, and the
+subset then had no `mod`, so each module was spliced in
+front of the app and built `--target windows`/`macos`;
+depth11 turned them into packages, below). Same singleton
+API both platforms, 17 public functions trilingual 1:1:1,
+parity programs (now `examples/platform_parity/`).
 
 - **Win32**: `RegisterClassExW` + wndproc (close/destroy/
   size/paint, mouse L/R/M, wheel, VK key + `WM_CHAR`),
@@ -685,8 +683,8 @@ out, timer `key` = 1).
   window then away gives FocusIn → FocusOut plus ≥3 timer
   events. Platform host-stub tests re-verified green with
   compiler `3af1a211` (`call_ptr` fix, 512-fn cap, subset
-  `mod`/`use`); splice removal / named platform API remains
-  a separate gate. Tests **72/72 local**.
+  `mod`/`use`); splice removal / named platform API
+  landed in depth11 (below). Tests **72/72 local**.
 - **Honest limits**: fake compositor + Xvfb only — no real
   Wayland compositor / desktop WM verdict yet; timer fires
   at the app's poll cadence; X11 internal descendant focus
@@ -745,3 +743,55 @@ release numbering is separate).
 - **Honest limits**: fake compositor only — no real
   compositor verdict yet; copy action only (no move/ask),
   no drag icon, one drag offer at a time, no XDND.
+
+## Depth11 slice (2026-12-20): splice removal + named platform API
+
+User gate: "Splice removal chalao". Package version 0.13.0.
+The Win32/Cocoa backends are now proper packages
+`packages/gui_win32` and `packages/gui_cocoa` (entry
+`src/lib.prr`), imported with `use gui_win32;` /
+`use gui_cocoa;` through path dependencies + `pirbaba
+fetch` — no `cat` splice anywhere in build, tests, docs or
+examples (asserted in `tests/run.sh`). Examples
+`examples/win32_hello`, `examples/cocoa_hello` and parity
+programs `examples/platform_parity/{win32,cocoa}.prr` are
+packages with their own `pirbaba.toml`. Module-resolution
+limit found: compiler `mod`/`use` paths resolve downward
+from the importing file plus std/vendor roots — no
+parent-directory traversal, and subset `use x as y;`
+renames are not applied — so package dependencies are the
+honest shape (documented in `docs/BACKENDS.md`, no compiler
+patch).
+
+- **Named API** replaces the depth8 multiplexed
+  `window_ctl(op,a,b)` as the public surface, both
+  platforms, trilingual 1:1:1 (32 public fns per language):
+  `window_timer_set`, `window_now_ms`, `window_cursor_set`,
+  `window_title_set`, `window_close_allow`,
+  `window_text_get`, `window_ime_caret_set`,
+  `window_text_enable`, plus named event getters
+  `window_event_x/y/key/button/w/h`. `window_ctl` remains
+  as a deprecated compatibility wrapper. Parity programs
+  now assert through the named Bangla/Banglish API.
+- **Dynamic DPI** (Win32): `GetDpiForWindow` resolved via
+  `GetModuleHandleW` + `GetProcAddress` + `call_ptr`
+  (fixed in compiler `3af1a211`), `GetDeviceCaps`
+  LOGPIXELSX system-DPI fallback pre-1607. No static
+  1607+ import (stub asserts it stays out of the import
+  table and that `call_ptr` delivers the real hwnd);
+  exe floor is now Vista+ (`GetTickCount64`). Fallback is
+  system DPI, not per-monitor, virtualized if the process
+  is not DPI-aware. Stub fallback run
+  (`PIRBABA_STUB_NO_DPI_PROC=1`) proves the pre-1607 path.
+- **Selector cache** (Cocoa): 160-entry content-keyed
+  `cocoa_sel` cache over all 115 selector call sites
+  (host-stub objc/C calls 563→354 hello, 593→375 parity).
+- **Fn budget**: packages 104/105 of 512 fns (was 62/64 in
+  the cap era); headroom asserted in `tests/run.sh`.
+- **Proof**: host-stub only, same asserts as depth8
+  (pixels/events/clipboard/IME/focus/timer exact) plus
+  fetch checks and the DPI fallback run. Tests
+  **83/83 local** (was 78; +3 fetch, +DPI fallback,
+  +no-splice assert). Real
+  Windows/macOS runs still owed; Cocoa struct/double IMP
+  blocker unchanged.

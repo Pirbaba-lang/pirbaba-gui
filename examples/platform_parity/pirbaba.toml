@@ -1,0 +1,9 @@
+[package]
+name = "platform_parity"
+version = "0.1.0"
+entry = "win32.prr"
+output = "platform_parity"
+
+[dependencies]
+gui_win32 = { path = "../../packages/gui_win32" }
+gui_cocoa = { path = "../../packages/gui_cocoa" }
