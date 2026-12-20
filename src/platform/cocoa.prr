@@ -56,6 +56,8 @@ extern "/usr/lib/libobjc.A.dylib" {
   fn objc_getClass(name: i64) -> i64;
   fn sel_registerName(name: i64) -> i64;
   fn objc_msgSend(self: i64, sel: i64, a: i64, b: i64, c: i64, d: i64) -> i64;
+  fn objc_autoreleasePoolPush() -> i64;
+  fn objc_autoreleasePoolPop(pool: i64) -> i64;
 }
 extern "/usr/lib/libSystem.B.dylib" {
   fn malloc(size: i64) -> i64;
@@ -187,6 +189,7 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
   if app == 0 { return 0; }
   let a0: i64 = cocoa_set(1, app);
   let pol: i64 = objc_msgSend(app, sel_registerName("setActivationPolicy:"), 0, 0, 0, 0);
+  let fin: i64 = objc_msgSend(app, sel_registerName("finishLaunching"), 0, 0, 0, 0);
   let fb: i64 = malloc(w * h * 4);
   if fb == 0 { return 0; }
   let a1: i64 = cocoa_set(2, fb);
@@ -214,15 +217,17 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
   let t2: i64 = objc_msgSend(win, sel_registerName("setAcceptsMouseMovedEvents:"), 1, 0, 0, 0);
   let view: i64 = objc_msgSend(win, sel_registerName("contentView"), 0, 0, 0, 0);
   let t3: i64 = objc_msgSend(view, sel_registerName("setWantsLayer:"), 1, 0, 0, 0);
+  let t3b: i64 = objc_msgSend(view, sel_registerName("setLayerContentsRedrawPolicy:"), 0, 0, 0, 0);
   let layer: i64 = objc_msgSend(view, sel_registerName("layer"), 0, 0, 0, 0);
   let a10: i64 = cocoa_set(18, layer);
+  let t3c: i64 = objc_msgSend(layer, sel_registerName("setOpaque:"), 1, 0, 0, 0);
   let grav_str: i64 = objc_msgSend(NSClassFromString("NSString"), sel_registerName("stringWithUTF8String:"), "resize", 0, 0, 0);
   let t4: i64 = objc_msgSend(layer, sel_registerName("setContentsGravity:"), grav_str, 0, 0, 0);
   let scale: i64 = window_scale_milli();
   let t5: i64 = cocoa_set_double_milli(layer, sel_registerName("setContentsScale:"), scale);
   let cs: i64 = CGColorSpaceCreateDeviceRGB();
   let a11: i64 = cocoa_set(19, cs);
-  let ctx: i64 = CGBitmapContextCreate(fb, w, h, 8, w * 4, cs, 8194);
+  let ctx: i64 = CGBitmapContextCreate(fb, w, h, 8, w * 4, cs, 8198);
   if ctx == 0 { return 0; }
   let a12: i64 = cocoa_set(7, ctx);
   let t6: i64 = objc_msgSend(win, sel_registerName("center"), 0, 0, 0, 0);
@@ -298,7 +303,12 @@ fn window_present() -> i64 {
   let img: i64 = CGBitmapContextCreateImage(ctx);
   if img == 0 { return 0; }
   let layer: i64 = cocoa_get(18);
+  let tx_cls: i64 = NSClassFromString("CATransaction");
+  let b0: i64 = objc_msgSend(tx_cls, sel_registerName("begin"), 0, 0, 0, 0);
+  let b1: i64 = objc_msgSend(tx_cls, sel_registerName("setDisableActions:"), 1, 0, 0, 0);
   let s: i64 = objc_msgSend(layer, sel_registerName("setContents:"), img, 0, 0, 0);
+  let b2: i64 = objc_msgSend(tx_cls, sel_registerName("commit"), 0, 0, 0, 0);
+  let b3: i64 = objc_msgSend(tx_cls, sel_registerName("flush"), 0, 0, 0, 0);
   let r: i64 = CGImageRelease(img);
   return 1;
 }
@@ -385,6 +395,7 @@ fn window_poll(timeout_ms: i64) -> i64 {
     }
   }
   let app: i64 = cocoa_get(1);
+  let pool: i64 = objc_autoreleasePoolPush();
   let date_cls: i64 = NSClassFromString("NSDate");
   let mut guard: i64 = 0;
   while guard < 32 {
@@ -393,11 +404,19 @@ fn window_poll(timeout_ms: i64) -> i64 {
     let ev: i64 = objc_msgSend(app, sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:"), 0 - 1, past, mode, 1);
     if ev == 0 { guard = 32; }
     if ev != 0 {
-      let send: i64 = objc_msgSend(app, sel_registerName("sendEvent:"), ev, 0, 0, 0);
+      let ev_type: i64 = objc_msgSend(ev, sel_registerName("type"), 0, 0, 0, 0);
+      if ev_type != 10 {
+        if ev_type != 11 {
+          if ev_type != 12 {
+            let send: i64 = objc_msgSend(app, sel_registerName("sendEvent:"), ev, 0, 0, 0);
+          }
+        }
+      }
       let tr: i64 = cocoa_translate(ev);
       guard = guard + 1;
     }
   }
+  let pool_pop: i64 = objc_autoreleasePoolPop(pool);
   if cocoa_pop_ev() == 1 { return cocoa_get(10); }
   if timeout_ms > 0 {
     let mut ms: i64 = timeout_ms;

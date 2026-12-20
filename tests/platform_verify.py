@@ -617,6 +617,12 @@ class CocoaStub:
     def do_NSApplicationMain(self, *r):
         return 0
 
+    def do_objc_autoreleasePoolPush(self, *r):
+        return self.new_obj("NSAutoreleasePool")
+
+    def do_objc_autoreleasePoolPop(self, pool, *r):
+        return 0
+
     def do_malloc(self, size, *r):
         buf = ctypes.create_string_buffer(size)
         self.buffers.append(buf)
@@ -634,8 +640,8 @@ class CocoaStub:
     def do_CGBitmapContextCreate(self, data, w, h, bpc, bpr, cs,
                                  info, *r):
         check((bpc, bpr) == (8, w * 4), "CG bitmap bpc/bpr")
-        check(info == 8194,
-              "CG bitmap info alphaFirst|byteOrder32Little %#x" % info)
+        check(info == 8198,
+              "CG bitmap info alphaNoneSkipFirst|byteOrder32Little %#x" % info)
         self.ctx = (data, w, h)
         return self.new_obj("CGContext")
 
@@ -706,7 +712,10 @@ class CocoaStub:
             self.title = self.string_value(a[0])
             return 0
         if sel in ("setReleasedWhenClosed:",
-                   "setAcceptsMouseMovedEvents:", "setWantsLayer:"):
+                   "setAcceptsMouseMovedEvents:", "setWantsLayer:",
+                   "finishLaunching", "setLayerContentsRedrawPolicy:",
+                   "setOpaque:", "begin", "setDisableActions:",
+                   "commit", "flush"):
             return 0
         if sel == "contentView":
             return self.view
