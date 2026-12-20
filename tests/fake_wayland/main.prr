@@ -30,6 +30,25 @@ static mut F_ACK: i64 = 0;
 static mut F_TITLE: i64 = 0;
 static mut F_PIXELS_OK: i64 = 0;
 static mut F_SENT_EVENTS: i64 = 0;
+// depth4: data-device clipboard, text-input-v3, fractional
+static mut F_DD_MGR: i64 = 0;
+static mut F_DD: i64 = 0;
+static mut F_SOURCE: i64 = 0;
+static mut F_SOURCE_MIMES: i64 = 0;
+static mut F_TI_MGR: i64 = 0;
+static mut F_TI: i64 = 0;
+static mut F_TI_ENABLED: i64 = 0;
+static mut F_FRAC_MGR: i64 = 0;
+static mut F_FRAC: i64 = 0;
+static mut F_VIEWPORTER: i64 = 0;
+static mut F_VIEWPORT: i64 = 0;
+static mut F_OUTPUT: i64 = 0;
+static mut F_DEST_W: i64 = 0;
+static mut F_DEST_H: i64 = 0;
+static mut F_DEPTH4: i64 = 0;
+static mut F_CLIP_SET_OK: i64 = 0;
+static mut F_CLIP_GET_SERVED: i64 = 0;
+static mut F_SCALE_OK: i64 = 0;
 fn put32(buf: i64, off: i64, v: i64) -> i64 {
   unsafe {
     store8(buf, off, v % 256);
@@ -108,6 +127,99 @@ fn send_global(fd: i64, registry: i64, name: i64, iface: &str,
   let fr: i64 = std_free(buf);
   return wr;
 }
+fn send_msg_str_args(fd: i64, obj: i64, opcode: i64, text: &str,
+    args: i64) -> i64 {
+  // args[0] = nargs, values in args[1..] (6-arg-word cap)
+  let mut nargs: i64 = 0;
+  unsafe { nargs = load64(args, 0); }
+  let slen: i64 = text.len() + 1;
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + padded + nargs * 4;
+  let buf: i64 = std_alloc(size + 64);
+  let mut o: i64 = 0;
+  o = put32(buf, o, obj);
+  o = put16(buf, o, opcode);
+  o = put16(buf, o, size);
+  o = put32(buf, o, slen);
+  let mut i: i64 = 0;
+  while i < text.len() {
+    unsafe { store8(buf, o, load8(str_ptr(text), i)); }
+    o = o + 1;
+    i = i + 1;
+  }
+  while o < 12 + padded {
+    unsafe { store8(buf, o, 0); }
+    o = o + 1;
+  }
+  let mut j: i64 = 0;
+  while j < nargs {
+    unsafe { o = put32(buf, o, load64(args, j + 1)); }
+    j = j + 1;
+  }
+  let wr: i64 = write_all(fd, buf, o);
+  let fr: i64 = std_free(buf);
+  return wr;
+}
+fn send_msg_str_fd(fd: i64, obj: i64, opcode: i64, text: &str,
+    send_fd: i64) -> i64 {
+  // message with one string arg + ancillary fd (data_source.send)
+  let slen: i64 = text.len() + 1;
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + padded;
+  let buf: i64 = std_alloc(size + 64);
+  let mut o: i64 = 0;
+  o = put32(buf, o, obj);
+  o = put16(buf, o, opcode);
+  o = put16(buf, o, size);
+  o = put32(buf, o, slen);
+  let mut i: i64 = 0;
+  while i < text.len() {
+    unsafe { store8(buf, o, load8(str_ptr(text), i)); }
+    o = o + 1;
+    i = i + 1;
+  }
+  while o < size {
+    unsafe { store8(buf, o, 0); }
+    o = o + 1;
+  }
+  let iov: i64 = std_alloc(16);
+  unsafe { store64(iov, 0, buf); store64(iov, 1, size); }
+  let control: i64 = std_alloc(64);
+  let mut co: i64 = 0;
+  co = put32(control, co, 20);
+  co = put32(control, co, 0);
+  co = put32(control, co, 1);
+  co = put32(control, co, 1);
+  co = put32(control, co, send_fd);
+  let msg: i64 = std_alloc(64);
+  let mut mi: i64 = 0;
+  while mi < 8 { unsafe { store64(msg, mi, 0); } mi = mi + 1; }
+  unsafe {
+    store64(msg, 2, iov);
+    store64(msg, 3, 1);
+    store64(msg, 4, control);
+    store64(msg, 5, 24);
+  }
+  let mut sent: i64 = 0;
+  unsafe { sent = syscall6(46, fd, msg, 0, 0, 0, 0); }
+  let f1: i64 = std_free(control);
+  let f2: i64 = std_free(iov);
+  let f3: i64 = std_free(msg);
+  let f4: i64 = std_free(buf);
+  return sent;
+}
+fn bytes_eq(buf: i64, len: i64, want: &str) -> i64 {
+  if len != want.len() { return 0; }
+  let mut i: i64 = 0;
+  while i < len {
+    let mut a: i64 = 0;
+    let mut b: i64 = 0;
+    unsafe { a = load8(buf, i); b = load8(str_ptr(want), i); }
+    if a != b { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
 fn word_eq(buf: i64, off: i64, len: i64, word: &str) -> i64 {
   if len != word.len() { return 0; }
   let mut i: i64 = 0;
@@ -127,7 +239,7 @@ fn check_pixels() -> i64 {
     ptr = syscall6(9, 0, F_POOL_SIZE, 1, 1, F_POOL_FD, 0);
     if ptr < 0 { if ptr > 0 - 4096 { return 0; } }
     let p00: i64 = get32(ptr, 0);
-    let p_rect: i64 = get32(ptr, (70 * F_BUF_W + 80) * 4);
+    let p_rect: i64 = get32(ptr, ((F_BUF_H * 35 / 100) * F_BUF_W + F_BUF_W / 4) * 4);
     let p_last: i64 = get32(ptr, ((F_BUF_H - 1) * F_BUF_W + F_BUF_W - 1) * 4);
     print("fake wl pixels ");
     print_i64(p00);
@@ -191,6 +303,11 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
         let g2: i64 = send_global(fd, F_REGISTRY, 2, "wl_shm", 1);
         let g3: i64 = send_global(fd, F_REGISTRY, 3, "xdg_wm_base", 2);
         let g4: i64 = send_global(fd, F_REGISTRY, 4, "wl_seat", 7);
+        let g5: i64 = send_global(fd, F_REGISTRY, 5, "wl_data_device_manager", 3);
+        let g6: i64 = send_global(fd, F_REGISTRY, 6, "zwp_text_input_manager_v3", 1);
+        let g7: i64 = send_global(fd, F_REGISTRY, 7, "wp_fractional_scale_manager_v1", 1);
+        let g8: i64 = send_global(fd, F_REGISTRY, 8, "wp_viewporter", 1);
+        let g9: i64 = send_global(fd, F_REGISTRY, 9, "wl_output", 4);
       }
       if opcode == 0 {
         let args: i64 = std_alloc(16);
@@ -209,6 +326,11 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
         if word_eq(buf, pos + 16, slen - 1, "wl_shm") == 1 { F_SHM = new_id; }
         if word_eq(buf, pos + 16, slen - 1, "xdg_wm_base") == 1 { F_XDG = new_id; }
         if word_eq(buf, pos + 16, slen - 1, "wl_seat") == 1 { F_SEAT = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "wl_data_device_manager") == 1 { F_DD_MGR = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "zwp_text_input_manager_v3") == 1 { F_TI_MGR = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "wp_fractional_scale_manager_v1") == 1 { F_FRAC_MGR = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "wp_viewporter") == 1 { F_VIEWPORTER = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "wl_output") == 1 { F_OUTPUT = new_id; }
       }
       return 1;
     }
@@ -232,6 +354,13 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
         let m1: i64 = send_msg(fd, F_TOP, 0, args, 3);
         store64(args, 0, 77);
         let m2: i64 = send_msg(fd, F_XSURF, 0, args, 1);
+        if F_KEYBOARD != 0 {
+          // keyboard enter serial=10 surface keys=[]
+          store64(args, 0, 10);
+          store64(args, 1, F_SURFACE);
+          store64(args, 2, 0);
+          let m3: i64 = send_msg(fd, F_KEYBOARD, 1, args, 3);
+        }
         let fr: i64 = std_free(args);
       }
       if opcode == 4 { F_ACK = 1; }
@@ -267,6 +396,139 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
       }
       return 1;
     }
+    if obj == F_DD_MGR {
+      if opcode == 0 { F_SOURCE = get32(buf, pos + 8); }
+      if opcode == 1 {
+        F_DD = get32(buf, pos + 8);
+        // offer compositor selection text to the client:
+        // data_offer + offer mimes + selection (offer id is a
+        // server id, 0xff000001)
+        let args: i64 = std_alloc(64);
+        store64(args, 0, 4278190081);
+        let m1: i64 = send_msg(fd, F_DD, 0, args, 1);
+        store64(args, 0, 0);
+        let m2: i64 = send_msg_str_args(fd, 4278190081, 0,
+          "text/plain;charset=utf-8", args);
+        let m3: i64 = send_msg_str_args(fd, 4278190081, 0,
+          "text/plain", args);
+        store64(args, 0, 4278190081);
+        let m4: i64 = send_msg(fd, F_DD, 5, args, 1);
+        let fr: i64 = std_free(args);
+      }
+      return 1;
+    }
+    if obj == F_DD {
+      if opcode == 1 {
+        // set_selection(source, serial): read the client's
+        // clipboard text back through data_source.send
+        F_SOURCE = get32(buf, pos + 8);
+        print("fake wl set_selection serial=");
+        println_i64(get32(buf, pos + 12));
+        if F_DEPTH4 == 1 {
+          let pipefds: i64 = std_alloc(16);
+          let mut prc: i64 = syscall(22, pipefds, 0, 0);
+          if prc == 0 {
+            let read_fd: i64 = get32(pipefds, 0);
+            let write_fd: i64 = get32(pipefds, 4);
+            let sent: i64 = send_msg_str_fd(fd, F_SOURCE, 1,
+              "text/plain;charset=utf-8", write_fd);
+            let mut clw: i64 = syscall(3, write_fd, 0, 0);
+            let data: i64 = std_alloc(4096);
+            let mut total: i64 = 0;
+            let mut rounds: i64 = 0;
+            let mut done: i64 = 0;
+            while done == 0 {
+              if rounds >= 30 { done = 1; }
+              else {
+                let pfd: i64 = std_alloc(16);
+                let mut po: i64 = 0;
+                po = put32(pfd, po, read_fd);
+                po = put16(pfd, po, 1);
+                po = put16(pfd, po, 0);
+                let mut pr: i64 = syscall(7, pfd, 1, 100);
+                let fpfd: i64 = std_free(pfd);
+                if pr > 0 {
+                  let mut got: i64 = syscall(0, read_fd,
+                    data + total, 4096 - total);
+                  if got <= 0 { done = 1; }
+                  else { total = total + got; }
+                }
+                rounds = rounds + 1;
+              }
+            }
+            print("fake wl clipboard set bytes=");
+            println_i64(total);
+            F_CLIP_SET_OK = bytes_eq(data, total, "পিরবাবা-ক্লিপ-42");
+            let fdata: i64 = std_free(data);
+            let mut clr: i64 = syscall(3, read_fd, 0, 0);
+          }
+          let fpipe: i64 = std_free(pipefds);
+        }
+      }
+      return 1;
+    }
+    if obj == 4278190081 {
+      if opcode == 1 {
+        // wl_data_offer.receive(mime, fd): write our text
+        if F_PENDING_FD >= 0 {
+          let text: &str = "কম্পোজিটর-ক্লিপ-42";
+          let wr: i64 = write_all(F_PENDING_FD, str_ptr(text),
+            text.len());
+          let mut cl: i64 = syscall(3, F_PENDING_FD, 0, 0);
+          F_PENDING_FD = 0 - 1;
+          F_CLIP_GET_SERVED = 1;
+        }
+      }
+      return 1;
+    }
+    if obj == F_SOURCE {
+      if opcode == 0 { F_SOURCE_MIMES = F_SOURCE_MIMES + 1; }
+      return 1;
+    }
+    if obj == F_TI_MGR {
+      if opcode == 1 { F_TI = get32(buf, pos + 8); }
+      return 1;
+    }
+    if obj == F_TI {
+      if opcode == 1 {
+        // enable: enter + preedit + commit + done
+        F_TI_ENABLED = 1;
+        let args: i64 = std_alloc(64);
+        store64(args, 0, F_SURFACE);
+        let m1: i64 = send_msg(fd, F_TI, 0, args, 1);
+        store64(args, 0, 2);
+        store64(args, 1, 9);
+        store64(args, 2, 9);
+        let m2: i64 = send_msg_str_args(fd, F_TI, 2, "বাং", args);
+        store64(args, 0, 0);
+        let m3: i64 = send_msg_str_args(fd, F_TI, 3, "বাংলা", args);
+        store64(args, 0, 1);
+        let m4: i64 = send_msg(fd, F_TI, 5, args, 1);
+        let fr: i64 = std_free(args);
+      }
+      return 1;
+    }
+    if obj == F_FRAC_MGR {
+      if opcode == 1 {
+        F_FRAC = get32(buf, pos + 8);
+        let args: i64 = std_alloc(16);
+        store64(args, 0, 180);
+        let m: i64 = send_msg(fd, F_FRAC, 0, args, 1);
+        let fr: i64 = std_free(args);
+      }
+      return 1;
+    }
+    if obj == F_VIEWPORTER {
+      if opcode == 1 { F_VIEWPORT = get32(buf, pos + 8); }
+      return 1;
+    }
+    if obj == F_VIEWPORT {
+      if opcode == 2 {
+        F_DEST_W = get32(buf, pos + 8);
+        F_DEST_H = get32(buf, pos + 12);
+      }
+      return 1;
+    }
     if obj == F_SURFACE {
       if opcode == 1 { F_ATTACHED = get32(buf, pos + 8); }
       if opcode == 3 { F_CALLBACK = get32(buf, pos + 8); }
@@ -274,6 +536,21 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
         if F_ATTACHED != 0 {
           if F_SENT_EVENTS == 0 {
             F_PIXELS_OK = check_pixels();
+            print("fake wl buffer ");
+            print_i64(F_BUF_W);
+            print("x");
+            print_i64(F_BUF_H);
+            print(" dest ");
+            print_i64(F_DEST_W);
+            print("x");
+            println_i64(F_DEST_H);
+            if F_DEST_W == 320 {
+              if F_DEST_H == 200 {
+                if F_BUF_W == 480 {
+                  if F_BUF_H == 300 { F_SCALE_OK = 1; }
+                }
+              }
+            }
             if F_CALLBACK != 0 {
               let args: i64 = std_alloc(16);
               store64(args, 0, 1004);
@@ -295,6 +572,14 @@ fn main() -> i64 {
   let pi: i64 = string_init(&mut path);
   let ok: bool = arg_copy(1, &mut path);
   if string_len(&path) == 0 { return 2; }
+  let mut mode: String = string_new();
+  let mi: i64 = string_init(&mut mode);
+  let mok: bool = arg_copy(2, &mut mode);
+  unsafe {
+    if string_len(&mode) == 6 {
+      if string_byte_at(&mode, 0) == 100 { F_DEPTH4 = 1; }
+    }
+  }
   let mut fd: i64 = 0;
   unsafe { fd = syscall(41, 1, 1, 0); }
   if fd < 0 { return 3; }
@@ -409,6 +694,21 @@ fn main() -> i64 {
     if F_PIXELS_OK != 1 { return 50; }
     if F_ACK != 1 { return 51; }
     if F_TITLE != 1 { return 52; }
+    if F_DEPTH4 == 1 {
+      print("fake wl depth4 clip_set=");
+      print_i64(F_CLIP_SET_OK);
+      print(" clip_get=");
+      print_i64(F_CLIP_GET_SERVED);
+      print(" ti=");
+      print_i64(F_TI_ENABLED);
+      print(" scale=");
+      println_i64(F_SCALE_OK);
+      if F_CLIP_SET_OK != 1 { return 53; }
+      if F_CLIP_GET_SERVED != 1 { return 54; }
+      if F_TI_ENABLED != 1 { return 55; }
+      if F_SCALE_OK != 1 { return 56; }
+      if F_SOURCE_MIMES < 2 { return 57; }
+    }
     return 42;
   }
 }

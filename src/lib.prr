@@ -9,6 +9,8 @@ const GUI_EV_MOUSE_UP: i64 = 5;
 const GUI_EV_MOUSE_MOVE: i64 = 6;
 const GUI_EV_RESIZE: i64 = 7;
 const GUI_EV_WHEEL: i64 = 8;
+const GUI_EV_TEXT_PREEDIT: i64 = 9;
+const GUI_EV_TEXT_COMMIT: i64 = 10;
 const EL_BOX: i64 = 0;
 const EL_TEXT: i64 = 1;
 const EL_BUTTON: i64 = 2;
@@ -77,6 +79,8 @@ const GUI_BACKEND_MACOS: i64 = 4;
 স্থির ঘটনা_মাউস_নড়া: সংখ্যা = ৬;
 স্থির ঘটনা_মাপ_বদল: সংখ্যা = ৭;
 স্থির ঘটনা_চাকা: সংখ্যা = ৮;
+স্থির ঘটনা_লেখা_আগাম: সংখ্যা = ৯;
+স্থির ঘটনা_লেখা_পাকা: সংখ্যা = ১০;
 স্থির ধরন_মেনু: সংখ্যা = ১৯;
 স্থির ধরন_মেনু_জিনিস: সংখ্যা = ২০;
 স্থির ধরন_সংলাপ: সংখ্যা = ২১;
@@ -122,6 +126,8 @@ sthir GHOTONA_MOUSE_UPORE: songkhya = 5;
 sthir GHOTONA_MOUSE_NORA: songkhya = 6;
 sthir GHOTONA_MAP_BODOL: songkhya = 7;
 sthir GHOTONA_CHAKA: songkhya = 8;
+sthir GHOTONA_LEKHA_AGAM: songkhya = 9;
+sthir GHOTONA_LEKHA_PAKA: songkhya = 10;
 sthir dhoron_menu: songkhya = 19;
 sthir dhoron_menu_jinish: songkhya = 20;
 sthir dhoron_songlap: songkhya = 21;
@@ -164,6 +170,10 @@ sthir pechhon_macos: songkhya = 4;
 // Windows/macOS reserved backends with documented compiler
 // blockers (docs/BACKENDS.md). Not yet: image blit, timers,
 // OS accessibility tree (AT-SPI), GSUB shaping, GPU text.
+// Depth4: Wayland clipboard (wl_data_device selection),
+// text-input-v3 IME (preedit/commit events), fractional
+// scaling (wp_fractional_scale + wp_viewport, wl_output
+// integer fallback). No DnD, no primary selection yet.
 
 struct Canvas { priv st: i64 }
 struct Window { priv st: i64 }
@@ -5811,8 +5821,14 @@ fn gui_x11_serve_selection(win: &Window, ev: i64) -> i64 {
   let fr: i64 = std_free(buf);
   return served;
 }
+decl fn gui_wl_clipboard_set(win: &Window, text: &str) -> i64;
+decl fn gui_wl_clipboard_pump(win: &mut Window) -> i64;
+decl fn gui_wl_clipboard_get(win: &mut Window, out: &mut String) -> i64;
 fn window_clipboard_set(win: &Window, text: &str) -> i64 {
   if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+    return gui_wl_clipboard_set(win, text);
+  }
   if gui_get(win.st, 23) != GUI_BACKEND_X11 { return 0; }
   let n: i64 = clipboard_set(text);
   let fd: i64 = gui_get(win.st, 0);
@@ -5831,6 +5847,9 @@ fn window_clipboard_set(win: &Window, text: &str) -> i64 {
 }
 fn window_clipboard_pump(win: &mut Window) -> i64 {
   if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+    return gui_wl_clipboard_pump(win);
+  }
   if gui_get(win.st, 23) != GUI_BACKEND_X11 { return 0; }
   let fd: i64 = gui_get(win.st, 0);
   let pfd: i64 = std_alloc(16);
@@ -5964,6 +5983,9 @@ fn gui_x11_clipboard_get_once(win: &mut Window, out: &mut String) -> i64 {
   return result;
 }
 fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
+  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+    return gui_wl_clipboard_get(win, out);
+  }
   // ConvertSelection can race the owner claiming the selection
   // (SelectionNotify with property None); retry a few times.
   let mut attempt: i64 = 0;
@@ -5984,6 +6006,20 @@ fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
 // 39 buf_w 40 buf_h 41 mouse_x 42 mouse_y 43 registry
 // 44 recv_ptr 45 recv_have 46 queue_ptr 47 queue_head
 // 48 queue_count 49 configured 50 closed_by_server
+// 51 open scratch 52 frame callback
+// Depth4 slots: 53 data_device_manager 54 data_device
+// 55 data_source (own selection) 56 selection_offer
+// 57 selection mime mask 58 last input serial
+// 59 text_input_manager 60 text_input 61 fractional_scale
+// 62 viewport 63 viewporter 64 wl_output 65 scale_milli
+// 66 output integer scale 67 clip ptr 68 clip len
+// 69 preedit ptr 70 preedit len 71 commit ptr 72 commit len
+// 73 text_input entered 74 pending offer 75 pending mime mask
+// 76 drag offer 77 drag mime mask 81 delete_before
+// 82 delete_after 83 preedit cursor begin 84 text done serial
+// 85 text_input enabled 86 received-fd queue ptr
+// 87 fd queue head 88 fd queue count 89 previous data_source
+// 90 fractional scale seen
 // Event queue entries are 7 i64: kind x y key button w h.
 fn window_backend(win: &Window) -> i64 {
   if win.st == 0 { return GUI_BACKEND_HEADLESS; }
@@ -6200,6 +6236,98 @@ fn gui_wl_fixed(v: i64) -> i64 {
   if s >= 0 { return s / 256; }
   return 0 - ((0 - s + 255) / 256);
 }
+// ---- depth4 helpers: stored strings, received-fd queue ----
+// Wayland fd arguments travel ancillary (SCM_RIGHTS), not in
+// the wire bytes. gui_wl_read queues received fds in arrival
+// order; dispatch pops one for each fd-carrying event
+// (wl_keyboard.keymap, wl_data_source.send).
+fn gui_wl_store(rec: i64, slot_ptr: i64, slot_len: i64,
+    src: i64, len: i64) -> i64 {
+  if gui_get(rec, slot_ptr) != 0 {
+    let fr: i64 = std_free(gui_get(rec, slot_ptr));
+  }
+  let buf: i64 = std_alloc(len + 8);
+  let mut i: i64 = 0;
+  while i < len {
+    unsafe { store8(buf, i, load8(src, i)); }
+    i = i + 1;
+  }
+  unsafe { store8(buf, len, 0); }
+  let a: i64 = gui_set(rec, slot_ptr, buf);
+  let b: i64 = gui_set(rec, slot_len, len);
+  return len;
+}
+fn gui_wl_fd_push(rec: i64, rfd: i64) -> i64 {
+  if gui_get(rec, 86) == 0 {
+    let s: i64 = gui_set(rec, 86, gui_rec(32));
+  }
+  let count: i64 = gui_get(rec, 88);
+  if count >= 32 {
+    let mut cl: i64 = 0;
+    unsafe { cl = syscall(3, rfd, 0, 0); }
+    return 0;
+  }
+  let idx: i64 = (gui_get(rec, 87) + count) % 32;
+  let a: i64 = gui_set(gui_get(rec, 86), idx, rfd);
+  let b: i64 = gui_set(rec, 88, count + 1);
+  return 1;
+}
+fn gui_wl_fd_pop(rec: i64) -> i64 {
+  if gui_get(rec, 88) <= 0 { return 0 - 1; }
+  let head: i64 = gui_get(rec, 87);
+  let rfd: i64 = gui_get(gui_get(rec, 86), head);
+  let a: i64 = gui_set(rec, 87, (head + 1) % 32);
+  let b: i64 = gui_set(rec, 88, gui_get(rec, 88) - 1);
+  return rfd;
+}
+fn gui_wl_mime_bit(ptr: i64, len: i64) -> i64 {
+  if gui_word_eq(ptr, 0, len, "text/plain;charset=utf-8") { return 1; }
+  if gui_word_eq(ptr, 0, len, "UTF8_STRING") { return 1; }
+  if gui_word_eq(ptr, 0, len, "text/plain") { return 2; }
+  return 4;
+}
+// Wayland string at buf+off: u32 length incl. NUL, bytes,
+// padded to 4. Length 0 = null string. Returns byte length
+// without NUL; bytes start at off+4.
+fn gui_wl_str_len(buf: i64, off: i64) -> i64 {
+  let slen: i64 = gui_get32(buf, off);
+  if slen <= 0 { return 0; }
+  return slen - 1;
+}
+fn gui_wl_str_padded(buf: i64, off: i64) -> i64 {
+  let slen: i64 = gui_get32(buf, off);
+  return 4 + ((slen + 3) / 4) * 4;
+}
+// wl_data_source events: target 0, send 1 (mime, fd
+// ancillary), cancelled 2. Serve send with the stored
+// clipboard text, whatever text mime was asked for.
+fn gui_wl_source_event(rec: i64, obj: i64, opcode: i64) -> i64 {
+  let fd: i64 = gui_get(rec, 0);
+  if opcode == 1 {
+    let wfd: i64 = gui_wl_fd_pop(rec);
+    if wfd >= 0 {
+      if gui_get(rec, 68) > 0 {
+        let wr: i64 = gui_write_all(wfd, gui_get(rec, 67),
+          gui_get(rec, 68));
+      }
+      let mut cl: i64 = 0;
+      unsafe { cl = syscall(3, wfd, 0, 0); }
+    }
+    return 1;
+  }
+  if opcode == 2 {
+    // cancelled: destroy the source, clear ownership slots
+    let d: i64 = gui_wl_msg(fd, obj, 1, 0, 0);
+    if obj == gui_get(rec, 55) {
+      let a: i64 = gui_set(rec, 55, 0);
+    }
+    if obj == gui_get(rec, 89) {
+      let b: i64 = gui_set(rec, 89, 0);
+    }
+    return 1;
+  }
+  return 1;
+}
 // Parse + dispatch one Wayland message at buf+pos (size bytes).
 // Returns 1 normally. Globals during open are handled by caller
 // through slots: registry globals stored in a scratch rec when
@@ -6209,6 +6337,13 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
   let fd: i64 = gui_get(rec, 0);
   let obj: i64 = gui_get32(buf, pos);
   let opcode: i64 = gui_get16(buf, pos + 4);
+  if obj == 3 {
+    // wl_display.sync callback done (open phase)
+    if opcode == 0 {
+      let a3: i64 = gui_set(rec, 92, 1);
+    }
+    return 1;
+  }
   if obj == 1 {
     if opcode == 0 {
       // wl_display.error: server will disconnect
@@ -6232,6 +6367,19 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
         if bit == 2 { idx = 1; }
         if bit == 4 { idx = 2; }
         if bit == 8 { idx = 3; }
+        // depth4 globals (scratch idx 4..8)
+        if gui_word_eq(buf + pos + 16, 0, slen - 1,
+            "wl_data_device_manager") { idx = 4; }
+        if gui_word_eq(buf + pos + 16, 0, slen - 1,
+            "zwp_text_input_manager_v3") { idx = 5; }
+        if gui_word_eq(buf + pos + 16, 0, slen - 1,
+            "wp_fractional_scale_manager_v1") { idx = 6; }
+        if gui_word_eq(buf + pos + 16, 0, slen - 1,
+            "wp_viewporter") { idx = 7; }
+        if gui_word_eq(buf + pos + 16, 0, slen - 1,
+            "wl_output") {
+          if gui_get(scratch, 16) < 0 { idx = 8; }
+        }
         if idx >= 0 {
           let a: i64 = gui_set(scratch, idx * 2, name);
           let b: i64 = gui_set(scratch, idx * 2 + 1, version);
@@ -6288,6 +6436,7 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
   if obj == gui_get(rec, 31) {
     // wl_pointer
     if opcode == 0 {
+      let ss: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
       let x: i64 = gui_wl_fixed(gui_get32(buf, pos + 16));
       let y: i64 = gui_wl_fixed(gui_get32(buf, pos + 20));
       let sx: i64 = gui_set(rec, 41, x);
@@ -6302,6 +6451,7 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
       let q2: i64 = gui_wl_push_ev(rec, GUI_EV_MOUSE_MOVE, x2, y2, 0, 0);
     }
     if opcode == 3 {
+      let ss3: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
       let button: i64 = gui_get32(buf, pos + 16);
       let state: i64 = gui_get32(buf, pos + 20);
       let mut btn: i64 = 1;
@@ -6321,12 +6471,155 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
     return 1;
   }
   if obj == gui_get(rec, 32) {
-    // wl_keyboard: key event opcode 3 (serial,time,key,state)
+    // wl_keyboard: keymap 0 (format,fd,size) fd ancillary;
+    // enter 1 (serial,surface,keys); key 3 (serial,time,key,state)
+    if opcode == 0 {
+      let kfd: i64 = gui_wl_fd_pop(rec);
+      if kfd >= 0 {
+        let mut cl: i64 = 0;
+        unsafe { cl = syscall(3, kfd, 0, 0); }
+      }
+    }
+    if opcode == 1 {
+      let ss1: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
+    }
     if opcode == 3 {
+      let ss2: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
       let state: i64 = gui_get32(buf, pos + 20);
       if state == 1 {
         let key: i64 = gui_evdev_keysym(gui_get32(buf, pos + 16));
         let q: i64 = gui_wl_push_ev(rec, GUI_EV_KEY, gui_get(rec, 41), gui_get(rec, 42), key, 0);
+      }
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 54) {
+    // wl_data_device: data_offer 0, enter 1, leave 2,
+    // motion 3, drop 4, selection 5 (offer id, 0 = none)
+    if opcode == 0 {
+      let a: i64 = gui_set(rec, 74, gui_get32(buf, pos + 8));
+      let b: i64 = gui_set(rec, 75, 0);
+    }
+    if opcode == 1 {
+      // drag enter: serial, surface, x, y, offer (DnD not
+      // consumed yet; offer tracked so its mimes parse)
+      let a1: i64 = gui_set(rec, 76, gui_get32(buf, pos + 24));
+      let b1: i64 = gui_set(rec, 77, gui_get(rec, 75));
+    }
+    if opcode == 5 {
+      let offer: i64 = gui_get32(buf, pos + 8);
+      let a5: i64 = gui_set(rec, 56, offer);
+      if offer == 0 {
+        let b5: i64 = gui_set(rec, 57, 0);
+      }
+      if offer == gui_get(rec, 74) {
+        let c5: i64 = gui_set(rec, 57, gui_get(rec, 75));
+      }
+    }
+    return 1;
+  }
+  if obj != 0 {
+    if obj == gui_get(rec, 74) {
+      if opcode == 0 {
+        // wl_data_offer.offer(mime)
+        let bit: i64 = gui_wl_mime_bit(buf + pos + 12,
+          gui_wl_str_len(buf, pos + 8));
+        if gui_get(rec, 75) % (bit * 2) < bit {
+          let a: i64 = gui_set(rec, 75, gui_get(rec, 75) + bit);
+        }
+        if obj == gui_get(rec, 56) {
+          let b: i64 = gui_set(rec, 57, gui_get(rec, 75));
+        }
+      }
+      return 1;
+    }
+    if obj == gui_get(rec, 56) {
+      if opcode == 0 {
+        let bit2: i64 = gui_wl_mime_bit(buf + pos + 12,
+          gui_wl_str_len(buf, pos + 8));
+        if gui_get(rec, 57) % (bit2 * 2) < bit2 {
+          let a2: i64 = gui_set(rec, 57, gui_get(rec, 57) + bit2);
+        }
+      }
+      return 1;
+    }
+  }
+  if obj != 0 {
+    if obj == gui_get(rec, 55) {
+      let r: i64 = gui_wl_source_event(rec, obj, opcode);
+      return 1;
+    }
+    if obj == gui_get(rec, 89) {
+      let r2: i64 = gui_wl_source_event(rec, obj, opcode);
+      return 1;
+    }
+  }
+  if obj == gui_get(rec, 60) {
+    // zwp_text_input_v3: enter 0, leave 1, preedit_string 2
+    // (text, cursor_begin, cursor_end), commit_string 3,
+    // delete_surrounding_text 4, done 5 (serial)
+    if opcode == 0 {
+      let a0: i64 = gui_set(rec, 73, 1);
+    }
+    if opcode == 1 {
+      let a1: i64 = gui_set(rec, 73, 0);
+    }
+    if opcode == 2 {
+      let len: i64 = gui_wl_str_len(buf, pos + 8);
+      let st: i64 = gui_wl_store(rec, 69, 70, buf + pos + 12, len);
+      let coff: i64 = pos + 8 + gui_wl_str_padded(buf, pos + 8);
+      let cb: i64 = gui_get32(buf, coff);
+      let s83: i64 = gui_set(rec, 83, cb);
+      let q: i64 = gui_wl_push_ev(rec, GUI_EV_TEXT_PREEDIT,
+        gui_get(rec, 41), gui_get(rec, 42), cb, 0);
+    }
+    if opcode == 3 {
+      let len3: i64 = gui_wl_str_len(buf, pos + 8);
+      let st3: i64 = gui_wl_store(rec, 71, 72, buf + pos + 12, len3);
+      // commit replaces the preedit; keep a last-preedit
+      // snapshot (93/94) so queued-event consumers can still
+      // read what was composed when the preedit event fired
+      if gui_get(rec, 70) > 0 {
+        let snap: i64 = gui_wl_store(rec, 93, 94,
+          gui_get(rec, 69), gui_get(rec, 70));
+      }
+      let c70: i64 = gui_set(rec, 70, 0);
+      let q3: i64 = gui_wl_push_ev(rec, GUI_EV_TEXT_COMMIT,
+        gui_get(rec, 41), gui_get(rec, 42), len3, 0);
+    }
+    if opcode == 4 {
+      let a4: i64 = gui_set(rec, 81, gui_get32(buf, pos + 8));
+      let b4: i64 = gui_set(rec, 82, gui_get32(buf, pos + 12));
+    }
+    if opcode == 5 {
+      let a5: i64 = gui_set(rec, 84, gui_get32(buf, pos + 8));
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 61) {
+    // wp_fractional_scale_v1.preferred_scale(scale / 120)
+    if opcode == 0 {
+      let scale: i64 = gui_get32(buf, pos + 8);
+      if scale > 0 {
+        let milli: i64 = scale * 1000 / 120;
+        let a: i64 = gui_set(rec, 65, milli);
+        let b: i64 = gui_set(rec, 90, 1);
+        let q: i64 = gui_wl_push_resize(rec, GUI_EV_EXPOSE,
+          gui_get(rec, 7), gui_get(rec, 8));
+      }
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 64) {
+    // wl_output.scale(factor): integer fallback only when no
+    // fractional-scale object (preferred_scale wins)
+    if opcode == 3 {
+      let factor: i64 = gui_get32(buf, pos + 8);
+      let a: i64 = gui_set(rec, 66, factor);
+      if gui_get(rec, 61) == 0 {
+        if factor > 0 {
+          let b: i64 = gui_set(rec, 65, factor * 1000);
+        }
       }
     }
     return 1;
@@ -6367,7 +6660,9 @@ fn gui_wl_read(rec: i64, timeout_ms: i64) -> i64 {
   let m5: i64 = gui_set(msg, 5, 128);
   let mut rn: i64 = 0;
   unsafe { rn = syscall6(47, fd, msg, 0, 0, 0, 0); }
-  // close received fds (keymap etc.; we do not use them)
+  // queue received fds in arrival order; dispatch pops one
+  // per fd-carrying event (keymap closes, data_source.send
+  // writes clipboard text). See gui_wl_fd_push.
   let clen: i64 = gui_get(msg, 5);
   if clen >= 20 {
     let ctype: i64 = gui_get32(control, 12);
@@ -6376,8 +6671,7 @@ fn gui_wl_read(rec: i64, timeout_ms: i64) -> i64 {
       let mut i: i64 = 0;
       while i < nfds {
         let rfd: i64 = gui_get32(control, 16 + i * 4);
-        let mut cl: i64 = 0;
-        unsafe { cl = syscall(3, rfd, 0, 0); }
+        let pushed: i64 = gui_wl_fd_push(rec, rfd);
         i = i + 1;
       }
     }
@@ -6437,8 +6731,23 @@ fn gui_wl_connect() -> i64 {
   }
   return fd;
 }
+// Bind one registry global from open scratch (idx*2=name,
+// idx*2+1=version) into rec slot; 0 if global absent.
+fn gui_wl_bind_global(rec: i64, scratch: i64, idx: i64,
+    iface: &str, max_version: i64) -> i64 {
+  if gui_get(scratch, idx * 2) < 0 { return 0; }
+  let id: i64 = gui_wl_next_id(rec);
+  let bind_args: i64 = gui_rec(3);
+  let a0: i64 = gui_set(bind_args, 0, gui_get(scratch, idx * 2));
+  let a1: i64 = gui_set(bind_args, 1,
+    gui_min(gui_get(scratch, idx * 2 + 1), max_version));
+  let a2: i64 = gui_set(bind_args, 2, id);
+  let b: i64 = gui_wl_bind(gui_get(rec, 0), 2, iface, bind_args);
+  let fr: i64 = std_free(bind_args);
+  return id;
+}
 fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
-  let rec: i64 = gui_rec(64);
+  let rec: i64 = gui_rec(128);
   let s0: i64 = gui_set(rec, 0, 0 - 1);
   let sb: i64 = gui_set(rec, 23, GUI_BACKEND_WAYLAND);
   let fd: i64 = gui_wl_connect();
@@ -6450,9 +6759,10 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
   let srecv: i64 = gui_set(rec, 44, std_alloc(65536));
   let squeue: i64 = gui_set(rec, 46, gui_rec(64 * 7));
   let sreg: i64 = gui_set(rec, 43, 2);
-  let scratch: i64 = gui_rec(8);
+  let sscale: i64 = gui_set(rec, 65, 1000);
+  let scratch: i64 = gui_rec(18);
   let mut si: i64 = 0;
-  while si < 8 { let ss: i64 = gui_set(scratch, si, 0 - 1); si = si + 1; }
+  while si < 18 { let ss: i64 = gui_set(scratch, si, 0 - 1); si = si + 1; }
   let sscr: i64 = gui_set(rec, 51, scratch);
   // get_registry(2) + sync(3)
   let req: i64 = std_alloc(64);
@@ -6474,9 +6784,13 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
     if got_all == 1 { rounds = 20; }
     else {
       let rn: i64 = gui_wl_read(rec, 250);
-      if gui_get(scratch, 0) >= 0 {
-        if gui_get(scratch, 2) >= 0 {
-          if gui_get(scratch, 4) >= 0 { got_all = 1; }
+      // wait for sync done too, so late globals (data-device,
+      // text-input, fractional, viewporter, output) are seen
+      if gui_get(rec, 92) == 1 {
+        if gui_get(scratch, 0) >= 0 {
+          if gui_get(scratch, 2) >= 0 {
+            if gui_get(scratch, 4) >= 0 { got_all = 1; }
+          }
         }
       }
       rounds = rounds + 1;
@@ -6527,6 +6841,45 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
     let skbd: i64 = gui_set(rec, 32, keyboard);
     let fargs: i64 = std_free(args);
   }
+  // depth4 globals, each optional: clipboard data-device,
+  // text-input-v3, fractional scale, viewporter, output
+  let dd_mgr: i64 = gui_wl_bind_global(rec, scratch, 4,
+    "wl_data_device_manager", 3);
+  let s53: i64 = gui_set(rec, 53, dd_mgr);
+  if dd_mgr != 0 {
+    if gui_get(rec, 30) != 0 {
+      let dd: i64 = gui_wl_next_id(rec);
+      let dargs: i64 = gui_rec(2);
+      let da0: i64 = gui_set(dargs, 0, dd);
+      let da1: i64 = gui_set(dargs, 1, gui_get(rec, 30));
+      let dm: i64 = gui_wl_msg(fd, dd_mgr, 1, dargs, 2);
+      let sdd: i64 = gui_set(rec, 54, dd);
+      let fdargs: i64 = std_free(dargs);
+    }
+  }
+  let ti_mgr: i64 = gui_wl_bind_global(rec, scratch, 5,
+    "zwp_text_input_manager_v3", 1);
+  let s59: i64 = gui_set(rec, 59, ti_mgr);
+  if ti_mgr != 0 {
+    if gui_get(rec, 30) != 0 {
+      let ti: i64 = gui_wl_next_id(rec);
+      let targs: i64 = gui_rec(2);
+      let ta0: i64 = gui_set(targs, 0, ti);
+      let ta1: i64 = gui_set(targs, 1, gui_get(rec, 30));
+      let tm: i64 = gui_wl_msg(fd, ti_mgr, 1, targs, 2);
+      let sti: i64 = gui_set(rec, 60, ti);
+      let ftargs: i64 = std_free(targs);
+    }
+  }
+  let frac_mgr: i64 = gui_wl_bind_global(rec, scratch, 6,
+    "wp_fractional_scale_manager_v1", 1);
+  let s91: i64 = gui_set(rec, 91, frac_mgr);
+  let viewporter: i64 = gui_wl_bind_global(rec, scratch, 7,
+    "wp_viewporter", 1);
+  let s63: i64 = gui_set(rec, 63, viewporter);
+  let output: i64 = gui_wl_bind_global(rec, scratch, 8,
+    "wl_output", 4);
+  let s64: i64 = gui_set(rec, 64, output);
   let fbind: i64 = std_free(bind_args);
   let fscratch: i64 = std_free(scratch);
   // surface, xdg_surface, toplevel, title, app_id, commit
@@ -6535,6 +6888,24 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
   let a3: i64 = gui_set(args2, 0, surface);
   let m3: i64 = gui_wl_msg(fd, comp, 0, args2, 1);
   let ssurf: i64 = gui_set(rec, 24, surface);
+  if gui_get(rec, 91) != 0 {
+    let frac: i64 = gui_wl_next_id(rec);
+    let fargs2: i64 = gui_rec(2);
+    let fa0: i64 = gui_set(fargs2, 0, frac);
+    let fa1: i64 = gui_set(fargs2, 1, surface);
+    let fm: i64 = gui_wl_msg(fd, gui_get(rec, 91), 1, fargs2, 2);
+    let sfrac: i64 = gui_set(rec, 61, frac);
+    let ffargs: i64 = std_free(fargs2);
+  }
+  if gui_get(rec, 63) != 0 {
+    let vp: i64 = gui_wl_next_id(rec);
+    let vargs: i64 = gui_rec(2);
+    let va0: i64 = gui_set(vargs, 0, vp);
+    let va1: i64 = gui_set(vargs, 1, surface);
+    let vm: i64 = gui_wl_msg(fd, gui_get(rec, 63), 1, vargs, 2);
+    let svp: i64 = gui_set(rec, 62, vp);
+    let fvargs: i64 = std_free(vargs);
+  }
   let xsurf: i64 = gui_wl_next_id(rec);
   let a4: i64 = gui_set(args2, 0, xsurf);
   let a5: i64 = gui_set(args2, 1, surface);
@@ -6662,11 +7033,29 @@ fn gui_wayland_present(win: &Window, cv: &Canvas) -> i64 {
   let a1: i64 = gui_set(args, 1, 0);
   let a2: i64 = gui_set(args, 2, 0);
   let m1: i64 = gui_wl_msg(fd, gui_get(rec, 24), 1, args, 3);
+  // Scaling: canvas is physical pixels. With a viewport, the
+  // destination is the logical window size (fractional scale);
+  // else integer wl_output scale via set_buffer_scale. Damage
+  // is in buffer coordinates in both scaled paths.
+  let mut damage_op: i64 = 2;
+  if gui_get(rec, 62) != 0 {
+    let v0: i64 = gui_set(args, 0, gui_get(rec, 7));
+    let v1: i64 = gui_set(args, 1, gui_get(rec, 8));
+    let vm: i64 = gui_wl_msg(fd, gui_get(rec, 62), 2, args, 2);
+    damage_op = 9;
+  }
+  if gui_get(rec, 62) == 0 {
+    if gui_get(rec, 66) > 1 {
+      let b0: i64 = gui_set(args, 0, gui_get(rec, 66));
+      let bm: i64 = gui_wl_msg(fd, gui_get(rec, 24), 8, args, 1);
+      damage_op = 9;
+    }
+  }
   let d0: i64 = gui_set(args, 0, 0);
   let d1: i64 = gui_set(args, 1, 0);
   let d2: i64 = gui_set(args, 2, w);
   let d3: i64 = gui_set(args, 3, h);
-  let m2: i64 = gui_wl_msg(fd, gui_get(rec, 24), 2, args, 4);
+  let m2: i64 = gui_wl_msg(fd, gui_get(rec, 24), damage_op, args, 4);
   let callback: i64 = gui_wl_next_id(rec);
   let c0: i64 = gui_set(args, 0, callback);
   let m3: i64 = gui_wl_msg(fd, gui_get(rec, 24), 3, args, 1);
@@ -6690,6 +7079,40 @@ fn gui_wayland_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64
 fn gui_wayland_close(win: &mut Window) -> i64 {
   let rec: i64 = win.st;
   let fd: i64 = gui_get(rec, 0);
+  if gui_get(rec, 60) != 0 {
+    let x1: i64 = gui_wl_msg(fd, gui_get(rec, 60), 0, 0, 0);
+  }
+  if gui_get(rec, 59) != 0 {
+    let x2: i64 = gui_wl_msg(fd, gui_get(rec, 59), 0, 0, 0);
+  }
+  if gui_get(rec, 61) != 0 {
+    let x3: i64 = gui_wl_msg(fd, gui_get(rec, 61), 0, 0, 0);
+  }
+  if gui_get(rec, 91) != 0 {
+    let x4: i64 = gui_wl_msg(fd, gui_get(rec, 91), 0, 0, 0);
+  }
+  if gui_get(rec, 62) != 0 {
+    let x5: i64 = gui_wl_msg(fd, gui_get(rec, 62), 0, 0, 0);
+  }
+  if gui_get(rec, 63) != 0 {
+    let x6: i64 = gui_wl_msg(fd, gui_get(rec, 63), 0, 0, 0);
+  }
+  if gui_get(rec, 55) != 0 {
+    let x7: i64 = gui_wl_msg(fd, gui_get(rec, 55), 1, 0, 0);
+  }
+  if gui_get(rec, 54) != 0 {
+    let x8: i64 = gui_wl_msg(fd, gui_get(rec, 54), 2, 0, 0);
+  }
+  if gui_get(rec, 64) != 0 {
+    let x9: i64 = gui_wl_msg(fd, gui_get(rec, 64), 0, 0, 0);
+  }
+  // close any queued received fds never dispatched
+  let mut queued: i64 = gui_wl_fd_pop(rec);
+  while queued >= 0 {
+    let mut qcl: i64 = 0;
+    unsafe { qcl = syscall(3, queued, 0, 0); }
+    queued = gui_wl_fd_pop(rec);
+  }
   if gui_get(rec, 26) != 0 {
     let d1: i64 = gui_wl_msg(fd, gui_get(rec, 26), 0, 0, 0);
   }
@@ -6717,6 +7140,251 @@ fn gui_wayland_close(win: &mut Window) -> i64 {
   unsafe { cl2 = syscall(3, fd, 0, 0); }
   let s: i64 = gui_set(rec, 0, 0 - 1);
   return 1;
+}
+// ---- depth4: Wayland clipboard (wl_data_device) ----
+// Selection only; drag-and-drop and primary selection
+// (zwp_primary_selection_v1) are not consumed yet.
+fn gui_wl_clipboard_set(win: &Window, text: &str) -> i64 {
+  let rec: i64 = win.st;
+  if gui_get(rec, 54) == 0 { return 0; }
+  if gui_get(rec, 53) == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  let n: i64 = clipboard_set(text);
+  unsafe {
+    let st: i64 = gui_wl_store(rec, 67, 68, str_ptr(text),
+      text.len());
+  }
+  if gui_get(rec, 89) != 0 {
+    let dold: i64 = gui_wl_msg(fd, gui_get(rec, 89), 1, 0, 0);
+    let s89: i64 = gui_set(rec, 89, 0);
+  }
+  let sprev: i64 = gui_set(rec, 89, gui_get(rec, 55));
+  let source: i64 = gui_wl_next_id(rec);
+  let args: i64 = gui_rec(2);
+  let a0: i64 = gui_set(args, 0, source);
+  let m0: i64 = gui_wl_msg(fd, gui_get(rec, 53), 0, args, 1);
+  let o1: i64 = gui_wl_msg_str(fd, source, 0,
+    "text/plain;charset=utf-8");
+  let o2: i64 = gui_wl_msg_str(fd, source, 0, "text/plain");
+  let a1: i64 = gui_set(args, 0, source);
+  let a2: i64 = gui_set(args, 1, gui_get(rec, 58));
+  let m1: i64 = gui_wl_msg(fd, gui_get(rec, 54), 1, args, 2);
+  let fargs: i64 = std_free(args);
+  let s55: i64 = gui_set(rec, 55, source);
+  return n;
+}
+fn gui_wl_clipboard_pump(win: &mut Window) -> i64 {
+  let rn: i64 = gui_wl_read(win.st, 50);
+  if rn > 0 { return 1; }
+  return 0;
+}
+fn gui_wl_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
+  let rec: i64 = win.st;
+  if gui_get(rec, 54) == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  // collect a pending selection offer if none tracked yet
+  let mut rounds: i64 = 0;
+  while rounds < 10 {
+    if gui_get(rec, 56) != 0 { rounds = 10; }
+    else {
+      let rn: i64 = gui_wl_read(rec, 50);
+      if rn < 0 { return 0; }
+      rounds = rounds + 1;
+    }
+  }
+  let offer: i64 = gui_get(rec, 56);
+  if offer == 0 { return 0; }
+  let mut mime: &str = "text/plain";
+  if gui_get(rec, 57) % 2 == 1 { mime = "text/plain;charset=utf-8"; }
+  let pipefds: i64 = std_alloc(16);
+  let mut pipe_rc: i64 = 0;
+  unsafe { pipe_rc = syscall(22, pipefds, 0, 0); }
+  if pipe_rc != 0 {
+    let fp: i64 = std_free(pipefds);
+    return 0;
+  }
+  let read_fd: i64 = gui_get32(pipefds, 0);
+  let write_fd: i64 = gui_get32(pipefds, 4);
+  // wl_data_offer.receive(mime, fd): fd travels ancillary
+  let slen: i64 = mime.len() + 1;
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + padded;
+  let buf: i64 = std_alloc(size + 16);
+  let mut o: i64 = 0;
+  o = gui_put32(buf, o, offer);
+  o = gui_put16(buf, o, 1);
+  o = gui_put16(buf, o, size);
+  o = gui_put32(buf, o, slen);
+  let mut mi: i64 = 0;
+  while mi < mime.len() {
+    unsafe { o = gui_put8(buf, o, load8(str_ptr(mime), mi)); }
+    mi = mi + 1;
+  }
+  while o < size { o = gui_put8(buf, o, 0); }
+  let sent: i64 = gui_wl_send_fd(fd, buf, size, write_fd);
+  let fbuf: i64 = std_free(buf);
+  let mut clw: i64 = 0;
+  unsafe { clw = syscall(3, write_fd, 0, 0); }
+  // Read the pipe to EOF, dispatching Wayland events while
+  // waiting: if we own the selection, the compositor asks our
+  // data_source to send into this very pipe.
+  let mut data: String = string_new();
+  let di: i64 = string_init(&mut data);
+  let chunk: i64 = std_alloc(4096);
+  let mut done: i64 = 0;
+  rounds = 0;
+  while done == 0 {
+    if rounds >= 40 { done = 1; }
+    else {
+      let pfd: i64 = std_alloc(32);
+      let mut po: i64 = 0;
+      po = gui_put32(pfd, po, read_fd);
+      po = gui_put16(pfd, po, 1);
+      po = gui_put16(pfd, po, 0);
+      po = gui_put32(pfd, po, fd);
+      po = gui_put16(pfd, po, 1);
+      po = gui_put16(pfd, po, 0);
+      let mut pr: i64 = 0;
+      unsafe { pr = syscall(7, pfd, 2, 100); }
+      let rev_pipe: i64 = gui_get16(pfd, 6);
+      let rev_wl: i64 = gui_get16(pfd, 14);
+      let fpfd: i64 = std_free(pfd);
+      if pr > 0 {
+        if rev_wl != 0 {
+          let rn2: i64 = gui_wl_read(rec, 0);
+        }
+        if rev_pipe != 0 {
+          let mut got: i64 = 0;
+          unsafe { got = syscall(0, read_fd, chunk, 4096); }
+          if got <= 0 { done = 1; }
+          else {
+            let mut ci: i64 = 0;
+            while ci < got {
+              unsafe {
+                let p: bool = string_push_byte(&mut data,
+                  load8(chunk, ci));
+              }
+              ci = ci + 1;
+            }
+          }
+        }
+      }
+      rounds = rounds + 1;
+    }
+  }
+  let fchunk: i64 = std_free(chunk);
+  let mut clr: i64 = 0;
+  unsafe { clr = syscall(3, read_fd, 0, 0); }
+  let fpipe: i64 = std_free(pipefds);
+  let total: i64 = string_len(&data);
+  if total == 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < total {
+    let p2: bool = string_push_byte(out, string_byte_at(&data, i));
+    i = i + 1;
+  }
+  unsafe {
+    let stored: i64 = gui_clip_set_bytes(string_data_ptr(&data),
+      total);
+  }
+  return total;
+}
+// ---- depth4 public API: scale + text-input IME ----
+// Scale: app sizes its canvas in physical pixels
+// (logical * window_scale_milli / 1000); window_present
+// sends the logical destination through wp_viewport.
+fn window_scale_milli(win: &Window) -> i64 {
+  if win.st == 0 { return 1000; }
+  if gui_get(win.st, 23) != GUI_BACKEND_WAYLAND { return 1000; }
+  let milli: i64 = gui_get(win.st, 65);
+  if milli <= 0 { return 1000; }
+  return milli;
+}
+// Enable zwp_text_input_v3 for the focused field; cursor
+// rectangle in logical surface coordinates. Returns 1 when
+// the compositor offers text-input, else 0 (in-process Avro
+// Ime remains the fallback). Preedit/commit arrive as
+// GUI_EV_TEXT_PREEDIT / GUI_EV_TEXT_COMMIT events; read the
+// text with the getters, feed commit text to runtime_text.
+fn window_text_input_enable(win: &Window, x: i64, y: i64,
+    w: i64, h: i64) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let rec: i64 = win.st;
+  if gui_get(rec, 60) == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  let ti: i64 = gui_get(rec, 60);
+  let args: i64 = gui_rec(4);
+  let m0: i64 = gui_wl_msg(fd, ti, 1, 0, 0);
+  let a0: i64 = gui_set(args, 0, 0);
+  let a1: i64 = gui_set(args, 1, 0);
+  let m1: i64 = gui_wl_msg(fd, ti, 5, args, 2);
+  let b0: i64 = gui_set(args, 0, x);
+  let b1: i64 = gui_set(args, 1, y);
+  let b2: i64 = gui_set(args, 2, w);
+  let b3: i64 = gui_set(args, 3, h);
+  let m2: i64 = gui_wl_msg(fd, ti, 6, args, 4);
+  let m3: i64 = gui_wl_msg(fd, ti, 7, 0, 0);
+  let fargs: i64 = std_free(args);
+  let s85: i64 = gui_set(rec, 85, 1);
+  return 1;
+}
+fn window_text_input_disable(win: &Window) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let rec: i64 = win.st;
+  if gui_get(rec, 60) == 0 { return 0; }
+  let fd: i64 = gui_get(rec, 0);
+  let m0: i64 = gui_wl_msg(fd, gui_get(rec, 60), 2, 0, 0);
+  let m1: i64 = gui_wl_msg(fd, gui_get(rec, 60), 7, 0, 0);
+  let s85: i64 = gui_set(rec, 85, 0);
+  return 1;
+}
+fn window_text_input_preedit(win: &Window, out: &mut String) -> i64 {
+  // current preedit, or the most recent one if a commit
+  // already replaced it in the same event batch
+  let rec: i64 = win.st;
+  if rec == 0 { return 0; }
+  let mut slot_ptr: i64 = 69;
+  let mut slot_len: i64 = 70;
+  if gui_get(rec, 70) == 0 {
+    slot_ptr = 93;
+    slot_len = 94;
+  }
+  let mut i: i64 = 0;
+  while i < gui_get(rec, slot_len) {
+    unsafe {
+      let p: bool = string_push_byte(out,
+        load8(gui_get(rec, slot_ptr), i));
+    }
+    i = i + 1;
+  }
+  return gui_get(rec, slot_len);
+}
+fn window_text_input_committed(win: &Window,
+    out: &mut String) -> i64 {
+  let rec: i64 = win.st;
+  if rec == 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < gui_get(rec, 72) {
+    unsafe {
+      let p: bool = string_push_byte(out,
+        load8(gui_get(rec, 71), i));
+    }
+    i = i + 1;
+  }
+  return gui_get(rec, 72);
+}
+// Mask: 1 text-input offered, 2 entered (surface focused by
+// IME), 4 enabled by app, 8 preedit present, 16 commit present.
+fn window_text_input_state(win: &Window) -> i64 {
+  let rec: i64 = win.st;
+  if rec == 0 { return 0; }
+  let mut mask: i64 = 0;
+  if gui_get(rec, 60) != 0 { mask = mask + 1; }
+  if gui_get(rec, 73) != 0 { mask = mask + 2; }
+  if gui_get(rec, 85) != 0 { mask = mask + 4; }
+  if gui_get(rec, 70) > 0 { mask = mask + 8; }
+  if gui_get(rec, 72) > 0 { mask = mask + 16; }
+  return mask;
 }
 // ---- window dispatch: Wayland preferred, X11 fallback ----
 // Windows/macOS are reserved backends only (docs/BACKENDS.md):
@@ -10549,5 +11217,90 @@ kaj gpu_guchchho_bindu_man(batch: &gpu_guchchho, vertex: songkhya, component: so
   dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
   dhoro r: songkhya = gpu_batch_vertex_value(&tmp_batch, vertex, component);
   bhule_jao(tmp_batch);
+  ferot r;
+}
+// ---- depth4 trilingual wrappers (1:1:1) ----
+কাজ জানালা_মাপ_হাজারাংশ(win: &জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_scale_milli(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_লেখা_প্রবেশ_চালু(win: &জানালা, x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_text_input_enable(&tmp_win, x, y, w, h);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_লেখা_প্রবেশ_বন্ধ(win: &জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_text_input_disable(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_লেখা_প্রবেশ_আগাম(win: &জানালা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = window_text_input_preedit(&tmp_win, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_লেখা_প্রবেশ_পাকা(win: &জানালা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = window_text_input_committed(&tmp_win, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_লেখা_প্রবেশ_অবস্থা(win: &জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_text_input_state(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+kaj janala_map_hajarangsho(win: &janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_scale_milli(&tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_lekha_probesh_chalu(win: &janala, x: songkhya, y: songkhya, w: songkhya, h: songkhya) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_text_input_enable(&tmp_win, x, y, w, h);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_lekha_probesh_bondho(win: &janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_text_input_disable(&tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_lekha_probesh_agam(win: &janala, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = window_text_input_preedit(&tmp_win, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_lekha_probesh_paka(win: &janala, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = window_text_input_committed(&tmp_win, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_lekha_probesh_obostha(win: &janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_text_input_state(&tmp_win);
+  bhule_jao(tmp_win);
   ferot r;
 }

@@ -229,5 +229,21 @@ kaj mul() -> songkhya {
   dhoro bodlano bonam: nijlekha = nijlekha_notun();
   dhoro bosh: songkhya = nijlekha_shuru(&bodlano bonam);
   jodi bebosthar_nam(&bodlano bonam) <= 0 { ferot 62; }
+  // depth4: wayland clipboard/text-input/fractional scale
+  jodi GHOTONA_LEKHA_AGAM != 9 { ferot 63; }
+  jodi GHOTONA_LEKHA_PAKA != 10 { ferot 64; }
+  dhoro bodlano janala4: janala = janala_kholo("depth4", 64, 64);
+  jodi janala_khola_ache(&janala4) == mittha {
+    jodi janala_map_hajarangsho(&janala4) != 1000 { ferot 65; }
+    jodi janala_lekha_probesh_obostha(&janala4) != 0 { ferot 66; }
+    jodi janala_lekha_probesh_chalu(&janala4, 0, 0, 10, 10) != 0 { ferot 67; }
+    jodi janala_lekha_probesh_bondho(&janala4) != 0 { ferot 68; }
+    dhoro bodlano agam: nijlekha = nijlekha_notun();
+    dhoro asho: songkhya = nijlekha_shuru(&bodlano agam);
+    jodi janala_lekha_probesh_agam(&janala4, &bodlano agam) != 0 { ferot 69; }
+    dhoro bodlano paka: nijlekha = nijlekha_notun();
+    dhoro posho2: songkhya = nijlekha_shuru(&bodlano paka);
+    jodi janala_lekha_probesh_paka(&janala4, &bodlano paka) != 0 { ferot 70; }
+  }
   ferot 42;
 }

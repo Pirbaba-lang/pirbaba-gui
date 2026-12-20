@@ -16,7 +16,7 @@ check() { # name expected_exit cmd...
 build_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null && "$PIRBABA" build >/dev/null)
 }
-for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 tests/bn tests/banglish tests/view tests/fake_wayland; do
+for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 examples/wayland_depth tests/bn tests/banglish tests/view tests/fake_wayland; do
   if build_pkg "$pkg"; then pass=$((pass+1)); echo "ok build $pkg"
   else fail=$((fail+1)); echo "FAIL build $pkg"; fi
 done
@@ -48,6 +48,7 @@ check "depth2 snap" 0 examples/depth2/depth2 --snap "$TMP/depth2.png"
 check "depth2 script drag" 0 examples/depth2/depth2 --script "drag 60 230 260 230"
 check "depth2 probe (gpu/wayland/font)" 0 examples/depth2/depth2 --probe
 check "depth3 check (ttf rasterizer/gpu batch/backend)" 42 examples/depth3/depth3 --check
+check "depth4 check (wayland clipboard/text-input/scale headless)" 42 examples/wayland_depth/wayland_depth --check
 # gpu_glx needs cc + Mesa libGL/libX11 at link time; gate it
 if [ -e /usr/lib/x86_64-linux-gnu/libGL.so.1 ]; then
   if build_pkg examples/gpu_glx; then pass=$((pass+1)); echo "ok build examples/gpu_glx"
@@ -64,8 +65,8 @@ set +e
 XDG_RUNTIME_DIR="$TMP/wl" WAYLAND_DISPLAY=wayland-test examples/depth2/depth2 --probe >"$TMP/wl_probe" 2>&1
 wl_rc=$?
 set -e
-if [ "$wl_rc" = 0 ] && grep -q "wayland_mask=15" "$TMP/wl_probe" && grep -q "wl_compositor" "$TMP/wl_probe"; then
-  pass=$((pass+1)); echo "ok wayland registry probe (fake compositor mask=15)"
+if [ "$wl_rc" = 0 ] && grep -q "wayland_mask=31" "$TMP/wl_probe" && grep -q "wl_compositor" "$TMP/wl_probe"; then
+  pass=$((pass+1)); echo "ok wayland registry probe (fake compositor mask=31)"
 else
   fail=$((fail+1)); echo "FAIL wayland registry probe rc=$wl_rc"; cat "$TMP/wl_probe" "$TMP/wl.log"
 fi
@@ -81,6 +82,16 @@ check "wayland window full protocol (fake compositor)" 42 env XDG_RUNTIME_DIR="$
 wl2_srv=0; wait $WL2_PID 2>/dev/null || wl2_srv=$?
 if [ "$wl2_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland full server exit 42 (pixels/ack/title)"
 else fail=$((fail+1)); echo "FAIL fake wayland full server exit=$wl2_srv want=42"; cat "$TMP/wl_full.log"; fi
+# fake Wayland compositor, depth4: data-device clipboard
+# set+get (Bangla UTF-8), text-input preedit/commit,
+# fractional scale 150% + viewport destination
+tests/fake_wayland/fake_wayland "$TMP/wl/wayland-depth4" depth4 >"$TMP/wl_d4.log" 2>&1 &
+WL4_PID=$!
+i=0; while [ ! -S "$TMP/wl/wayland-depth4" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+check "wayland depth4 clipboard/ime/scale (fake compositor)" 42 env XDG_RUNTIME_DIR="$TMP/wl" WAYLAND_DISPLAY=wayland-depth4 timeout 15 examples/wayland_depth/wayland_depth --wayland
+wl4_srv=0; wait $WL4_PID 2>/dev/null || wl4_srv=$?
+if [ "$wl4_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland depth4 server exit 42 (clipboard/ime/scale)"
+else fail=$((fail+1)); echo "FAIL fake wayland depth4 server exit=$wl4_srv want=42"; cat "$TMP/wl_d4.log"; fi
 if command -v Xvfb >/dev/null 2>&1; then
   Xvfb :97 -screen 0 1280x800x24 >"$TMP/xvfb.log" 2>&1 &
   XVFB_PID=$!

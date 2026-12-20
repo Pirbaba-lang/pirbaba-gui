@@ -606,5 +606,21 @@ fn main() -> i64 {
   let mut plat: String = string_new();
   let plat_i: i64 = string_init(&mut plat);
   if gui_platform(&mut plat) <= 0 { return 161; }
+  // depth4: wayland clipboard/text-input/fractional scale
+  if GUI_EV_TEXT_PREEDIT != 9 { return 162; }
+  if GUI_EV_TEXT_COMMIT != 10 { return 163; }
+  let mut win4: Window = window_open("depth4", 64, 64);
+  if window_is_open(&win4) == false {
+    if window_scale_milli(&win4) != 1000 { return 164; }
+    if window_text_input_state(&win4) != 0 { return 165; }
+    if window_text_input_enable(&win4, 0, 0, 10, 10) != 0 { return 166; }
+    if window_text_input_disable(&win4) != 0 { return 167; }
+    let mut pre4: String = string_new();
+    let pre4i: i64 = string_init(&mut pre4);
+    if window_text_input_preedit(&win4, &mut pre4) != 0 { return 168; }
+    let mut com4: String = string_new();
+    let com4i: i64 = string_init(&mut com4);
+    if window_text_input_committed(&win4, &mut com4) != 0 { return 169; }
+  }
   return 42;
 }

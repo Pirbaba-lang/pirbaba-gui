@@ -16,3 +16,4 @@ tests/fake_wayland/fake_wayland
 examples/depth3/depth3
 examples/gpu_glx/gpu_glx
 examples/gpu_glx/*.pir.s
+examples/wayland_depth/wayland_depth

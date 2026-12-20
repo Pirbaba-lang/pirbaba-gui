@@ -1,0 +1,150 @@
+use std;
+use gui;
+// Depth4 example: Wayland clipboard (wl_data_device),
+// text-input-v3 IME, fractional scaling.
+//   --check    headless asserts (event kinds, scale/state on
+//              a closed window), exit 42
+//   --wayland  full sequence against a compositor (the fake
+//              compositor fixture in tests): scale 150%,
+//              clipboard get (compositor text) + set (own
+//              Bangla text), text-input preedit/commit,
+//              physical 480x300 present for logical 320x200,
+//              poll until close; exit 42 only if every check
+//              passed (mask printed).
+fn str_eq(s: &String, want: &str) -> i64 {
+  if string_len(s) != want.len() { return 0; }
+  let mut i: i64 = 0;
+  while i < want.len() {
+    let mut b: i64 = 0;
+    unsafe { b = load8(str_ptr(want), i); }
+    if string_byte_at(s, i) != b { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+fn check() -> i64 {
+  if GUI_EV_TEXT_PREEDIT != 9 { return 10; }
+  if GUI_EV_TEXT_COMMIT != 10 { return 11; }
+  let mut win: Window = window_open("depth4 check", 64, 64);
+  if window_is_open(&win) == false {
+    // headless: honest zeros, scale defaults to 100%
+    if window_scale_milli(&win) != 1000 { return 12; }
+    if window_text_input_state(&win) != 0 { return 13; }
+    if window_text_input_enable(&win, 0, 0, 10, 10) != 0 { return 14; }
+    if window_clipboard_set(&win, "x") != 0 { return 15; }
+  }
+  if window_is_open(&win) {
+    let closed: i64 = window_close(&mut win);
+  }
+  println("depth4 check ok");
+  return 42;
+}
+fn wayland_mode() -> i64 {
+  let mut win: Window = window_open("Pirbaba GUI depth4", 320, 200);
+  if window_is_open(&win) == false {
+    eprintln("no window backend");
+    return 4;
+  }
+  if window_backend(&win) != GUI_BACKEND_WAYLAND {
+    eprintln("not wayland backend");
+    return 5;
+  }
+  let mut mask: i64 = 0;
+  // fractional scale: compositor prefers 150% (180/120)
+  let mut polls: i64 = 0;
+  while polls < 50 {
+    if window_scale_milli(&win) == 1500 { polls = 50; }
+    else {
+      let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+      let got: i64 = window_poll(&mut win, 100, &mut ev);
+      polls = polls + 1;
+    }
+  }
+  print("scale_milli="); println_i64(window_scale_milli(&win));
+  if window_scale_milli(&win) == 1500 { mask = mask + 1; }
+  // clipboard get: compositor-offered selection text
+  let mut clip: String = string_new();
+  let ci: i64 = string_init(&mut clip);
+  let got_clip: i64 = window_clipboard_get(&mut win, &mut clip);
+  print("clipboard get bytes="); println_i64(got_clip);
+  if str_eq(&clip, "কম্পোজিটর-ক্লিপ-42") == 1 { mask = mask + 2; }
+  // clipboard set: own Bangla text, compositor reads it back
+  // through data_source.send while we pump/poll below
+  let set_n: i64 = window_clipboard_set(&win, "পিরবাবা-ক্লিপ-42");
+  print("clipboard set bytes="); println_i64(set_n);
+  if set_n > 0 { mask = mask + 4; }
+  // text-input IME: enable, compositor sends preedit+commit
+  let en: i64 = window_text_input_enable(&win, 16, 140, 200, 24);
+  print("text_input enable="); println_i64(en);
+  if en == 1 { mask = mask + 8; }
+  let mut preedit_ok: i64 = 0;
+  let mut commit_ok: i64 = 0;
+  polls = 0;
+  while polls < 50 {
+    if commit_ok == 1 { polls = 50; }
+    else {
+      let mut ev2: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+      let got2: i64 = window_poll(&mut win, 100, &mut ev2);
+      if got2 == 1 {
+        print("ev kind="); println_i64(ev2.kind);
+        if ev2.kind == GUI_EV_TEXT_PREEDIT {
+          let mut pre: String = string_new();
+          let pi: i64 = string_init(&mut pre);
+          let pn: i64 = window_text_input_preedit(&win, &mut pre);
+          print("preedit bytes="); println_i64(pn);
+          if str_eq(&pre, "বাং") == 1 { preedit_ok = 1; }
+        }
+        if ev2.kind == GUI_EV_TEXT_COMMIT {
+          let mut com: String = string_new();
+          let coi: i64 = string_init(&mut com);
+          let cn: i64 = window_text_input_committed(&win, &mut com);
+          print("commit bytes="); println_i64(cn);
+          if str_eq(&com, "বাংলা") == 1 { commit_ok = 1; }
+        }
+      }
+      polls = polls + 1;
+    }
+  }
+  if preedit_ok == 1 { mask = mask + 16; }
+  if commit_ok == 1 { mask = mask + 32; }
+  print("text_input state="); println_i64(window_text_input_state(&win));
+  // present physical pixels for the logical 320x200 window
+  let pw: i64 = 320 * window_scale_milli(&win) / 1000;
+  let ph: i64 = 200 * window_scale_milli(&win) / 1000;
+  let mut cv: Canvas = canvas_new(pw, ph);
+  let f: i64 = canvas_fill(&cv, color_rgb(16, 32, 48));
+  let r: i64 = canvas_rect(&cv, 60, 60, 120, 90, color_rgb(255, 128, 0));
+  let pres: i64 = window_present(&win, &cv);
+  print("present "); print_i64(pw); print("x"); print_i64(ph);
+  print(" rc="); println_i64(pres);
+  if pres == 1 { if pw == 480 { if ph == 300 { mask = mask + 64; } } }
+  // poll until compositor close (input events injected too)
+  let mut running: i64 = 1;
+  polls = 0;
+  while running == 1 {
+    let mut ev3: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+    let got3: i64 = window_poll(&mut win, 100, &mut ev3);
+    polls = polls + 1;
+    if got3 == 1 {
+      print("ev kind="); print_i64(ev3.kind);
+      print(" key="); println_i64(ev3.key);
+      if ev3.kind == GUI_EV_EXPOSE {
+        let p2: i64 = window_present(&win, &cv);
+      }
+      if ev3.kind == GUI_EV_CLOSE { running = 0; }
+    }
+    if polls > 200 { running = 0; }
+  }
+  let dis: i64 = window_text_input_disable(&win);
+  print("depth4 mask="); println_i64(mask);
+  let closed: i64 = window_close(&mut win);
+  if mask != 127 { return 7; }
+  return 42;
+}
+fn main() -> i64 {
+  if args_count() > 1 {
+    if arg_eq(1, "--check") { return check(); }
+    if arg_eq(1, "--wayland") { return wayland_mode(); }
+  }
+  return check();
+}

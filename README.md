@@ -374,3 +374,61 @@ blockers: `docs/BACKENDS.md`.
   depth3 + gpu_glx, depth3 check, Wayland full-protocol fake
   compositor, xvfb-run G2 check, X11 windows + clipboard,
   GLX render under Xvfb).
+
+## Depth4 slice (2026-12-20): Wayland clipboard, text-input, fractional scaling
+
+User gate: "Wayland depth". Package version 0.6.0.
+6 new public functions + 2 event constants, trilingual
+1:1:1 (`জানালা_মাপ_হাজারাংশ`/`janala_map_hajarangsho`, …),
+parity asserts in view/bn/banglish tests.
+
+- **Clipboard via `wl_data_device`**: `window_clipboard_set`
+  creates a `wl_data_source`, offers
+  `text/plain;charset=utf-8` + `text/plain`, and calls
+  `set_selection` with the latest input serial (tracked from
+  keyboard/pointer enter+button); `data_source.send` is
+  served from the stored text over the passed fd, `cancelled`
+  clears ownership. `window_clipboard_get` tracks the
+  selection offer + mimes, `receive`s into a pipe, and reads
+  to EOF while dispatching Wayland events (so getting our
+  own selection cannot deadlock). Received fds queue in
+  arrival order (keymap fd closed, send fd written). X11
+  clipboard unchanged. Honest limits: selection only — no
+  drag-and-drop consumption, no primary selection
+  (`zwp_primary_selection_v1` is a separate protocol).
+- **Text-input IME (`zwp_text_input_v3`)**:
+  `window_text_input_enable(win,x,y,w,h)` (enable +
+  content-type + cursor rectangle + commit),
+  `window_text_input_disable`, preedit/commit getters,
+  `window_text_input_state` mask (offered/entered/enabled/
+  preedit/commit). Events `GUI_EV_TEXT_PREEDIT` (9) /
+  `GUI_EV_TEXT_COMMIT` (10); commit replaces preedit, with a
+  last-preedit snapshot so queued-event consumers can read
+  what was composed; feed commit text to `runtime_text`.
+  `delete_surrounding_text` is recorded, not applied to the
+  runtime input yet; surrounding text is not sent. If the
+  compositor offers no text-input manager, enable returns 0
+  and the in-process Avro `Ime` remains the fallback.
+- **Fractional scaling**: `wp_fractional_scale_v1`
+  `preferred_scale` + `wp_viewport.set_destination`;
+  `window_scale_milli` reports 1500 at 150%. The app sizes
+  its canvas in physical pixels (logical × milli/1000);
+  `window_present` sends the logical destination and
+  `damage_buffer`. Without fractional scale, `wl_output`
+  integer scale + `set_buffer_scale` is the fallback;
+  default 1000.
+- **Proof** (`examples/wayland_depth --wayland` against
+  `tests/fake_wayland … depth4`, both exit 42, client mask
+  127): scale_milli=1500, clipboard get 46 bytes
+  (compositor Bangla text) + set 40 bytes read back exact by
+  the compositor through `data_source.send`, text-input
+  preedit বাং (9 bytes) + commit বাংলা (15 bytes), present
+  480x300 physical for logical 320x200 with viewport
+  destination verified compositor-side, presented pixels
+  exact. Honest limit: still no real compositor in this VM —
+  real-desktop Wayland verdict (clipboard/IME/scale on a
+  real session) is the user's.
+- Tests: `sh tests/run.sh` — **52/52 local** (builds incl.
+  wayland_depth, depth4 headless check, fake-compositor
+  depth4 protocol run client+server, plus everything from
+  depth3).
