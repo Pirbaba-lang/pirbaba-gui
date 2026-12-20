@@ -1,0 +1,36 @@
+// Win32 hello: spliced after src/platform/win32.prr, built
+// --target windows. Bounded pump: exits 42 after 20 polls or
+// on close, whichever first (host-stub test injects events).
+static hello_clip: [u8; 128];
+fn main() -> i64 {
+  if window_backend() != 3 { return 1; }
+  if window_open("Hello Pirbaba GUI", 480, 320) != 1 { return 2; }
+  if window_is_open() != 1 { return 3; }
+  let f: i64 = window_fill(4281479732);
+  let r: i64 = window_rect(32, 40, 180, 90, 4294934528);
+  let r2: i64 = window_rect(240, 180, 160, 80, 4278255360);
+  let sp: i64 = window_set_pixel(10, 10, 4294967295);
+  if window_pixel(10, 10) != 4294967295 { return 4; }
+  if window_pixel(40, 50) != 4294934528 { return 5; }
+  if window_present() != 1 { return 6; }
+  if window_clipboard_set("pirbaba-win32-42") != 1 { return 7; }
+  let clen: i64 = window_clipboard_get(hello_clip, 128);
+  if clen != 16 { return 8; }
+  if load8(hello_clip, 0) != 112 { return 9; }
+  let scale: i64 = window_scale_milli();
+  if scale < 500 { return 10; }
+  let mut polls: i64 = 0;
+  let mut running: i64 = 1;
+  while running == 1 {
+    let kind: i64 = window_poll(50);
+    polls = polls + 1;
+    if kind == 2 { running = 0; }
+    if kind == 1 {
+      let p: i64 = window_present();
+    }
+    if polls >= 20 { running = 0; }
+  }
+  let c: i64 = window_close();
+  if window_is_open() != 0 { return 11; }
+  return 42;
+}

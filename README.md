@@ -550,3 +550,62 @@ and `examples/shaped_view` (new).
 - Tests: `sh tests/run.sh` — **56/56 local** (shaped_view
   build + check and extended shaping corpus added, plus
   everything from depth5).
+
+## Depth7 slice (2026-12-20): Windows + macOS backends
+
+User gate: "GUI Windows macOS backend". Package version
+0.9.0. Separate subset modules `src/platform/win32.prr` and
+`src/platform/cocoa.prr` (the Linux `src/lib.prr` cannot
+compile for PE/Mach-O, and the subset has no `mod`, so each
+module is spliced in front of the app: `cat
+src/platform/win32.prr examples/win32_hello/main.prr >
+app.prr && pirbaba build --target windows app.prr app.exe`).
+Same singleton API both platforms, 17 public functions
+trilingual 1:1:1, parity programs
+`tests/platform_parity_{win32,cocoa}.prr`.
+
+- **Win32**: `RegisterClassExW` + wndproc (close/destroy/
+  size/paint, mouse L/R/M, wheel, VK key + `WM_CHAR`),
+  `CreateWindowExW` (UTF-8 title converted wide),
+  `AdjustWindowRectEx` client sizing, present
+  `SetDIBitsToDevice` top-down 32bpp (12 params;
+  `StretchDIBits` is 13, over the subset extern cap),
+  `PeekMessageW` pump → event ring, `CF_UNICODETEXT`
+  clipboard, `GetDpiForWindow` scale (static import: exe
+  floor Windows 10 1607+), framebuffer `VirtualAlloc`.
+- **Cocoa**: `NSApplication`, `NSWindow` created through
+  `NSInvocation` `initWithContentRect:…` — the subset has
+  no f64/struct-by-value, so `NSInvocation`
+  `setArgument:`/`getReturnValue:` bridges every
+  struct/double crossing (content rect, `frame`,
+  `locationInWindow`, `backingScaleFactor`, `deltaY`,
+  `setContentsScale:`) with IEEE754 conversion in i64 math.
+  Present is `CALayer` contents `CGImage` over the
+  framebuffer; `nextEventMatchingMask:` poll, mouse/key/
+  char/wheel translation, resize via content-view `frame`
+  polling, close via `isVisible` (no delegate subclass;
+  cannot veto), `NSPasteboard` clipboard.
+- **Proof**: host-stub execution in
+  `tests/platform_verify.py` — PE imports exactly
+  kernel32/user32/gdi32, recording Win32 stub dispatches
+  synchronous `WM_CREATE`/`WM_PAINT`/`WM_DESTROY` through
+  the real wndproc thunk, injected move/down/up/key/char/
+  wheel/close asserted field-by-field, present pixels and
+  clipboard exact, DPI 144 → scale 1500. Mach-O binds
+  AppKit/Foundation/CoreGraphics/libobjc/libSystem,
+  `objc_msgSend` selector interpreter reads back the
+  `NSInvocation` content rect `(0,0,480,320)` and
+  `contentsScale` 2.0, scripted NSEvents + resize 640×400
+  + close asserted in order. **Not real Windows/macOS
+  runs** — loader/user32/AppKit/Retina/signing verdicts
+  remain owed on real machines.
+- **Compiler problems found** (detail `docs/BACKENDS.md`):
+  subset `call_ptr` on x86 targets delivers the fn pointer
+  as argument 1 (off-by-one in `be_extern_call`; minimal
+  repro exits 7 not 42 on both targets) — worked around
+  with direct 6-arg `objc_msgSend` extern and static DPI
+  import; and a 64-function cap per subset program, which
+  is why the API has one `window_event(field)` getter.
+- Tests: `sh tests/run.sh` — **64/64 local** (win32/cocoa
+  build + host-stub + parity added, plus everything from
+  depth6).

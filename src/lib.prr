@@ -6086,14 +6086,14 @@ fn backend_name(backend: i64, out: &mut String) -> i64 {
   let mut name: &str = "headless";
   if backend == GUI_BACKEND_X11 { name = "x11"; }
   if backend == GUI_BACKEND_WAYLAND { name = "wayland"; }
-  if backend == GUI_BACKEND_WINDOWS { name = "windows (reserved, not implemented)"; }
-  if backend == GUI_BACKEND_MACOS { name = "macos (reserved, not implemented)"; }
+  if backend == GUI_BACKEND_WINDOWS { name = "windows (win32 subset module, host-stub proven)"; }
+  if backend == GUI_BACKEND_MACOS { name = "macos (cocoa subset module, host-stub proven)"; }
   let p: bool = string_push_str(out, name);
   return string_len(out);
 }
 fn gui_platform(out: &mut String) -> i64 {
   let p: bool = string_push_str(out,
-    "linux (x11+wayland windows; windows/macos reserved: compiler target subset has no user32/Cocoa imports yet)");
+    "linux (x11+wayland windows; windows/macos are separate subset modules src/platform/, host-stub proven, real-OS run unverified)");
   return string_len(out);
 }
 fn gui_wl_next_id(rec: i64) -> i64 {
@@ -7443,8 +7443,9 @@ fn window_text_input_state(win: &Window) -> i64 {
   return mask;
 }
 // ---- window dispatch: Wayland preferred, X11 fallback ----
-// Windows/macOS are reserved backends only (docs/BACKENDS.md):
-// window_open never claims them on this Linux build.
+// Windows/macOS backends are separate subset modules
+// (src/platform/win32.prr, src/platform/cocoa.prr, depth7);
+// this Linux build's window_open never claims them.
 fn window_open(title: &str, w: i64, h: i64) -> Window {
   if wayland_available() == 1 {
     let win: Window = gui_wayland_window_open(title, w, h);
