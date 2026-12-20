@@ -1,7 +1,35 @@
 use std;
-// Fake Wayland compositor for the registry-probe test: binds a
-// unix socket at argv[1], accepts one client, answers
-// get_registry with four globals + sync callback done.
+// Fake Wayland compositor fixture.
+// Probe mode: registry globals + sync done, client disconnects
+//   -> exit 42.
+// Full mode: bind compositor/shm/xdg_wm_base/seat, surface +
+//   xdg toplevel configure, wl_shm pool fd via SCM_RIGHTS,
+//   buffer attach/commit, verify presented pixels in the shm
+//   mapping, inject pointer/button/axis/key/close events,
+//   client disconnects -> exit 42 only if pixels+ack+title ok.
+static mut F_REGISTRY: i64 = 0;
+static mut F_COMP: i64 = 0;
+static mut F_SHM: i64 = 0;
+static mut F_XDG: i64 = 0;
+static mut F_SEAT: i64 = 0;
+static mut F_SURFACE: i64 = 0;
+static mut F_XSURF: i64 = 0;
+static mut F_TOP: i64 = 0;
+static mut F_POINTER: i64 = 0;
+static mut F_KEYBOARD: i64 = 0;
+static mut F_POOL: i64 = 0;
+static mut F_POOL_FD: i64 = 0 - 1;
+static mut F_POOL_SIZE: i64 = 0;
+static mut F_PENDING_FD: i64 = 0 - 1;
+static mut F_BUFFER: i64 = 0;
+static mut F_BUF_W: i64 = 0;
+static mut F_BUF_H: i64 = 0;
+static mut F_ATTACHED: i64 = 0;
+static mut F_CALLBACK: i64 = 0;
+static mut F_ACK: i64 = 0;
+static mut F_TITLE: i64 = 0;
+static mut F_PIXELS_OK: i64 = 0;
+static mut F_SENT_EVENTS: i64 = 0;
 fn put32(buf: i64, off: i64, v: i64) -> i64 {
   unsafe {
     store8(buf, off, v % 256);
@@ -18,13 +46,49 @@ fn put16(buf: i64, off: i64, v: i64) -> i64 {
   }
   return off + 2;
 }
-fn send_global(fd: i64, name: i64, iface: &str, version: i64) -> i64 {
+fn get32(buf: i64, off: i64) -> i64 {
+  unsafe {
+    return load8(buf, off) + load8(buf, off + 1) * 256
+      + load8(buf, off + 2) * 65536 + load8(buf, off + 3) * 16777216;
+  }
+}
+fn get16(buf: i64, off: i64) -> i64 {
+  unsafe { return load8(buf, off) + load8(buf, off + 1) * 256; }
+}
+fn write_all(fd: i64, buf: i64, n: i64) -> i64 {
+  let mut done: i64 = 0;
+  while done < n {
+    let mut w: i64 = 0;
+    unsafe { w = syscall(1, fd, buf + done, n - done); }
+    if w <= 0 { return done; }
+    done = done + w;
+  }
+  return done;
+}
+fn send_msg(fd: i64, obj: i64, opcode: i64, args: i64, nargs: i64) -> i64 {
+  let size: i64 = 8 + nargs * 4;
+  let buf: i64 = std_alloc(size + 16);
+  let mut o: i64 = 0;
+  o = put32(buf, o, obj);
+  o = put16(buf, o, opcode);
+  o = put16(buf, o, size);
+  let mut i: i64 = 0;
+  while i < nargs {
+    unsafe { o = put32(buf, o, load64(args, i)); }
+    i = i + 1;
+  }
+  let wr: i64 = write_all(fd, buf, size);
+  let fr: i64 = std_free(buf);
+  return wr;
+}
+fn send_global(fd: i64, registry: i64, name: i64, iface: &str,
+    version: i64) -> i64 {
   let slen: i64 = iface.len() + 1;
   let padded: i64 = ((slen + 3) / 4) * 4;
   let size: i64 = 8 + 4 + 4 + padded + 4;
   let buf: i64 = std_alloc(size + 64);
   let mut o: i64 = 0;
-  o = put32(buf, o, 2);
+  o = put32(buf, o, registry);
   o = put16(buf, o, 0);
   o = put16(buf, o, size);
   o = put32(buf, o, name);
@@ -40,15 +104,191 @@ fn send_global(fd: i64, name: i64, iface: &str, version: i64) -> i64 {
     o = o + 1;
   }
   o = put32(buf, o, version);
-  let mut done: i64 = 0;
-  while done < o {
-    let mut w: i64 = 0;
-    unsafe { w = syscall(1, fd, buf + done, o - done); }
-    if w <= 0 { return done; }
-    done = done + w;
-  }
+  let wr: i64 = write_all(fd, buf, o);
   let fr: i64 = std_free(buf);
-  return done;
+  return wr;
+}
+fn word_eq(buf: i64, off: i64, len: i64, word: &str) -> i64 {
+  if len != word.len() { return 0; }
+  let mut i: i64 = 0;
+  while i < len {
+    let mut a: i64 = 0;
+    let mut b: i64 = 0;
+    unsafe { a = load8(buf, off + i); b = load8(str_ptr(word), i); }
+    if a != b { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+fn check_pixels() -> i64 {
+  unsafe {
+    if F_POOL_FD < 0 { return 0; }
+    let mut ptr: i64 = 0;
+    ptr = syscall6(9, 0, F_POOL_SIZE, 1, 1, F_POOL_FD, 0);
+    if ptr < 0 { if ptr > 0 - 4096 { return 0; } }
+    let p00: i64 = get32(ptr, 0);
+    let p_rect: i64 = get32(ptr, (70 * F_BUF_W + 80) * 4);
+    let p_last: i64 = get32(ptr, ((F_BUF_H - 1) * F_BUF_W + F_BUF_W - 1) * 4);
+    print("fake wl pixels ");
+    print_i64(p00);
+    print(" ");
+    print_i64(p_rect);
+    print(" ");
+    println_i64(p_last);
+    let mut mun: i64 = syscall(11, ptr, F_POOL_SIZE, 0);
+    // ARGB8888 little-endian words: FF102030, FFFF8000, FF102030
+    if p00 != 4279246896 { return 0; }
+    if p_rect != 4294934528 { return 0; }
+    if p_last != 4279246896 { return 0; }
+    return 1;
+  }
+}
+fn inject_events(fd: i64) -> i64 {
+  let args: i64 = std_alloc(64);
+  unsafe {
+    // pointer enter serial=1 surface x=100.0 y=50.0 (fixed 24.8)
+    store64(args, 0, 1);
+    store64(args, 1, F_SURFACE);
+    store64(args, 2, 25600);
+    store64(args, 3, 12800);
+    let m1: i64 = send_msg(fd, F_POINTER, 0, args, 4);
+    // pointer motion time x y
+    store64(args, 0, 1000);
+    store64(args, 1, 25600);
+    store64(args, 2, 12800);
+    let m2: i64 = send_msg(fd, F_POINTER, 2, args, 3);
+    // pointer button serial time 272(BTN_LEFT) pressed
+    store64(args, 0, 2);
+    store64(args, 1, 1001);
+    store64(args, 2, 272);
+    store64(args, 3, 1);
+    let m3: i64 = send_msg(fd, F_POINTER, 3, args, 4);
+    // pointer axis time axis=0 value=-10.0 fixed
+    store64(args, 0, 1002);
+    store64(args, 1, 0);
+    store64(args, 2, 4294964736);
+    let m4: i64 = send_msg(fd, F_POINTER, 4, args, 3);
+    // keyboard key serial time 30(evdev A) pressed
+    store64(args, 0, 3);
+    store64(args, 1, 1003);
+    store64(args, 2, 30);
+    store64(args, 3, 1);
+    let m5: i64 = send_msg(fd, F_KEYBOARD, 3, args, 4);
+    // xdg_toplevel close
+    let m6: i64 = send_msg(fd, F_TOP, 1, args, 0);
+  }
+  let fr: i64 = std_free(args);
+  return 1;
+}
+fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
+  let obj: i64 = get32(buf, pos);
+  let opcode: i64 = get16(buf, pos + 4);
+  unsafe {
+    if obj == 1 {
+      if opcode == 1 {
+        F_REGISTRY = get32(buf, pos + 8);
+        let g1: i64 = send_global(fd, F_REGISTRY, 1, "wl_compositor", 5);
+        let g2: i64 = send_global(fd, F_REGISTRY, 2, "wl_shm", 1);
+        let g3: i64 = send_global(fd, F_REGISTRY, 3, "xdg_wm_base", 2);
+        let g4: i64 = send_global(fd, F_REGISTRY, 4, "wl_seat", 7);
+      }
+      if opcode == 0 {
+        let args: i64 = std_alloc(16);
+        store64(args, 0, 42);
+        let m: i64 = send_msg(fd, get32(buf, pos + 8), 0, args, 1);
+        let fr: i64 = std_free(args);
+      }
+      return 1;
+    }
+    if obj == F_REGISTRY {
+      if opcode == 0 {
+        let slen: i64 = get32(buf, pos + 12);
+        let padded: i64 = ((slen + 3) / 4) * 4;
+        let new_id: i64 = get32(buf, pos + 16 + padded + 4);
+        if word_eq(buf, pos + 16, slen - 1, "wl_compositor") == 1 { F_COMP = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "wl_shm") == 1 { F_SHM = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "xdg_wm_base") == 1 { F_XDG = new_id; }
+        if word_eq(buf, pos + 16, slen - 1, "wl_seat") == 1 { F_SEAT = new_id; }
+      }
+      return 1;
+    }
+    if obj == F_COMP {
+      if opcode == 0 { F_SURFACE = get32(buf, pos + 8); }
+      return 1;
+    }
+    if obj == F_XDG {
+      if opcode == 2 {
+        F_XSURF = get32(buf, pos + 8);
+      }
+      return 1;
+    }
+    if obj == F_XSURF {
+      if opcode == 1 {
+        F_TOP = get32(buf, pos + 8);
+        let args: i64 = std_alloc(64);
+        store64(args, 0, 320);
+        store64(args, 1, 200);
+        store64(args, 2, 0);
+        let m1: i64 = send_msg(fd, F_TOP, 0, args, 3);
+        store64(args, 0, 77);
+        let m2: i64 = send_msg(fd, F_XSURF, 0, args, 1);
+        let fr: i64 = std_free(args);
+      }
+      if opcode == 4 { F_ACK = 1; }
+      return 1;
+    }
+    if obj == F_TOP {
+      if opcode == 2 { F_TITLE = 1; }
+      return 1;
+    }
+    if obj == F_SEAT {
+      if opcode == 0 { F_POINTER = get32(buf, pos + 8); }
+      if opcode == 1 { F_KEYBOARD = get32(buf, pos + 8); }
+      return 1;
+    }
+    if obj == F_SHM {
+      if opcode == 0 {
+        F_POOL = get32(buf, pos + 8);
+        F_POOL_SIZE = get32(buf, pos + 12);
+        F_POOL_FD = F_PENDING_FD;
+        F_PENDING_FD = 0 - 1;
+        print("fake wl pool fd=");
+        print_i64(F_POOL_FD);
+        print(" size=");
+        println_i64(F_POOL_SIZE);
+      }
+      return 1;
+    }
+    if obj == F_POOL {
+      if opcode == 0 {
+        F_BUFFER = get32(buf, pos + 8);
+        F_BUF_W = get32(buf, pos + 16);
+        F_BUF_H = get32(buf, pos + 20);
+      }
+      return 1;
+    }
+    if obj == F_SURFACE {
+      if opcode == 1 { F_ATTACHED = get32(buf, pos + 8); }
+      if opcode == 3 { F_CALLBACK = get32(buf, pos + 8); }
+      if opcode == 6 {
+        if F_ATTACHED != 0 {
+          if F_SENT_EVENTS == 0 {
+            F_PIXELS_OK = check_pixels();
+            if F_CALLBACK != 0 {
+              let args: i64 = std_alloc(16);
+              store64(args, 0, 1004);
+              let m: i64 = send_msg(fd, F_CALLBACK, 0, args, 1);
+              let fr: i64 = std_free(args);
+            }
+            let inj: i64 = inject_events(fd);
+            F_SENT_EVENTS = 1;
+          }
+        }
+      }
+      return 1;
+    }
+  }
+  return 1;
 }
 fn main() -> i64 {
   let mut path: String = string_new();
@@ -79,29 +319,96 @@ fn main() -> i64 {
   let mut client: i64 = 0;
   unsafe { client = syscall(43, fd, 0, 0); }
   if client < 0 { return 6; }
-  let req: i64 = std_alloc(256);
+  let buf: i64 = std_alloc(65536);
   let mut have: i64 = 0;
-  while have < 24 {
-    let mut rn: i64 = 0;
-    unsafe { rn = syscall(0, client, req + have, 256 - have); }
-    if rn <= 0 { return 7; }
-    have = have + rn;
+  let mut alive: i64 = 1;
+  let mut rounds: i64 = 0;
+  while alive == 1 {
+    rounds = rounds + 1;
+    if rounds > 200 { alive = 0; }
+    let pfd: i64 = std_alloc(16);
+    let mut po: i64 = 0;
+    po = put32(pfd, po, client);
+    po = put16(pfd, po, 1);
+    po = put16(pfd, po, 0);
+    let mut pr: i64 = 0;
+    unsafe { pr = syscall(7, pfd, 1, 500); }
+    let fpfd: i64 = std_free(pfd);
+    if pr > 0 {
+      // recvmsg to capture SCM_RIGHTS fd (shm pool)
+      let iov: i64 = std_alloc(16);
+      unsafe {
+        store64(iov, 0, buf + have);
+        store64(iov, 1, 65536 - have);
+      }
+      let control: i64 = std_alloc(128);
+      let msg: i64 = std_alloc(64);
+      let mut mi: i64 = 0;
+      while mi < 8 {
+        unsafe { store64(msg, mi, 0); }
+        mi = mi + 1;
+      }
+      unsafe {
+        store64(msg, 2, iov);
+        store64(msg, 3, 1);
+        store64(msg, 4, control);
+        store64(msg, 5, 128);
+      }
+      let mut rn: i64 = 0;
+      unsafe { rn = syscall6(47, client, msg, 0, 0, 0, 0); }
+      unsafe {
+        let clen: i64 = load64(msg, 5);
+        if clen >= 20 {
+          if get32(control, 12) == 1 {
+            F_PENDING_FD = get32(control, 16);
+          }
+        }
+      }
+      let fc: i64 = std_free(control);
+      let fi: i64 = std_free(iov);
+      let fm: i64 = std_free(msg);
+      if rn <= 0 { alive = 0; }
+      else {
+        have = have + rn;
+        let mut pos: i64 = 0;
+        let mut parsing: i64 = 1;
+        while parsing == 1 {
+          if pos + 8 > have { parsing = 0; }
+          else {
+            let size: i64 = get16(buf, pos + 6);
+            if size < 8 { parsing = 0; pos = have; }
+            else if pos + size > have { parsing = 0; }
+            else {
+              let d: i64 = dispatch(client, buf, pos, size);
+              pos = pos + size;
+            }
+          }
+        }
+        let left: i64 = have - pos;
+        let mut j: i64 = 0;
+        while j < left {
+          unsafe { store8(buf, j, load8(buf, pos + j)); }
+          j = j + 1;
+        }
+        have = left;
+      }
+    }
   }
-  let g1: i64 = send_global(client, 1, "wl_compositor", 5);
-  let g2: i64 = send_global(client, 2, "wl_shm", 1);
-  let g3: i64 = send_global(client, 3, "xdg_wm_base", 2);
-  let g4: i64 = send_global(client, 4, "wl_seat", 7);
-  let buf: i64 = std_alloc(64);
-  let mut q: i64 = 0;
-  q = put32(buf, q, 3);
-  q = put16(buf, q, 0);
-  q = put16(buf, q, 12);
-  q = put32(buf, q, 42);
-  let mut w: i64 = 0;
-  unsafe { w = syscall(1, client, buf, q); }
   let mut cl: i64 = 0;
   unsafe { cl = syscall(3, client, 0, 0); }
   let mut cl2: i64 = 0;
   unsafe { cl2 = syscall(3, fd, 0, 0); }
-  return 42;
+  unsafe {
+    if F_SURFACE == 0 { return 42; }
+    print("fake wl ack=");
+    print_i64(F_ACK);
+    print(" title=");
+    print_i64(F_TITLE);
+    print(" pixels=");
+    println_i64(F_PIXELS_OK);
+    if F_PIXELS_OK != 1 { return 50; }
+    if F_ACK != 1 { return 51; }
+    if F_TITLE != 1 { return 52; }
+    return 42;
+  }
 }

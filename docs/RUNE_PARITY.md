@@ -63,9 +63,9 @@ then rebuilds the view. State ownership is the same as Rune's.
 | Headless PNG snap (`--snap`) | `canvas_save_png[_string]`, `rune_switch/depth --snap path` | done (stored-DEFLATE PNG, uncompressed) |
 | Element tree dump (`--tree`) | `view_tree[_save]`, `a11y_tree`, `rune_switch/depth --tree/--a11y` | done |
 | Scripted input (`--script`) | `runtime_script[_string]`: `click/move/key/wait/wheel/type/focus/drag/copy/paste`, `;` or newline separated | done (subset) |
-| GPU renderer, shaders, effects | software canvas + raw X11 PutImage; `gpu_probe/gpu_available/gpu_renderer` capability probe (DRI nodes, libvulkan/libEGL/libGL, ICD dir) | not copied; CPU only, probe only |
-| Text shaping (Parley), font discovery | cluster segmentation, preposed ি/ে/ৈ reorder, ো/ৌ split, cluster advance, word wrap (`el_text_wrap`) on embedded 16x16 bitmap; bidi subset (`text_direction/bidi_runs/bidi_visual`, RTL visual-order paint); font discovery + sfnt probe (`font_discover/find/probe_file/units_per_em/has_codepoint`) | partial: no conjunct ligature glyphs (overlay), no Arabic joining/glyphs, discovery/probe only (no TTF rasterizer/fontconfig), not HarfBuzz |
-| macOS/Windows/Linux/iOS/Android/web hosts | Linux X11 window (+ headless); Wayland registry probe (`wayland_probe/globals`, fake-compositor tested) | partial: no Wayland surface/window/input yet |
+| GPU renderer, shaders, effects | software canvas + X11 PutImage / Wayland shm present; `gpu_batch_*` interleaved float vertex batch in lib + `examples/gpu_glx` GLX consumer (batch quad pixel-verified, Mesa llvmpipe here) | partial: no shaders/effects/Vulkan, hardware GPU verdict user's |
+| Text shaping (Parley), font discovery | cluster segmentation, preposed ি/ে/ৈ reorder, ো/ৌ split, cluster advance, word wrap (`el_text_wrap`) on embedded 16x16 bitmap; bidi subset (`text_direction/bidi_runs/bidi_visual`, RTL visual-order paint); font discovery + sfnt probe (`font_discover/find/probe_file/units_per_em/has_codepoint`) | partial: no conjunct ligature glyphs (overlay), no Arabic joining/glyphs, TTF glyf rasterizer (`ttf_load/draw_text/glyph_coverage`, AA, composite glyphs) for direct text; no GSUB/HarfBuzz, no fontconfig |
+| macOS/Windows/Linux/iOS/Android/web hosts | Linux X11 + Wayland (xdg-shell/shm) windows, headless; Windows/macOS reserved constants + `docs/BACKENDS.md` blockers | partial: Wayland fake-compositor proven only, no Win/mac backend |
 | Component kit (`rune-kit`), headless ARIA primitives | checkbox/slider/progress/input/card/badge/divider/spacer/tabs + label/button/switch/chart + menu/menu-item/dialog/table/cell, roles/labels/expanded/modal in a11y tree | partial: no tree component, equal-column table only |
 | Scroll, virtual lists, text editing/IME, clipboard, drag | `view_scroll` (wheel/keys/clip/scrollbar/retained), virtual list helpers, declarative input + IME composition (Bangla phonetic subset), clipboard store + X11 CLIPBOARD selection (inter-process proven), drag/drop with ghost + script `drag/copy/paste` | partial: Ctrl+C/V not modifier-wired, no OS IME protocol |
 | Hot reload, CLI, bundling | none | not copied |
@@ -105,10 +105,11 @@ selection under Xvfb when available. 40/40 on 2026-12-20.
   strong-run UAX #9 subset: no embeddings/overrides, no
   Arabic joining/shaping, no Arabic/Hebrew glyphs in the
   bitmap font.
-- Font support is discovery + sfnt probe only; rendering is
-  still the embedded bitmap font (no TTF rasterizer).
-- GPU and Wayland are probes only: CPU software rendering,
-  X11 is the only real window backend.
+- TTF rasterizer has no hinting/GSUB/kerning; bitmap font
+  remains the default text path.
+- GPU batch + GLX example run on Mesa llvmpipe here
+  (software GL); Wayland is fake-compositor proven, real
+  desktop verdict pending. Windows/macOS reserved only.
 - Clipboard Ctrl+C/Ctrl+V are not modifier-wired yet.
 - IME is a phonetic subset with no candidate window or OS IME
   protocol; a11y is a headless tree, no OS accessibility bus.

@@ -202,5 +202,32 @@ kaj mul() -> songkhya {
   jodi d21 <= 0 { ferot 44; }
   jodi gpu_jachai() < 0 { ferot 45; }
   jodi pechhoner_bebostha() > 2 { ferot 46; }
+  // depth3: ttf/gpu guchchho/pechhon
+  dhoro bodlano mukh: ttf_mukh = ttf_kholo("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+  jodi ttf_ekok_map(&mukh) != 2048 { ferot 50; }
+  jodi ttf_chinho_krom(&mukh, 65) == 0 { ferot 51; }
+  jodi ttf_chinho_egono(&mukh, 65, 48) < 20 { ferot 52; }
+  jodi ttf_lekha_chaora(&mukh, 48, "Ag") <= 0 { ferot 53; }
+  jodi ttf_chinho_dhaka(&mukh, 65, 48) < 100 { ferot 54; }
+  dhoro bodlano tk: kyanbhas = kyanbhas_notun(200, 100);
+  dhoro bhor: songkhya = kyanbhas_bhorao(&tk, rong_rgb(0, 0, 0));
+  dhoro jyamiti: ayotokhetro = ayotokhetro { x: 10, y: 60, w: 48, h: 0 };
+  jodi ttf_lekha_anko(&tk, &mukh, &jyamiti, "Ag", rong_rgb(255, 255, 255)) <= 0 { ferot 55; }
+  dhoro mu: songkhya = ttf_mukto(&bodlano mukh);
+  dhoro bodlano guchchho: gpu_guchchho = gpu_guchchho_notun(4);
+  dhoro chok: songkhya = gpu_guchchho_charkon(&guchchho, 10, 20, 100, 50, rong_rgb(255, 128, 0));
+  jodi gpu_guchchho_charkon_songkhya(&guchchho) != 1 { ferot 56; }
+  jodi gpu_guchchho_bindu_songkhya(&guchchho) != 6 { ferot 57; }
+  jodi gpu_guchchho_bait_doirgho(&guchchho) != 144 { ferot 58; }
+  jodi gpu_guchchho_tottho_thikana(&guchchho) == 0 { ferot 59; }
+  jodi gpu_guchchho_bindu_man(&guchchho, 0, 0) != 10000 { ferot 60; }
+  dhoro kha: songkhya = gpu_guchchho_khali(&guchchho);
+  dhoro gu: songkhya = gpu_guchchho_mukto(&bodlano guchchho);
+  dhoro bodlano ponam: nijlekha = nijlekha_notun();
+  dhoro posh: songkhya = nijlekha_shuru(&bodlano ponam);
+  jodi pechhoner_nam(pechhon_wayland, &bodlano ponam) != 7 { ferot 61; }
+  dhoro bodlano bonam: nijlekha = nijlekha_notun();
+  dhoro bosh: songkhya = nijlekha_shuru(&bodlano bonam);
+  jodi bebosthar_nam(&bodlano bonam) <= 0 { ferot 62; }
   ferot 42;
 }

@@ -1,0 +1,431 @@
+use std;
+use gui;
+// GPU proof slice: real OpenGL through GLX, declared with
+// extern "C" FFI and linked via the manifest `link` line
+// (-l:libGL.so.1 -lX11, see pirbaba.toml). No C source, no
+// bindgen: the declarations below are the whole binding.
+//
+// Renders into a 256x256 GLX pbuffer context (a real GLX
+// drawable; works headless under Xvfb, where Mesa llvmpipe
+// provides software GL) with an FBO colour texture attached:
+// black clear, red quad, green quad, yellow triangle,
+// immediate mode. Then glGetTexImage readback checks exact
+// RGBA bytes at four sample points and prints the
+// GL_VENDOR / GL_RENDERER / GL_VERSION strings.
+//
+// Why not glReadPixels? It takes 7 parameters and Pirbaba
+// FFI caps extern "C" imports at 6 argument words (LANGUAGE
+// section 8d), so declaring it is a compile error:
+//   extern "C" { fn glReadPixels(x: i32, y: i32, w: i32,
+//     h: i32, f: u32, t: u32, p: *mut u8) -> i64; }
+//   -> FFI error at the 7th parameter.
+// glGetTexImage (5 params) verifies the same exact colours.
+// If literal glReadPixels is ever required, the options are
+// a compiler change (7th SysV stack arg) or a tiny C shim
+// object on the manifest link line.
+//
+// Second FFI quirk found here: glXCreateNewContext returns
+// NULL from a Pirbaba binary (X BadValue, value 0x0, GLX
+// minor opcode 24) with the same arguments that succeed
+// from an equivalent C program, direct or indirect, any
+// FBConfig index, before or after pbuffer creation. The
+// old-style glXGetVisualFromFBConfig + glXCreateContext
+// path works, so that is what this example uses. Root
+// cause not yet identified (argument registers verified
+// correct against a C probe with the same signature).
+//
+// Buffers come from mmap, not std_alloc: std_alloc is a
+// brk allocator and this binary also links libc, whose
+// malloc owns the program break. Keeping the two apart
+// removes a whole class of heap-corruption risk. For the
+// same reason number printing below avoids print_i64
+// (which std_allocs) and the gui touch is theme_dark()
+// only (canvas_new allocates).
+//
+// Exit codes: 42 = all checks pass; 2 = no X display;
+// 3 = no GLX FBConfig; 4 = pbuffer creation failed;
+// 5 = context creation failed; 6 = glXMakeCurrent failed;
+// 7 = glGetError nonzero; 8 = pixel mismatch;
+// 9 = glGetString returned NULL; 10 = FBO incomplete.
+//
+// Build (from this directory):
+//   PIRBABA_HOME=~/workspace/pirba ~/workspace/pirba/pirbaba fetch
+//   PIRBABA_HOME=~/workspace/pirba ~/workspace/pirba/pirbaba build
+// Run: xvfb-run -a ./gpu_glx   (or any X display)
+
+extern "C" {
+  fn XOpenDisplay(name: *const u8) -> i64;
+  fn XDefaultScreen(dpy: i64) -> i32;
+  fn XCloseDisplay(dpy: i64) -> i32;
+  fn XFree(ptr: i64) -> i32;
+  fn glXChooseFBConfig(dpy: i64, screen: i32, attribs: *mut i32, n: *mut i32) -> i64;
+  fn glXCreatePbuffer(dpy: i64, config: i64, attribs: *mut i32) -> i64;
+  fn glXGetVisualFromFBConfig(dpy: i64, config: i64) -> i64;
+  fn glXCreateContext(dpy: i64, vis: i64, share: i64, direct: i32) -> i64;
+  fn glXMakeCurrent(dpy: i64, drawable: i64, ctx: i64) -> i32;
+  fn glXDestroyContext(dpy: i64, ctx: i64) -> i64;
+  fn glXDestroyPbuffer(dpy: i64, pbuffer: i64) -> i64;
+  fn glViewport(x: i32, y: i32, w: i32, h: i32) -> i64;
+  fn glMatrixMode(mode: u32) -> i64;
+  fn glLoadIdentity() -> i64;
+  fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) -> i64;
+  fn glClearColor(r: f32, g: f32, b: f32, a: f32) -> i64;
+  fn glClear(mask: u32) -> i64;
+  fn glBegin(mode: u32) -> i64;
+  fn glColor3ub(r: u8, g: u8, b: u8) -> i64;
+  fn glVertex2i(x: i32, y: i32) -> i64;
+  fn glEnd() -> i64;
+  fn glFinish() -> i64;
+  fn glGenTextures(n: i32, textures: *mut u32) -> i64;
+  fn glBindTexture(target: u32, texture: u32) -> i64;
+  fn glTexParameteri(target: u32, pname: u32, param: i32) -> i64;
+  fn glTexStorage2D(target: u32, levels: i32, internalformat: u32, w: i32, h: i32) -> i64;
+  fn glGenFramebuffers(n: i32, framebuffers: *mut u32) -> i64;
+  fn glBindFramebuffer(target: u32, framebuffer: u32) -> i64;
+  fn glFramebufferTexture2D(target: u32, attachment: u32, textarget: u32, texture: u32, level: i32) -> i64;
+  fn glCheckFramebufferStatus(target: u32) -> u32;
+  fn glGetTexImage(target: u32, level: i32, format: u32, ty: u32, pixels: *mut u8) -> i64;
+  fn glGetString(name: u32) -> i64;
+  fn glEnableClientState(cap: u32) -> i64;
+  fn glDisableClientState(cap: u32) -> i64;
+  fn glVertexPointer(size: i32, ty: u32, stride: i32, ptr: i64) -> i64;
+  fn glColorPointer(size: i32, ty: u32, stride: i32, ptr: i64) -> i64;
+  fn glDrawArrays(mode: u32, first: i32, count: i32) -> i64;
+  fn glGetError() -> u32;
+}
+
+// mmap a zeroed RW buffer (see header: no std_alloc here).
+// Returns the address, or a negative errno on failure.
+fn xalloc(bytes: i64) -> i64 {
+  unsafe { return syscall6(9, 0, bytes, 3, 34, 0 - 1, 0); }
+}
+
+// Print a non-negative integer without allocating.
+fn print_num(n: i64) -> i64 {
+  if n >= 10 { let hi: i64 = print_num(n / 10); }
+  let d: i64 = n % 10;
+  if d == 0 { return print("0"); }
+  if d == 1 { return print("1"); }
+  if d == 2 { return print("2"); }
+  if d == 3 { return print("3"); }
+  if d == 4 { return print("4"); }
+  if d == 5 { return print("5"); }
+  if d == 6 { return print("6"); }
+  if d == 7 { return print("7"); }
+  if d == 8 { return print("8"); }
+  return print("9");
+}
+fn println_num(n: i64) -> i64 {
+  let a: i64 = print_num(n);
+  return print("\n");
+}
+
+// Write one little-endian i32 into a raw buffer at slot i.
+// (Builtins have load8/store8 and word-indexed load64/store64,
+// no store32, so compose the 4 bytes.)
+fn put_i32(buf: i64, i: i64, v: i64) -> i64 {
+  unsafe {
+    let a: i64 = store8(buf, i * 4, v % 256);
+    let b: i64 = store8(buf, i * 4 + 1, (v / 256) % 256);
+    let c: i64 = store8(buf, i * 4 + 2, (v / 65536) % 256);
+    let d: i64 = store8(buf, i * 4 + 3, (v / 16777216) % 256);
+  }
+  return 0;
+}
+
+// Print a NUL-terminated C string (glGetString result).
+fn print_cstr(label: &str, ptr: i64) -> i64 {
+  let a: i64 = print(label);
+  if ptr == 0 {
+    let b: i64 = println("(null)");
+    return 0;
+  }
+  let mut n: i64 = 0;
+  unsafe {
+    while load8(ptr, n) != 0 {
+      n = n + 1;
+      if n > 4096 { n = 4096; }
+    }
+    let w: i64 = syscall(1, 1, ptr, n);
+  }
+  let c: i64 = print("\n");
+  return n;
+}
+
+// Compare one RGBA pixel in the 256x256 readback buffer
+// (row 0 = bottom, GL convention) against exact bytes.
+// Returns 1 on match, 0 on mismatch.
+// want is packed 0xRRGGBB (internal fns also cap at 6
+// argument words, and &str counts as 2).
+fn check_pixel(buf: i64, x: i64, y: i64, want: i64, name: &str) -> i64 {
+  let r: i64 = want / 65536;
+  let g: i64 = (want / 256) % 256;
+  let b: i64 = want % 256;
+  let off: i64 = (y * 256 + x) * 4;
+  let mut pr: i64 = 0;
+  let mut pg: i64 = 0;
+  let mut pb: i64 = 0;
+  let mut pa: i64 = 0;
+  unsafe {
+    pr = load8(buf, off);
+    pg = load8(buf, off + 1);
+    pb = load8(buf, off + 2);
+    pa = load8(buf, off + 3);
+  }
+  let a: i64 = print("pixel ");
+  let a2: i64 = print(name);
+  let a3: i64 = print(" at (");
+  let a4: i64 = print_num(x);
+  let a5: i64 = print(",");
+  let a6: i64 = print_num(y);
+  let a7: i64 = print(") = ");
+  let a8: i64 = print_num(pr);
+  let a9: i64 = print(",");
+  let a10: i64 = print_num(pg);
+  let a11: i64 = print(",");
+  let a12: i64 = print_num(pb);
+  let a13: i64 = print(",");
+  let a14: i64 = print_num(pa);
+  let a15: i64 = print(" want ");
+  let a16: i64 = print_num(r);
+  let a17: i64 = print(",");
+  let a18: i64 = print_num(g);
+  let a19: i64 = print(",");
+  let a20: i64 = print_num(b);
+  let a21: i64 = println(",255");
+  if pr != r { return 0; }
+  if pg != g { return 0; }
+  if pb != b { return 0; }
+  if pa != 255 { return 0; }
+  return 1;
+}
+
+fn main() -> i64 {
+  // Touch the gui dependency so the path-dep is really linked
+  // in, same as examples/hello. theme_dark() only: canvas
+  // allocation would go through the brk allocator (header).
+  let th: Theme = theme_dark();
+  let bg: i64 = th.bg;
+  let a0: i64 = println("gpu_glx: GLX pbuffer + FBO render, glGetTexImage check");
+
+  let mut dpy: i64 = 0;
+  unsafe { dpy = XOpenDisplay(cast::<*const u8>(0)); }
+  if dpy == 0 {
+    let e: i64 = eprintln("gpu_glx: XOpenDisplay failed (no DISPLAY?)");
+    return 2;
+  }
+  let mut screen: i32 = 0;
+  unsafe { screen = XDefaultScreen(dpy); }
+
+  // FBConfig attribs: GLX_DRAWABLE_TYPE=0x8010 GLX_PBUFFER_BIT=4,
+  // GLX_RENDER_TYPE=0x8011 GLX_RGBA_BIT=1, GLX_RED_SIZE=8,
+  // GLX_GREEN_SIZE=9, GLX_BLUE_SIZE=10, GLX_ALPHA_SIZE=11,
+  // GLX_DOUBLEBUFFER=5 False=0, None=0.
+  let fb_attribs: i64 = xalloc(4096);
+  let p1: i64 = put_i32(fb_attribs, 0, 32784);
+  let p2: i64 = put_i32(fb_attribs, 1, 4);
+  let p3: i64 = put_i32(fb_attribs, 2, 32785);
+  let p4: i64 = put_i32(fb_attribs, 3, 1);
+  let p5: i64 = put_i32(fb_attribs, 4, 8);
+  let p6: i64 = put_i32(fb_attribs, 5, 8);
+  let p7: i64 = put_i32(fb_attribs, 6, 9);
+  let p8: i64 = put_i32(fb_attribs, 7, 8);
+  let p9: i64 = put_i32(fb_attribs, 8, 10);
+  let p10: i64 = put_i32(fb_attribs, 9, 8);
+  let p11: i64 = put_i32(fb_attribs, 10, 11);
+  let p12: i64 = put_i32(fb_attribs, 11, 8);
+  let p13: i64 = put_i32(fb_attribs, 12, 5);
+  let p14: i64 = put_i32(fb_attribs, 13, 0);
+  let p15: i64 = put_i32(fb_attribs, 14, 0);
+  let n_buf: i64 = xalloc(4096);
+  let mut configs: i64 = 0;
+  unsafe {
+    configs = glXChooseFBConfig(dpy, screen, cast::<*mut i32>(fb_attribs), cast::<*mut i32>(n_buf));
+  }
+  if configs == 0 {
+    let e: i64 = eprintln("gpu_glx: glXChooseFBConfig returned NULL");
+    unsafe { let c: i32 = XCloseDisplay(dpy); }
+    return 3;
+  }
+  let mut config: i64 = 0;
+  unsafe { config = load64_byte(configs, 0); }
+  let a1: i64 = print("fbconfigs=");
+  let mut n_configs: i64 = 0;
+  unsafe { n_configs = load8(n_buf, 0); }
+  let a2: i64 = println_num(n_configs);
+
+  // Pbuffer attribs: GLX_PBUFFER_WIDTH=0x8041, HEIGHT=0x8042.
+  let pb_attribs: i64 = xalloc(4096);
+  let q1: i64 = put_i32(pb_attribs, 0, 32833);
+  let q2: i64 = put_i32(pb_attribs, 1, 256);
+  let q3: i64 = put_i32(pb_attribs, 2, 32834);
+  let q4: i64 = put_i32(pb_attribs, 3, 256);
+  let q5: i64 = put_i32(pb_attribs, 4, 0);
+  let mut pbuffer: i64 = 0;
+  unsafe { pbuffer = glXCreatePbuffer(dpy, config, cast::<*mut i32>(pb_attribs)); }
+  if pbuffer == 0 {
+    let e: i64 = eprintln("gpu_glx: glXCreatePbuffer failed");
+    unsafe { let c: i32 = XCloseDisplay(dpy); }
+    return 4;
+  }
+
+  // Old-style context creation (glXCreateNewContext fails
+  // from Pirbaba binaries here; see header). No share list,
+  // direct=True.
+  let mut vis: i64 = 0;
+  unsafe { vis = glXGetVisualFromFBConfig(dpy, config); }
+  if vis == 0 {
+    let e: i64 = eprintln("gpu_glx: glXGetVisualFromFBConfig failed");
+    unsafe { let c: i32 = XCloseDisplay(dpy); }
+    return 5;
+  }
+  let mut ctx: i64 = 0;
+  unsafe { ctx = glXCreateContext(dpy, vis, 0, 1); }
+  if ctx == 0 {
+    let e: i64 = eprintln("gpu_glx: glXCreateContext failed");
+    unsafe { let c: i32 = XCloseDisplay(dpy); }
+    return 5;
+  }
+  let mut current: i32 = 0;
+  unsafe { current = glXMakeCurrent(dpy, pbuffer, ctx); }
+  if current == 0 {
+    let e: i64 = eprintln("gpu_glx: glXMakeCurrent failed");
+    unsafe { let c: i32 = XCloseDisplay(dpy); }
+    return 6;
+  }
+
+  let mut vendor: i64 = 0;
+  let mut renderer: i64 = 0;
+  let mut version: i64 = 0;
+  unsafe {
+    vendor = glGetString(7936);
+    renderer = glGetString(7937);
+    version = glGetString(7938);
+  }
+  let s1: i64 = print_cstr("GL_VENDOR=", vendor);
+  let s2: i64 = print_cstr("GL_RENDERER=", renderer);
+  let s3: i64 = print_cstr("GL_VERSION=", version);
+  if vendor == 0 { return 9; }
+  if renderer == 0 { return 9; }
+  if version == 0 { return 9; }
+
+  // FBO with a 256x256 RGBA8 colour texture as render target.
+  // GL_TEXTURE_2D=3553, GL_RGBA8=32856, GL_NEAREST=9728,
+  // GL_TEXTURE_MAG_FILTER=10240, MIN_FILTER=10241,
+  // GL_FRAMEBUFFER=36160, GL_COLOR_ATTACHMENT0=36064,
+  // GL_FRAMEBUFFER_COMPLETE=36053.
+  let id_buf: i64 = xalloc(4096);
+  let mut tex: i64 = 0;
+  let mut fbo: i64 = 0;
+  let mut fbo_status: u32 = 0;
+  unsafe {
+    let g1: i64 = glGenTextures(1, cast::<*mut u32>(id_buf));
+    tex = load8(id_buf, 0);
+    let g2: i64 = glBindTexture(3553, cast::<u32>(tex));
+    let g3: i64 = glTexParameteri(3553, 10240, 9728);
+    let g4: i64 = glTexParameteri(3553, 10241, 9728);
+    let g5: i64 = glTexStorage2D(3553, 1, 32856, 256, 256);
+    let g6: i64 = glGenFramebuffers(1, cast::<*mut u32>(id_buf));
+    fbo = load8(id_buf, 0);
+    let g7: i64 = glBindFramebuffer(36160, cast::<u32>(fbo));
+    let g8: i64 = glFramebufferTexture2D(36160, 36064, 3553, cast::<u32>(tex), 0);
+    fbo_status = glCheckFramebufferStatus(36160);
+  }
+  if fbo_status != 36053 {
+    let e: i64 = eprint("gpu_glx: FBO incomplete, status (see stdout)=");
+    let e2: i64 = println_num(cast::<i64>(fbo_status));
+    return 10;
+  }
+
+  // Draw: pixel-space ortho, origin bottom-left (GL convention).
+  unsafe {
+    let v: i64 = glViewport(0, 0, 256, 256);
+    let m1: i64 = glMatrixMode(5889);
+    let m2: i64 = glLoadIdentity();
+    let m3: i64 = glOrtho(0.0, 256.0, 0.0, 256.0, 0.0 - 1.0, 1.0);
+    let m4: i64 = glMatrixMode(5888);
+    let m5: i64 = glLoadIdentity();
+    let cc: i64 = glClearColor(cast::<f32>(0.0), cast::<f32>(0.0), cast::<f32>(0.0), cast::<f32>(1.0));
+    let cl: i64 = glClear(16384);
+    // Red quad x[16,112] y[16,112]. GL_QUADS=7.
+    let b1: i64 = glBegin(7);
+    let c1: i64 = glColor3ub(255, 0, 0);
+    let v1: i64 = glVertex2i(16, 16);
+    let v2: i64 = glVertex2i(112, 16);
+    let v3: i64 = glVertex2i(112, 112);
+    let v4: i64 = glVertex2i(16, 112);
+    let e1: i64 = glEnd();
+    // Green quad x[144,240] y[16,112].
+    let b2: i64 = glBegin(7);
+    let c2: i64 = glColor3ub(0, 255, 0);
+    let v5: i64 = glVertex2i(144, 16);
+    let v6: i64 = glVertex2i(240, 16);
+    let v7: i64 = glVertex2i(240, 112);
+    let v8: i64 = glVertex2i(144, 112);
+    let e2: i64 = glEnd();
+    // Yellow triangle (64,144) (192,144) (128,240). GL_TRIANGLES=4.
+    let b3: i64 = glBegin(4);
+    let c3: i64 = glColor3ub(255, 255, 0);
+    let v9: i64 = glVertex2i(64, 144);
+    let v10: i64 = glVertex2i(192, 144);
+    let v11: i64 = glVertex2i(128, 240);
+    let e3: i64 = glEnd();
+    let fin: i64 = glFinish();
+  }
+  // Depth3 GPU batch: lib-built interleaved float vertices
+  // (x,y,r,g,b,a; 24-byte stride) drawn with client arrays.
+  // Orange quad x[16,64] y[200,240]. Batch storage is mmap
+  // (see gpu_batch_new), safe in this libc-linked binary.
+  let mut batch: GpuBatch = gpu_batch_new(4);
+  let bq: i64 = gpu_batch_quad(&batch, 16, 200, 48, 40, color_rgb(255, 128, 0));
+  let bdata: i64 = gpu_batch_data(&batch);
+  let bverts: i64 = gpu_batch_vertex_count(&batch);
+  unsafe {
+    // GL_VERTEX_ARRAY=32884 GL_COLOR_ARRAY=32886 GL_FLOAT=5126
+    let en1: i64 = glEnableClientState(32884);
+    let en2: i64 = glEnableClientState(32886);
+    let vp: i64 = glVertexPointer(2, 5126, 24, bdata);
+    let cp: i64 = glColorPointer(4, 5126, 24, bdata + 8);
+    let da: i64 = glDrawArrays(4, 0, cast::<i32>(bverts));
+    let dis1: i64 = glDisableClientState(32886);
+    let dis2: i64 = glDisableClientState(32884);
+    let fin2: i64 = glFinish();
+  }
+  let bfree: i64 = gpu_batch_free(&mut batch);
+  unsafe {
+  }
+
+  // Read the whole texture back: GL_RGBA=6408,
+  // GL_UNSIGNED_BYTE=5121. Row 0 is the bottom row.
+  let pixels: i64 = xalloc(256 * 256 * 4);
+  unsafe {
+    let rb: i64 = glGetTexImage(3553, 0, 6408, 5121, cast::<*mut u8>(pixels));
+  }
+  let mut ok: i64 = 1;
+  if check_pixel(pixels, 64, 64, 16711680, "red-quad") != 1 { ok = 0; }
+  if check_pixel(pixels, 192, 64, 65280, "green-quad") != 1 { ok = 0; }
+  if check_pixel(pixels, 128, 176, 16776960, "yellow-triangle") != 1 { ok = 0; }
+  if check_pixel(pixels, 8, 248, 0, "background") != 1 { ok = 0; }
+  if check_pixel(pixels, 32, 220, 16744448, "gpu-batch-orange") != 1 { ok = 0; }
+
+  let mut gl_err: u32 = 0;
+  unsafe { gl_err = glGetError(); }
+  if gl_err != 0 {
+    let e: i64 = eprint("gpu_glx: glGetError (see stdout)=");
+    let e2: i64 = println_num(cast::<i64>(gl_err));
+    return 7;
+  }
+  if ok != 1 {
+    let e: i64 = eprintln("gpu_glx: pixel mismatch");
+    return 8;
+  }
+
+  unsafe {
+    let d1: i64 = glXDestroyContext(dpy, ctx);
+    let d2: i64 = glXDestroyPbuffer(dpy, pbuffer);
+    let d3: i32 = XFree(configs);
+    let d4: i32 = XCloseDisplay(dpy);
+  }
+  let done: i64 = println("gpu_glx: PASS");
+  return 42;
+}

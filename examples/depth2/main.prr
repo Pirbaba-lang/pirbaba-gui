@@ -207,10 +207,10 @@ fn main() -> i64 {
       println("clipboard serving");
       let mut served: i64 = 0;
       let mut rounds: i64 = 0;
-      while rounds < 200 {
+      while rounds < 2000 {
         let s: i64 = window_clipboard_pump(&mut win);
         if s == 1 { served = served + 1; }
-        if served >= 1 { rounds = 200; }
+        if served >= 1 { rounds = 2000; }
         rounds = rounds + 1;
       }
       let closed: i64 = window_close(&mut win);

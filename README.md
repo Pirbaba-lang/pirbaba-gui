@@ -78,7 +78,7 @@ sqlite `:memory:`) and `examples/hello`, tests in `tests/`
   (`canvas_text` / `ক্যানভাস_লেখা` / `kyanbhas_lekha`, …).
   Bangla and Banglish parity programs in `tests/bn`,
   `tests/banglish` exit 42.
-- **Packaging**: `pirbaba.toml` (`gui` 0.4.0, entry
+- **Packaging**: `pirbaba.toml` (`gui` 0.5.0, entry
   `src/lib.prr`); path-dependency consumption proven by the
   examples. Prebuilt `.prlib` proven 2026-12-20: the library
   now imports only `std::env` + `std::fs` (not all of `use
@@ -232,7 +232,7 @@ User gate: "GUI aro depth" (more depth), Rune parity matrix in
 
 ## Depth2 slice (2026-12-20): menu/dialog/table/clipboard/drag/bidi/font/GPU/Wayland probe
 
-User gate: "GUI aro depth" again. Package version 0.4.0.
+User gate: "GUI aro depth" again. Package version 0.4.0 (depth3: 0.5.0, see below).
 48 new public names, trilingual 1:1:1
 (`উপাদান_মেনু`/`upadan_menu`, `ক্লিপবোর্ড_বসাও`/
 `clipboard_bosao`, `হরফ_খোঁজো`/`horof_khojo`, ...).
@@ -287,12 +287,13 @@ Example `examples/depth2`
   `font_probe_file` (sfnt table count, TTC first font),
   `font_units_per_em` (`head` table), `font_has_codepoint`
   (cmap format 12, then 4). Honest limit: discovery/probe
-  only — rendering still uses the embedded 16x16 bitmap
-  font, no TTF rasterizer, no fontconfig.
+  only in depth2 — depth3 adds the TTF rasterizer (below);
+  still no fontconfig.
 - **GPU probe**: `gpu_probe` mask (DRI card/render nodes,
   libvulkan/libEGL/libGL presence, Vulkan ICD dir),
   `gpu_available`, `gpu_renderer` honestly reports CPU
-  software rendering with the mask. No GPU renderer yet.
+  software rendering with the mask. Depth3 adds the GPU
+  batch + GLX consumer (below).
 - **Wayland probe**: `wayland_socket_path/
   wayland_available`, `wayland_probe` connects to the
   compositor socket, sends `wl_display.get_registry` +
@@ -301,14 +302,75 @@ Example `examples/depth2`
   `wayland_globals` lists interface names, `gui_backend`
   reports headless/X11/Wayland preference. Proven against
   `tests/fake_wayland`, a fake compositor fixture
-  (mask 15). Honest limit: registry probe only — no
-  Wayland surface/shm/xdg-shell window or input yet; X11
-  remains the only real window backend, so `gui_backend`
-  reporting Wayland does not mean `window_open` presents
-  there. Real-desktop verdict is still the user's.
-- Tests: `sh tests/run.sh` — 40/40 local (builds incl.
+  (mask 15). Depth3 adds the real Wayland window backend (below).
+  Real-desktop verdict is still the user's.
+- Tests: `sh tests/run.sh` — 40/40 local at depth2 (builds incl.
   depth2 + fake_wayland, dashboard pixels, bn/banglish
   parity incl. depth2 slice, declarative view + depth +
   depth2 asserts, depth/depth2 headless modes, Wayland
   registry probe, X11 windows + inter-process clipboard
   under Xvfb).
+
+## Depth3 slice (2026-12-20): Wayland window, TTF rasterizer, GPU batch
+
+User gate: "GUI aro depth" again (chosen over Pirbaba 0.12).
+Package version 0.5.0. Backend matrix + Windows/macOS
+blockers: `docs/BACKENDS.md`.
+
+- **G2 `$XAUTHORITY`** (calculator dogfood): auth cookie is
+  read from `$XAUTHORITY` before `~/.Xauthority`
+  (commit `a96c6fe`, parallel G2 worker); `xvfb-run -a
+  examples/hello/hello --frames 20` exits 42, now a
+  `tests/run.sh` check. TCP X11 displays still unsupported.
+- **Wayland real window backend**: registry bind
+  (compositor/shm/xdg_wm_base/seat), surface +
+  xdg_surface/toplevel (title/app_id, ack_configure,
+  ping/pong), wl_shm pool (`memfd_create` + SCM_RIGHTS fd
+  passing), ARGB8888 present, frame callback, pointer
+  enter/motion/button/axis, keyboard evdev→keysym subset,
+  configure/close. `window_open` prefers Wayland, falls back
+  to X11; `window_backend/backend_name/gui_platform` report
+  truthfully (20 new public names, trilingual 1:1:1 with the
+  TTF/batch names below). Proven against the extended
+  `tests/fake_wayland` fake compositor: it receives the shm
+  fd, checks presented pixels exactly (bg/rect/last), injects
+  motion/button/wheel/key/close; client and compositor both
+  exit 42. Honest limit: no real compositor in this VM —
+  real-desktop Wayland verdict is the user's; no data-device
+  clipboard, text-input protocol, or fractional scaling yet.
+- **TTF rasterizer**: `ttf_load/free/units_per_em/
+  glyph_index/glyph_advance/text_width/draw_text/
+  glyph_coverage` — cmap 12/4, loca/glyf simple + composite
+  outlines (scale/xy/2x2 transforms; point-matching offsets
+  treated as zero), quadratic flattening, 4x4 supersampled
+  nonzero-winding AA coverage blended into the canvas,
+  hmtx advances. Measured (`examples/depth3 --check`):
+  DejaVu Sans 48px coverage A=373, e=401, é=438 (composite),
+  space=0, "Agé" drawn width 91, ink 1594 px; Noto Sans
+  Bengali অ coverage 714. Honest limits: no hinting, no GSUB
+  shaping (conjuncts still overlay via the bitmap path), no
+  kerning; bitmap font remains the default text renderer.
+- **GPU batch + GLX consumer**: `gpu_batch_new/free/clear/
+  quad/quad_count/vertex_count/byte_len/data/vertex_value`
+  builds interleaved float32 vertices (x,y,r,g,b,a, 24-byte
+  stride, mmap-backed for libc/GL consumers) in the static
+  lib; `examples/gpu_glx` (extern GLX/GL, manifest link
+  `-l:libGL.so.1 -lX11`) renders immediate-mode shapes plus a
+  batch quad into a GLX pbuffer/FBO and verifies exact
+  pixels incl. batch orange (255,128,0). Renderer here is
+  Mesa llvmpipe — software GL proof of path+format, not
+  hardware GPU proof; Vega 7 verdict is the user's. FFI
+  limits found: `glReadPixels` exceeds the 6-argument-word
+  cap (worked around with `glGetTexImage`);
+  `glXCreateNewContext` returns NULL from Pirbaba binaries
+  (old-style context works) — creator-chat items, documented
+  in the example.
+- **Windows/macOS**: reserved backend constants only
+  (`GUI_BACKEND_WINDOWS/MACOS`), never claimed by
+  `window_open`; exact compiler blockers (PE imports only
+  ExitProcess, no user32; Mach-O subset, no Cocoa) in
+  `docs/BACKENDS.md`. Not faked, not run-verified.
+- Tests: `sh tests/run.sh` — **48/48 local** (builds incl.
+  depth3 + gpu_glx, depth3 check, Wayland full-protocol fake
+  compositor, xvfb-run G2 check, X11 windows + clipboard,
+  GLX render under Xvfb).

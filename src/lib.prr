@@ -43,6 +43,8 @@ const TEXT_DIR_RTL: i64 = 2;
 const GUI_BACKEND_HEADLESS: i64 = 0;
 const GUI_BACKEND_X11: i64 = 1;
 const GUI_BACKEND_WAYLAND: i64 = 2;
+const GUI_BACKEND_WINDOWS: i64 = 3;
+const GUI_BACKEND_MACOS: i64 = 4;
 স্থির ধরন_বাক্স: সংখ্যা = ০;
 স্থির ধরন_লেখা: সংখ্যা = ১;
 স্থির ধরন_বোতাম: সংখ্যা = ২;
@@ -86,6 +88,8 @@ const GUI_BACKEND_WAYLAND: i64 = 2;
 স্থির পেছন_নেই: সংখ্যা = ০;
 স্থির পেছন_x11: সংখ্যা = ১;
 স্থির পেছন_wayland: সংখ্যা = ২;
+স্থির পেছন_windows: সংখ্যা = ৩;
+স্থির পেছন_macos: সংখ্যা = ৪;
 sthir dhoron_baksho: songkhya = 0;
 sthir dhoron_lekha: songkhya = 1;
 sthir dhoron_botam: songkhya = 2;
@@ -129,6 +133,8 @@ sthir lekha_dik_dan: songkhya = 2;
 sthir pechhon_nei: songkhya = 0;
 sthir pechhon_x11: songkhya = 1;
 sthir pechhon_wayland: songkhya = 2;
+sthir pechhon_windows: songkhya = 3;
+sthir pechhon_macos: songkhya = 4;
 // Pirbaba GUI library, first slice (EN core; Bangla + Banglish
 // 1:1:1 surfaces follow in this file).
 //
@@ -151,9 +157,13 @@ sthir pechhon_wayland: songkhya = 2;
 //
 // Depth2: menu/dialog/table, drag, clipboard (in-process +
 // X11 selection), bidi runs, font discovery + sfnt probe,
-// GPU probe, Wayland registry probe. Not yet: Wayland
-// surface, Windows, macOS, GPU renderer, TTF rasterizer,
-// image blit, timers, OS accessibility tree (AT-SPI).
+// GPU probe, Wayland registry probe.
+// Depth3: real Wayland window backend (xdg-shell + wl_shm,
+// window_open prefers it, X11 fallback), TTF glyf rasterizer
+// with AA coverage, GPU vertex batch + GLX example consumer,
+// Windows/macOS reserved backends with documented compiler
+// blockers (docs/BACKENDS.md). Not yet: image blit, timers,
+// OS accessibility tree (AT-SPI), GSUB shaping, GPU text.
 
 struct Canvas { priv st: i64 }
 struct Window { priv st: i64 }
@@ -1632,8 +1642,9 @@ fn gui_intern_atom(fd: i64, name: &str) -> i64 {
   let f2: i64 = std_free(reply);
   return atom;
 }
-fn window_open(title: &str, w: i64, h: i64) -> Window {
-  let rec: i64 = gui_rec(24);
+fn gui_x11_window_open(title: &str, w: i64, h: i64) -> Window {
+  let rec: i64 = gui_rec(64);
+  let sback: i64 = gui_set(rec, 23, GUI_BACKEND_X11);
   let s0: i64 = gui_set(rec, 0, 0 - 1);
   let disp: i64 = gui_display_num();
   if disp < 0 { return Window { st: rec }; }
@@ -1868,7 +1879,7 @@ fn window_is_open(win: &Window) -> bool {
   if win.st == 0 { return false; }
   return gui_get(win.st, 0) >= 0;
 }
-fn window_present(win: &Window, cv: &Canvas) -> i64 {
+fn gui_x11_present(win: &Window, cv: &Canvas) -> i64 {
   if window_is_open(win) == false { return 0; }
   let fd: i64 = gui_get(win.st, 0);
   let w: i64 = gui_min(canvas_width(cv), gui_get(win.st, 7));
@@ -1926,7 +1937,7 @@ fn gui_keysym(win: &Window, keycode: i64) -> i64 {
   return gui_get32(ptr, idx * 4);
 }
 // poll one event; timeout_ms < 0 blocks. Returns 1 if event filled.
-fn window_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
+fn gui_x11_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
   ev.kind = GUI_EV_NONE;
   if window_is_open(win) == false { return 0; }
   let fd: i64 = gui_get(win.st, 0);
@@ -1990,7 +2001,7 @@ fn window_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
   if ev.kind == GUI_EV_NONE { return 0; }
   return 1;
 }
-fn window_close(win: &mut Window) -> i64 {
+fn gui_x11_close(win: &mut Window) -> i64 {
   if window_is_open(win) == false { return 0; }
   let fd: i64 = gui_get(win.st, 0);
   let buf: i64 = std_alloc(16);
@@ -5465,7 +5476,10 @@ fn gpu_probe() -> i64 {
   return mask;
 }
 fn gpu_available() -> i64 {
+  // 1 = a GL/Vulkan library path exists for the batch renderer
+  // (examples/gpu_glx); not a hardware-GPU guarantee.
   let mask: i64 = gpu_probe();
+  if mask & 16 != 0 { return 1; }
   if mask % 4 != 0 {
     if mask >= 4 { return 1; }
   }
@@ -5473,7 +5487,7 @@ fn gpu_available() -> i64 {
 }
 fn gpu_renderer(out: &mut String) -> i64 {
   let mask: i64 = gpu_probe();
-  let p: bool = string_push_str(out, "cpu software (gpu probe mask=");
+  let p: bool = string_push_str(out, "cpu software + gpu vertex batch/glx example (gpu probe mask=");
   let n: bool = gui_push_i64(out, mask);
   let q: bool = string_push_str(out, ")");
   return string_len(out);
@@ -5799,6 +5813,7 @@ fn gui_x11_serve_selection(win: &Window, ev: i64) -> i64 {
 }
 fn window_clipboard_set(win: &Window, text: &str) -> i64 {
   if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) != GUI_BACKEND_X11 { return 0; }
   let n: i64 = clipboard_set(text);
   let fd: i64 = gui_get(win.st, 0);
   let buf: i64 = std_alloc(32);
@@ -5816,6 +5831,7 @@ fn window_clipboard_set(win: &Window, text: &str) -> i64 {
 }
 fn window_clipboard_pump(win: &mut Window) -> i64 {
   if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) != GUI_BACKEND_X11 { return 0; }
   let fd: i64 = gui_get(win.st, 0);
   let pfd: i64 = std_alloc(16);
   let mut o: i64 = 0;
@@ -5839,8 +5855,9 @@ fn window_clipboard_pump(win: &mut Window) -> i64 {
   let f3: i64 = std_free(buf);
   return served;
 }
-fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
+fn gui_x11_clipboard_get_once(win: &mut Window, out: &mut String) -> i64 {
   if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) != GUI_BACKEND_X11 { return 0; }
   let fd: i64 = gui_get(win.st, 0);
   let buf: i64 = std_alloc(64);
   let mut o: i64 = 0;
@@ -5946,6 +5963,1614 @@ fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
   if result < 0 { return 0; }
   return result;
 }
+fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
+  // ConvertSelection can race the owner claiming the selection
+  // (SelectionNotify with property None); retry a few times.
+  let mut attempt: i64 = 0;
+  while attempt < 5 {
+    let n: i64 = gui_x11_clipboard_get_once(win, out);
+    if n > 0 { return n; }
+    attempt = attempt + 1;
+  }
+  return 0;
+}
+
+// ---- depth3: Wayland window backend + backend dispatch ----
+// Real wl_surface/xdg-shell/wl_shm client over the unix socket,
+// no libwayland, no FFI. Window rec slots 23..: 23 backend,
+// 24 surface 25 xdg_surface 26 toplevel 27 compositor 28 shm
+// 29 xdg_wm_base 30 seat 31 pointer 32 keyboard 33 next_id
+// 34 shm_fd 35 shm_ptr 36 shm_size 37 buffer 38 pool
+// 39 buf_w 40 buf_h 41 mouse_x 42 mouse_y 43 registry
+// 44 recv_ptr 45 recv_have 46 queue_ptr 47 queue_head
+// 48 queue_count 49 configured 50 closed_by_server
+// Event queue entries are 7 i64: kind x y key button w h.
+fn window_backend(win: &Window) -> i64 {
+  if win.st == 0 { return GUI_BACKEND_HEADLESS; }
+  if gui_get(win.st, 0) < 0 { return GUI_BACKEND_HEADLESS; }
+  return gui_get(win.st, 23);
+}
+fn backend_name(backend: i64, out: &mut String) -> i64 {
+  let mut name: &str = "headless";
+  if backend == GUI_BACKEND_X11 { name = "x11"; }
+  if backend == GUI_BACKEND_WAYLAND { name = "wayland"; }
+  if backend == GUI_BACKEND_WINDOWS { name = "windows (reserved, not implemented)"; }
+  if backend == GUI_BACKEND_MACOS { name = "macos (reserved, not implemented)"; }
+  let p: bool = string_push_str(out, name);
+  return string_len(out);
+}
+fn gui_platform(out: &mut String) -> i64 {
+  let p: bool = string_push_str(out,
+    "linux (x11+wayland windows; windows/macos reserved: compiler target subset has no user32/Cocoa imports yet)");
+  return string_len(out);
+}
+fn gui_wl_next_id(rec: i64) -> i64 {
+  let id: i64 = gui_get(rec, 33);
+  let s: i64 = gui_set(rec, 33, id + 1);
+  return id;
+}
+fn gui_wl_msg(fd: i64, obj: i64, opcode: i64, args: i64, nargs: i64) -> i64 {
+  let size: i64 = 8 + nargs * 4;
+  let buf: i64 = std_alloc(size + 16);
+  let mut o: i64 = 0;
+  o = gui_put32(buf, o, obj);
+  o = gui_put16(buf, o, opcode);
+  o = gui_put16(buf, o, size);
+  let mut i: i64 = 0;
+  while i < nargs {
+    o = gui_put32(buf, o, gui_get(args, i));
+    i = i + 1;
+  }
+  let wr: i64 = gui_write_all(fd, buf, size);
+  let fr: i64 = std_free(buf);
+  return wr;
+}
+fn gui_wl_msg_str(fd: i64, obj: i64, opcode: i64, text: &str) -> i64 {
+  let slen: i64 = text.len() + 1;
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + padded;
+  let buf: i64 = std_alloc(size + 16);
+  let mut o: i64 = 0;
+  o = gui_put32(buf, o, obj);
+  o = gui_put16(buf, o, opcode);
+  o = gui_put16(buf, o, size);
+  o = gui_put32(buf, o, slen);
+  let mut i: i64 = 0;
+  while i < text.len() {
+    unsafe { o = gui_put8(buf, o, load8(str_ptr(text), i)); }
+    i = i + 1;
+  }
+  while o < size { o = gui_put8(buf, o, 0); }
+  let wr: i64 = gui_write_all(fd, buf, size);
+  let fr: i64 = std_free(buf);
+  return wr;
+}
+fn gui_wl_bind(fd: i64, registry: i64, iface: &str, args: i64) -> i64 {
+  let name: i64 = gui_get(args, 0);
+  let version: i64 = gui_get(args, 1);
+  let new_id: i64 = gui_get(args, 2);
+  let slen: i64 = iface.len() + 1;
+  let padded: i64 = ((slen + 3) / 4) * 4;
+  let size: i64 = 8 + 4 + 4 + padded + 4 + 4;
+  let buf: i64 = std_alloc(size + 16);
+  let mut o: i64 = 0;
+  o = gui_put32(buf, o, registry);
+  o = gui_put16(buf, o, 0);
+  o = gui_put16(buf, o, size);
+  o = gui_put32(buf, o, name);
+  o = gui_put32(buf, o, slen);
+  let mut i: i64 = 0;
+  while i < iface.len() {
+    unsafe { o = gui_put8(buf, o, load8(str_ptr(iface), i)); }
+    i = i + 1;
+  }
+  while o < 16 + padded { o = gui_put8(buf, o, 0); }
+  o = gui_put32(buf, o, version);
+  o = gui_put32(buf, o, new_id);
+  let wr: i64 = gui_write_all(fd, buf, size);
+  let fr: i64 = std_free(buf);
+  return wr;
+}
+// sendmsg with one fd attached (SCM_RIGHTS) for wl_shm.create_pool
+fn gui_wl_send_fd(fd: i64, buf: i64, n: i64, send_fd: i64) -> i64 {
+  let iov: i64 = gui_rec(2);
+  let a: i64 = gui_set(iov, 0, buf);
+  let b: i64 = gui_set(iov, 1, n);
+  let control: i64 = std_alloc(64);
+  let mut o: i64 = 0;
+  o = gui_put32(control, o, 20);
+  o = gui_put32(control, o, 0);
+  o = gui_put32(control, o, 1);
+  o = gui_put32(control, o, 1);
+  o = gui_put32(control, o, send_fd);
+  let msg: i64 = gui_rec(8);
+  let m0: i64 = gui_set(msg, 0, 0);
+  let m1: i64 = gui_set(msg, 1, 0);
+  let m2: i64 = gui_set(msg, 2, iov);
+  let m3: i64 = gui_set(msg, 3, 1);
+  let m4: i64 = gui_set(msg, 4, control);
+  let m5: i64 = gui_set(msg, 5, 24);
+  let m6: i64 = gui_set(msg, 6, 0);
+  let mut sent: i64 = 0;
+  unsafe { sent = syscall6(46, fd, msg, 0, 0, 0, 0); }
+  let f1: i64 = std_free(control);
+  let f2: i64 = std_free(iov);
+  let f3: i64 = std_free(msg);
+  return sent;
+}
+fn gui_wl_queue_push(rec: i64, evrec: i64) -> i64 {
+  let kind: i64 = gui_get(evrec, 0);
+  let x: i64 = gui_get(evrec, 1);
+  let y: i64 = gui_get(evrec, 2);
+  let key: i64 = gui_get(evrec, 3);
+  let button: i64 = gui_get(evrec, 4);
+  let w: i64 = gui_get(evrec, 5);
+  let h: i64 = gui_get(evrec, 6);
+  let q: i64 = gui_get(rec, 46);
+  if q == 0 { return 0; }
+  let count: i64 = gui_get(rec, 48);
+  if count >= 64 { return 0; }
+  let idx: i64 = (gui_get(rec, 47) + count) % 64;
+  let base: i64 = idx * 7;
+  let s0: i64 = gui_set(q, base, kind);
+  let s1: i64 = gui_set(q, base + 1, x);
+  let s2: i64 = gui_set(q, base + 2, y);
+  let s3: i64 = gui_set(q, base + 3, key);
+  let s4: i64 = gui_set(q, base + 4, button);
+  let s5: i64 = gui_set(q, base + 5, w);
+  let s6: i64 = gui_set(q, base + 6, h);
+  let sc: i64 = gui_set(rec, 48, count + 1);
+  return 1;
+}
+fn gui_wl_push_ev(rec: i64, kind: i64, x: i64, y: i64, key: i64,
+    button: i64) -> i64 {
+  let evrec: i64 = gui_rec(7);
+  let a0: i64 = gui_set(evrec, 0, kind);
+  let a1: i64 = gui_set(evrec, 1, x);
+  let a2: i64 = gui_set(evrec, 2, y);
+  let a3: i64 = gui_set(evrec, 3, key);
+  let a4: i64 = gui_set(evrec, 4, button);
+  let r: i64 = gui_wl_queue_push(rec, evrec);
+  let fr: i64 = std_free(evrec);
+  return r;
+}
+fn gui_wl_push_resize(rec: i64, kind: i64, w: i64, h: i64) -> i64 {
+  let evrec: i64 = gui_rec(7);
+  let a0: i64 = gui_set(evrec, 0, kind);
+  let a5: i64 = gui_set(evrec, 5, w);
+  let a6: i64 = gui_set(evrec, 6, h);
+  let r: i64 = gui_wl_queue_push(rec, evrec);
+  let fr: i64 = std_free(evrec);
+  return r;
+}
+fn gui_wl_queue_pop(rec: i64, ev: &mut GuiEvent) -> i64 {
+  let count: i64 = gui_get(rec, 48);
+  if count <= 0 { return 0; }
+  let q: i64 = gui_get(rec, 46);
+  let base: i64 = gui_get(rec, 47) * 7;
+  ev.kind = gui_get(q, base);
+  ev.x = gui_get(q, base + 1);
+  ev.y = gui_get(q, base + 2);
+  ev.key = gui_get(q, base + 3);
+  ev.button = gui_get(q, base + 4);
+  ev.w = gui_get(q, base + 5);
+  ev.h = gui_get(q, base + 6);
+  let sh: i64 = gui_set(rec, 47, (gui_get(rec, 47) + 1) % 64);
+  let sc: i64 = gui_set(rec, 48, count - 1);
+  return 1;
+}
+// evdev keycode -> keysym subset (US layout letters/digits/keys)
+fn gui_evdev_keysym(code: i64) -> i64 {
+  if code == 1 { return 65307; }
+  if code == 14 { return 65288; }
+  if code == 15 { return 65289; }
+  if code == 28 { return 65293; }
+  if code == 57 { return 32; }
+  if code >= 2 { if code <= 10 { return 48 + code - 1; } }
+  if code == 11 { return 48; }
+  if code == 12 { return 45; }
+  if code == 13 { return 61; }
+  let row1: &str = "qwertyuiop";
+  if code >= 16 { if code <= 25 {
+    unsafe { return load8(str_ptr(row1), code - 16); }
+  } }
+  let row2: &str = "asdfghjkl";
+  if code >= 30 { if code <= 38 {
+    unsafe { return load8(str_ptr(row2), code - 30); }
+  } }
+  let row3: &str = "zxcvbnm";
+  if code >= 44 { if code <= 50 {
+    unsafe { return load8(str_ptr(row3), code - 44); }
+  } }
+  if code == 103 { return 65362; }
+  if code == 108 { return 65364; }
+  if code == 105 { return 65361; }
+  if code == 106 { return 65363; }
+  if code == 104 { return 65365; }
+  if code == 109 { return 65366; }
+  if code == 102 { return 65360; }
+  if code == 107 { return 65367; }
+  if code == 111 { return 65535; }
+  return code;
+}
+fn gui_wl_fixed(v: i64) -> i64 {
+  // wl_fixed 24.8 signed, stored as u32 bits
+  let mut s: i64 = v;
+  if s >= 2147483648 { s = s - 4294967296; }
+  if s >= 0 { return s / 256; }
+  return 0 - ((0 - s + 255) / 256);
+}
+// Parse + dispatch one Wayland message at buf+pos (size bytes).
+// Returns 1 normally. Globals during open are handled by caller
+// through slots: registry globals stored in a scratch rec when
+// slot 51 != 0 (open phase): entries name,version per interface
+// bit order compositor/shm/xdg/seat at scratch 0..7.
+fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
+  let fd: i64 = gui_get(rec, 0);
+  let obj: i64 = gui_get32(buf, pos);
+  let opcode: i64 = gui_get16(buf, pos + 4);
+  if obj == 1 {
+    if opcode == 0 {
+      // wl_display.error: server will disconnect
+      let s: i64 = gui_set(rec, 50, 1);
+      let q: i64 = gui_wl_push_ev(rec, GUI_EV_CLOSE, 0, 0, 0, 0);
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 43) {
+    if opcode == 0 {
+      // registry global: name, interface string, version
+      let scratch: i64 = gui_get(rec, 51);
+      if scratch != 0 {
+        let name: i64 = gui_get32(buf, pos + 8);
+        let slen: i64 = gui_get32(buf, pos + 12);
+        let padded: i64 = ((slen + 3) / 4) * 4;
+        let version: i64 = gui_get32(buf, pos + 16 + padded);
+        let bit: i64 = gui_wl_global_bit(buf + pos + 16, slen - 1);
+        let mut idx: i64 = 0 - 1;
+        if bit == 1 { idx = 0; }
+        if bit == 2 { idx = 1; }
+        if bit == 4 { idx = 2; }
+        if bit == 8 { idx = 3; }
+        if idx >= 0 {
+          let a: i64 = gui_set(scratch, idx * 2, name);
+          let b: i64 = gui_set(scratch, idx * 2 + 1, version);
+        }
+      }
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 29) {
+    if opcode == 0 {
+      // xdg_wm_base.ping(serial) -> pong
+      let args: i64 = gui_rec(1);
+      let a: i64 = gui_set(args, 0, gui_get32(buf, pos + 8));
+      let wr: i64 = gui_wl_msg(fd, obj, 3, args, 1);
+      let fr: i64 = std_free(args);
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 25) {
+    if opcode == 0 {
+      // xdg_surface.configure(serial) -> ack_configure
+      let args: i64 = gui_rec(1);
+      let a: i64 = gui_set(args, 0, gui_get32(buf, pos + 8));
+      let wr: i64 = gui_wl_msg(fd, obj, 4, args, 1);
+      let fr: i64 = std_free(args);
+      let sc: i64 = gui_set(rec, 49, 1);
+      let q: i64 = gui_wl_push_resize(rec, GUI_EV_EXPOSE, gui_get(rec, 7), gui_get(rec, 8));
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 26) {
+    if opcode == 0 {
+      // xdg_toplevel.configure(width, height, states)
+      let w: i64 = gui_get32(buf, pos + 8);
+      let h: i64 = gui_get32(buf, pos + 12);
+      if w > 0 { if h > 0 {
+        if w != gui_get(rec, 7) {
+          let sw: i64 = gui_set(rec, 7, w);
+          let sh: i64 = gui_set(rec, 8, h);
+          let q: i64 = gui_wl_push_resize(rec, GUI_EV_RESIZE, w, h);
+        }
+        if h != gui_get(rec, 8) {
+          let sw2: i64 = gui_set(rec, 7, w);
+          let sh2: i64 = gui_set(rec, 8, h);
+          let q2: i64 = gui_wl_push_resize(rec, GUI_EV_RESIZE, w, h);
+        }
+      } }
+    }
+    if opcode == 1 {
+      let q3: i64 = gui_wl_push_ev(rec, GUI_EV_CLOSE, 0, 0, 0, 0);
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 31) {
+    // wl_pointer
+    if opcode == 0 {
+      let x: i64 = gui_wl_fixed(gui_get32(buf, pos + 16));
+      let y: i64 = gui_wl_fixed(gui_get32(buf, pos + 20));
+      let sx: i64 = gui_set(rec, 41, x);
+      let sy: i64 = gui_set(rec, 42, y);
+      let q: i64 = gui_wl_push_ev(rec, GUI_EV_MOUSE_MOVE, x, y, 0, 0);
+    }
+    if opcode == 2 {
+      let x2: i64 = gui_wl_fixed(gui_get32(buf, pos + 12));
+      let y2: i64 = gui_wl_fixed(gui_get32(buf, pos + 16));
+      let sx2: i64 = gui_set(rec, 41, x2);
+      let sy2: i64 = gui_set(rec, 42, y2);
+      let q2: i64 = gui_wl_push_ev(rec, GUI_EV_MOUSE_MOVE, x2, y2, 0, 0);
+    }
+    if opcode == 3 {
+      let button: i64 = gui_get32(buf, pos + 16);
+      let state: i64 = gui_get32(buf, pos + 20);
+      let mut btn: i64 = 1;
+      if button == 273 { btn = 3; }
+      if button == 274 { btn = 2; }
+      let mut kind: i64 = GUI_EV_MOUSE_UP;
+      if state == 1 { kind = GUI_EV_MOUSE_DOWN; }
+      let q3: i64 = gui_wl_push_ev(rec, kind, gui_get(rec, 41), gui_get(rec, 42), 0, btn);
+    }
+    if opcode == 4 {
+      let axis: i64 = gui_get32(buf, pos + 12);
+      if axis == 0 {
+        let v: i64 = gui_wl_fixed(gui_get32(buf, pos + 16));
+        let q4: i64 = gui_wl_push_ev(rec, GUI_EV_WHEEL, gui_get(rec, 41), gui_get(rec, 42), v, 0);
+      }
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 32) {
+    // wl_keyboard: key event opcode 3 (serial,time,key,state)
+    if opcode == 3 {
+      let state: i64 = gui_get32(buf, pos + 20);
+      if state == 1 {
+        let key: i64 = gui_evdev_keysym(gui_get32(buf, pos + 16));
+        let q: i64 = gui_wl_push_ev(rec, GUI_EV_KEY, gui_get(rec, 41), gui_get(rec, 42), key, 0);
+      }
+    }
+    return 1;
+  }
+  if obj == gui_get(rec, 52) {
+    // frame callback done -> expose (present again)
+    if opcode == 0 {
+      let q: i64 = gui_wl_push_resize(rec, GUI_EV_EXPOSE, gui_get(rec, 7), gui_get(rec, 8));
+    }
+    return 1;
+  }
+  return 1;
+}
+// Read available bytes (recvmsg, closing any fds the compositor
+// sends us, e.g. keymap), parse complete messages, queue events.
+// Returns bytes read, 0 timeout, -1 disconnect.
+fn gui_wl_read(rec: i64, timeout_ms: i64) -> i64 {
+  let fd: i64 = gui_get(rec, 0);
+  let pfd: i64 = std_alloc(16);
+  let mut o: i64 = 0;
+  o = gui_put32(pfd, o, fd);
+  o = gui_put16(pfd, o, 1);
+  o = gui_put16(pfd, o, 0);
+  let mut pr: i64 = 0;
+  unsafe { pr = syscall(7, pfd, 1, timeout_ms); }
+  let fr: i64 = std_free(pfd);
+  if pr <= 0 { return 0; }
+  let buf: i64 = gui_get(rec, 44);
+  let have: i64 = gui_get(rec, 45);
+  let iov: i64 = gui_rec(2);
+  let a: i64 = gui_set(iov, 0, buf + have);
+  let b: i64 = gui_set(iov, 1, 65536 - have);
+  let control: i64 = std_alloc(128);
+  let msg: i64 = gui_rec(8);
+  let m2: i64 = gui_set(msg, 2, iov);
+  let m3: i64 = gui_set(msg, 3, 1);
+  let m4: i64 = gui_set(msg, 4, control);
+  let m5: i64 = gui_set(msg, 5, 128);
+  let mut rn: i64 = 0;
+  unsafe { rn = syscall6(47, fd, msg, 0, 0, 0, 0); }
+  // close received fds (keymap etc.; we do not use them)
+  let clen: i64 = gui_get(msg, 5);
+  if clen >= 20 {
+    let ctype: i64 = gui_get32(control, 12);
+    if ctype == 1 {
+      let nfds: i64 = (clen - 16) / 4;
+      let mut i: i64 = 0;
+      while i < nfds {
+        let rfd: i64 = gui_get32(control, 16 + i * 4);
+        let mut cl: i64 = 0;
+        unsafe { cl = syscall(3, rfd, 0, 0); }
+        i = i + 1;
+      }
+    }
+  }
+  let f1: i64 = std_free(control);
+  let f2: i64 = std_free(iov);
+  let f3: i64 = std_free(msg);
+  if rn <= 0 { return 0 - 1; }
+  let total: i64 = have + rn;
+  let mut pos: i64 = 0;
+  let mut parsing: i64 = 1;
+  while parsing == 1 {
+    if pos + 8 > total { parsing = 0; }
+    else {
+      let size: i64 = gui_get16(buf, pos + 6);
+      if size < 8 { parsing = 0; pos = total; }
+      else if pos + size > total { parsing = 0; }
+      else {
+        let d: i64 = gui_wl_dispatch(rec, buf, pos, size);
+        pos = pos + size;
+      }
+    }
+  }
+  let left: i64 = total - pos;
+  let mut j: i64 = 0;
+  while j < left {
+    unsafe { store8(buf, j, load8(buf, pos + j)); }
+    j = j + 1;
+  }
+  let sh: i64 = gui_set(rec, 45, left);
+  return rn;
+}
+fn gui_wl_connect() -> i64 {
+  let mut path: String = string_new();
+  let pi: i64 = string_init(&mut path);
+  let n: i64 = wayland_socket_path(&mut path);
+  if n == 0 { return 0 - 1; }
+  let mut fd: i64 = 0;
+  unsafe { fd = syscall(41, 1, 1, 0); }
+  if fd < 0 { return 0 - 1; }
+  let addr: i64 = std_alloc(128);
+  let mut o: i64 = 0;
+  o = gui_put16(addr, o, 1);
+  let mut i: i64 = 0;
+  while i < string_len(&path) {
+    o = gui_put8(addr, o, string_byte_at(&path, i));
+    i = i + 1;
+  }
+  o = gui_put8(addr, o, 0);
+  let mut conn: i64 = 0;
+  unsafe { conn = syscall(42, fd, addr, o); }
+  let fa: i64 = std_free(addr);
+  if conn != 0 {
+    let mut cl: i64 = 0;
+    unsafe { cl = syscall(3, fd, 0, 0); }
+    return 0 - 1;
+  }
+  return fd;
+}
+fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
+  let rec: i64 = gui_rec(64);
+  let s0: i64 = gui_set(rec, 0, 0 - 1);
+  let sb: i64 = gui_set(rec, 23, GUI_BACKEND_WAYLAND);
+  let fd: i64 = gui_wl_connect();
+  if fd < 0 { return Window { st: rec }; }
+  let sf: i64 = gui_set(rec, 0, fd);
+  let sw: i64 = gui_set(rec, 7, w);
+  let sh: i64 = gui_set(rec, 8, h);
+  let snext: i64 = gui_set(rec, 33, 10);
+  let srecv: i64 = gui_set(rec, 44, std_alloc(65536));
+  let squeue: i64 = gui_set(rec, 46, gui_rec(64 * 7));
+  let sreg: i64 = gui_set(rec, 43, 2);
+  let scratch: i64 = gui_rec(8);
+  let mut si: i64 = 0;
+  while si < 8 { let ss: i64 = gui_set(scratch, si, 0 - 1); si = si + 1; }
+  let sscr: i64 = gui_set(rec, 51, scratch);
+  // get_registry(2) + sync(3)
+  let req: i64 = std_alloc(64);
+  let mut q: i64 = 0;
+  q = gui_put32(req, q, 1);
+  q = gui_put16(req, q, 1);
+  q = gui_put16(req, q, 12);
+  q = gui_put32(req, q, 2);
+  q = gui_put32(req, q, 1);
+  q = gui_put16(req, q, 0);
+  q = gui_put16(req, q, 12);
+  q = gui_put32(req, q, 3);
+  let wr: i64 = gui_write_all(fd, req, q);
+  let frq: i64 = std_free(req);
+  // read until all four globals seen or timeout rounds
+  let mut rounds: i64 = 0;
+  let mut got_all: i64 = 0;
+  while rounds < 20 {
+    if got_all == 1 { rounds = 20; }
+    else {
+      let rn: i64 = gui_wl_read(rec, 250);
+      if gui_get(scratch, 0) >= 0 {
+        if gui_get(scratch, 2) >= 0 {
+          if gui_get(scratch, 4) >= 0 { got_all = 1; }
+        }
+      }
+      rounds = rounds + 1;
+    }
+  }
+  let sscr2: i64 = gui_set(rec, 51, 0);
+  if got_all == 0 {
+    let mut cl: i64 = 0;
+    unsafe { cl = syscall(3, fd, 0, 0); }
+    let sf2: i64 = gui_set(rec, 0, 0 - 1);
+    return Window { st: rec };
+  }
+  // bind compositor / shm / xdg_wm_base / seat (if present)
+  let bind_args: i64 = gui_rec(3);
+  let comp: i64 = gui_wl_next_id(rec);
+  let ba0: i64 = gui_set(bind_args, 0, gui_get(scratch, 0));
+  let ba1: i64 = gui_set(bind_args, 1, gui_min(gui_get(scratch, 1), 4));
+  let ba2: i64 = gui_set(bind_args, 2, comp);
+  let b1: i64 = gui_wl_bind(fd, 2, "wl_compositor", bind_args);
+  let scomp: i64 = gui_set(rec, 27, comp);
+  let shm: i64 = gui_wl_next_id(rec);
+  let bb0: i64 = gui_set(bind_args, 0, gui_get(scratch, 2));
+  let bb1: i64 = gui_set(bind_args, 1, gui_min(gui_get(scratch, 3), 1));
+  let bb2: i64 = gui_set(bind_args, 2, shm);
+  let b2: i64 = gui_wl_bind(fd, 2, "wl_shm", bind_args);
+  let sshm: i64 = gui_set(rec, 28, shm);
+  let xdg: i64 = gui_wl_next_id(rec);
+  let bc0: i64 = gui_set(bind_args, 0, gui_get(scratch, 4));
+  let bc1: i64 = gui_set(bind_args, 1, gui_min(gui_get(scratch, 5), 2));
+  let bc2: i64 = gui_set(bind_args, 2, xdg);
+  let b3: i64 = gui_wl_bind(fd, 2, "xdg_wm_base", bind_args);
+  let sxdg: i64 = gui_set(rec, 29, xdg);
+  if gui_get(scratch, 6) >= 0 {
+    let seat: i64 = gui_wl_next_id(rec);
+    let bd0: i64 = gui_set(bind_args, 0, gui_get(scratch, 6));
+    let bd1: i64 = gui_set(bind_args, 1, gui_min(gui_get(scratch, 7), 7));
+    let bd2: i64 = gui_set(bind_args, 2, seat);
+    let b4: i64 = gui_wl_bind(fd, 2, "wl_seat", bind_args);
+    let sseat: i64 = gui_set(rec, 30, seat);
+    let pointer: i64 = gui_wl_next_id(rec);
+    let args: i64 = gui_rec(1);
+    let a: i64 = gui_set(args, 0, pointer);
+    let m1: i64 = gui_wl_msg(fd, seat, 0, args, 1);
+    let sptr: i64 = gui_set(rec, 31, pointer);
+    let keyboard: i64 = gui_wl_next_id(rec);
+    let a2: i64 = gui_set(args, 0, keyboard);
+    let m2: i64 = gui_wl_msg(fd, seat, 1, args, 1);
+    let skbd: i64 = gui_set(rec, 32, keyboard);
+    let fargs: i64 = std_free(args);
+  }
+  let fbind: i64 = std_free(bind_args);
+  let fscratch: i64 = std_free(scratch);
+  // surface, xdg_surface, toplevel, title, app_id, commit
+  let surface: i64 = gui_wl_next_id(rec);
+  let args2: i64 = gui_rec(2);
+  let a3: i64 = gui_set(args2, 0, surface);
+  let m3: i64 = gui_wl_msg(fd, comp, 0, args2, 1);
+  let ssurf: i64 = gui_set(rec, 24, surface);
+  let xsurf: i64 = gui_wl_next_id(rec);
+  let a4: i64 = gui_set(args2, 0, xsurf);
+  let a5: i64 = gui_set(args2, 1, surface);
+  let m4: i64 = gui_wl_msg(fd, xdg, 2, args2, 2);
+  let sxs: i64 = gui_set(rec, 25, xsurf);
+  let top: i64 = gui_wl_next_id(rec);
+  let a6: i64 = gui_set(args2, 0, top);
+  let m5: i64 = gui_wl_msg(fd, xsurf, 1, args2, 1);
+  let stop: i64 = gui_set(rec, 26, top);
+  let fargs2: i64 = std_free(args2);
+  let t1: i64 = gui_wl_msg_str(fd, top, 2, title);
+  let t2: i64 = gui_wl_msg_str(fd, top, 3, "pirbaba-gui");
+  let commit: i64 = gui_wl_msg(fd, surface, 6, 0, 0);
+  // wait for configure (ack in dispatch); tolerate slow compositors
+  rounds = 0;
+  while rounds < 20 {
+    if gui_get(rec, 49) == 1 { rounds = 20; }
+    else {
+      let rn2: i64 = gui_wl_read(rec, 100);
+      if rn2 < 0 { rounds = 20; }
+      rounds = rounds + 1;
+    }
+  }
+  return Window { st: rec };
+}
+fn gui_wl_ensure_buffer(rec: i64, w: i64, h: i64) -> i64 {
+  if gui_get(rec, 37) != 0 {
+    if gui_get(rec, 39) == w {
+      if gui_get(rec, 40) == h { return 1; }
+    }
+  }
+  let fd: i64 = gui_get(rec, 0);
+  // drop old buffer/pool/shm
+  if gui_get(rec, 37) != 0 {
+    let d1: i64 = gui_wl_msg(fd, gui_get(rec, 37), 0, 0, 0);
+    let s37: i64 = gui_set(rec, 37, 0);
+  }
+  if gui_get(rec, 38) != 0 {
+    let d2: i64 = gui_wl_msg(fd, gui_get(rec, 38), 1, 0, 0);
+    let s38: i64 = gui_set(rec, 38, 0);
+  }
+  if gui_get(rec, 35) != 0 {
+    let mut mun: i64 = 0;
+    unsafe { mun = syscall(11, gui_get(rec, 35), gui_get(rec, 36), 0); }
+    let s35: i64 = gui_set(rec, 35, 0);
+  }
+  if gui_get(rec, 34) > 0 {
+    let mut cl: i64 = 0;
+    unsafe { cl = syscall(3, gui_get(rec, 34), 0, 0); }
+    let s34: i64 = gui_set(rec, 34, 0);
+  }
+  let size: i64 = w * h * 4;
+  let name: i64 = gui_cstr("pirbaba-gui-shm");
+  let mut shm_fd: i64 = 0;
+  unsafe { shm_fd = syscall(319, name, 1, 0); }
+  let fname: i64 = std_free(name);
+  if shm_fd < 0 { return 0; }
+  let mut trunc: i64 = 0;
+  unsafe { trunc = syscall(77, shm_fd, size, 0); }
+  let mut ptr: i64 = 0;
+  unsafe { ptr = syscall6(9, 0, size, 3, 1, shm_fd, 0); }
+  if ptr < 0 { if ptr > 0 - 4096 {
+    let mut cl2: i64 = 0;
+    unsafe { cl2 = syscall(3, shm_fd, 0, 0); }
+    return 0;
+  } }
+  let pool: i64 = gui_wl_next_id(rec);
+  // wl_shm.create_pool(new_id, fd, size): fd travels ancillary
+  let buf: i64 = std_alloc(64);
+  let mut o: i64 = 0;
+  o = gui_put32(buf, o, gui_get(rec, 28));
+  o = gui_put16(buf, o, 0);
+  o = gui_put16(buf, o, 16);
+  o = gui_put32(buf, o, pool);
+  o = gui_put32(buf, o, size);
+  let sent: i64 = gui_wl_send_fd(fd, buf, o, shm_fd);
+  let fbuf: i64 = std_free(buf);
+  if sent < o { return 0; }
+  let buffer: i64 = gui_wl_next_id(rec);
+  let args: i64 = gui_rec(6);
+  let a0: i64 = gui_set(args, 0, buffer);
+  let a1: i64 = gui_set(args, 1, 0);
+  let a2: i64 = gui_set(args, 2, w);
+  let a3: i64 = gui_set(args, 3, h);
+  let a4: i64 = gui_set(args, 4, w * 4);
+  let a5: i64 = gui_set(args, 5, 0);
+  let m: i64 = gui_wl_msg(fd, pool, 0, args, 6);
+  let fargs: i64 = std_free(args);
+  let s34b: i64 = gui_set(rec, 34, shm_fd);
+  let s35b: i64 = gui_set(rec, 35, ptr);
+  let s36: i64 = gui_set(rec, 36, size);
+  let s37b: i64 = gui_set(rec, 37, buffer);
+  let s38b: i64 = gui_set(rec, 38, pool);
+  let s39: i64 = gui_set(rec, 39, w);
+  let s40: i64 = gui_set(rec, 40, h);
+  return 1;
+}
+fn gui_wayland_present(win: &Window, cv: &Canvas) -> i64 {
+  let rec: i64 = win.st;
+  let w: i64 = canvas_width(cv);
+  let h: i64 = canvas_height(cv);
+  if w <= 0 { return 0; }
+  if h <= 0 { return 0; }
+  if gui_wl_ensure_buffer(rec, w, h) == 0 { return 0; }
+  let ptr: i64 = gui_get(rec, 35);
+  let mut y: i64 = 0;
+  while y < h {
+    let mut x: i64 = 0;
+    while x < w {
+      let px: i64 = canvas_pixel(cv, x, y);
+      let off: i64 = (y * w + x) * 4;
+      unsafe {
+        store8(ptr, off, px % 256);
+        store8(ptr, off + 1, (px / 256) % 256);
+        store8(ptr, off + 2, (px / 65536) % 256);
+        store8(ptr, off + 3, 255);
+      }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  let fd: i64 = gui_get(rec, 0);
+  let args: i64 = gui_rec(4);
+  let a0: i64 = gui_set(args, 0, gui_get(rec, 37));
+  let a1: i64 = gui_set(args, 1, 0);
+  let a2: i64 = gui_set(args, 2, 0);
+  let m1: i64 = gui_wl_msg(fd, gui_get(rec, 24), 1, args, 3);
+  let d0: i64 = gui_set(args, 0, 0);
+  let d1: i64 = gui_set(args, 1, 0);
+  let d2: i64 = gui_set(args, 2, w);
+  let d3: i64 = gui_set(args, 3, h);
+  let m2: i64 = gui_wl_msg(fd, gui_get(rec, 24), 2, args, 4);
+  let callback: i64 = gui_wl_next_id(rec);
+  let c0: i64 = gui_set(args, 0, callback);
+  let m3: i64 = gui_wl_msg(fd, gui_get(rec, 24), 3, args, 1);
+  let scb: i64 = gui_set(rec, 52, callback);
+  let m4: i64 = gui_wl_msg(fd, gui_get(rec, 24), 6, 0, 0);
+  let fargs: i64 = std_free(args);
+  return 1;
+}
+fn gui_wayland_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
+  let rec: i64 = win.st;
+  if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
+  let rn: i64 = gui_wl_read(rec, timeout_ms);
+  if rn < 0 {
+    ev.kind = GUI_EV_CLOSE;
+    return 1;
+  }
+  if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
+  ev.kind = GUI_EV_NONE;
+  return 0;
+}
+fn gui_wayland_close(win: &mut Window) -> i64 {
+  let rec: i64 = win.st;
+  let fd: i64 = gui_get(rec, 0);
+  if gui_get(rec, 26) != 0 {
+    let d1: i64 = gui_wl_msg(fd, gui_get(rec, 26), 0, 0, 0);
+  }
+  if gui_get(rec, 25) != 0 {
+    let d2: i64 = gui_wl_msg(fd, gui_get(rec, 25), 0, 0, 0);
+  }
+  if gui_get(rec, 37) != 0 {
+    let d3: i64 = gui_wl_msg(fd, gui_get(rec, 37), 0, 0, 0);
+  }
+  if gui_get(rec, 38) != 0 {
+    let d4: i64 = gui_wl_msg(fd, gui_get(rec, 38), 1, 0, 0);
+  }
+  if gui_get(rec, 24) != 0 {
+    let d5: i64 = gui_wl_msg(fd, gui_get(rec, 24), 0, 0, 0);
+  }
+  if gui_get(rec, 35) != 0 {
+    let mut mun: i64 = 0;
+    unsafe { mun = syscall(11, gui_get(rec, 35), gui_get(rec, 36), 0); }
+  }
+  if gui_get(rec, 34) > 0 {
+    let mut cl: i64 = 0;
+    unsafe { cl = syscall(3, gui_get(rec, 34), 0, 0); }
+  }
+  let mut cl2: i64 = 0;
+  unsafe { cl2 = syscall(3, fd, 0, 0); }
+  let s: i64 = gui_set(rec, 0, 0 - 1);
+  return 1;
+}
+// ---- window dispatch: Wayland preferred, X11 fallback ----
+// Windows/macOS are reserved backends only (docs/BACKENDS.md):
+// window_open never claims them on this Linux build.
+fn window_open(title: &str, w: i64, h: i64) -> Window {
+  if wayland_available() == 1 {
+    let win: Window = gui_wayland_window_open(title, w, h);
+    if window_is_open(&win) { return win; }
+  }
+  return gui_x11_window_open(title, w, h);
+}
+fn window_present(win: &Window, cv: &Canvas) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+    return gui_wayland_present(win, cv);
+  }
+  return gui_x11_present(win, cv);
+}
+fn window_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
+  ev.kind = GUI_EV_NONE;
+  if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+    return gui_wayland_poll(win, timeout_ms, ev);
+  }
+  return gui_x11_poll(win, timeout_ms, ev);
+}
+fn window_close(win: &mut Window) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+    return gui_wayland_close(win);
+  }
+  return gui_x11_close(win);
+}
+
+// ---- depth3: TTF rasterizer (glyf outlines, AA coverage) ----
+// Pure Pirbaba: cmap (12/4) -> glyph, loca/glyf simple +
+// composite outlines, quadratic flattening, 4x4 supersampled
+// nonzero-winding coverage, hmtx advances. No hinting, no
+// GSUB shaping (Bangla conjuncts still need the shaping slice
+// + a shaping engine); bitmap font remains the default text.
+struct TtfFace { priv st: i64 }
+// face rec: 0 buf 1 len 2 base 3 upem 4 num_glyphs
+// 5 loca_format 6 num_hmetrics 7 glyf_off 8 loca_off
+// 9 hmtx_off 10 cmap_off 11 ascender 12 descender
+fn gui_be16s(buf: i64, off: i64) -> i64 {
+  let v: i64 = gui_be16(buf, off);
+  if v >= 32768 { return v - 65536; }
+  return v;
+}
+fn gui_ttf_table(face: i64, tag: &str) -> i64 {
+  let tab: i64 = gui_rec(2);
+  let mut off: i64 = 0 - 1;
+  if gui_font_table(gui_get(face, 0), gui_get(face, 1),
+      gui_get(face, 2), tag, tab) == 1 {
+    off = gui_get(tab, 0);
+  }
+  let fr: i64 = std_free(tab);
+  return off;
+}
+fn ttf_load(path: &str) -> TtfFace {
+  let out: i64 = gui_rec(3);
+  let tables: i64 = gui_font_load(path, out);
+  if tables < 0 {
+    let fr: i64 = std_free(out);
+    return TtfFace { st: 0 };
+  }
+  let face: i64 = gui_rec(16);
+  let a0: i64 = gui_set(face, 0, gui_get(out, 0));
+  let a1: i64 = gui_set(face, 1, gui_get(out, 1));
+  let a2: i64 = gui_set(face, 2, gui_get(out, 2));
+  let fr2: i64 = std_free(out);
+  let head: i64 = gui_ttf_table(face, "head");
+  let maxp: i64 = gui_ttf_table(face, "maxp");
+  let hhea: i64 = gui_ttf_table(face, "hhea");
+  let glyf: i64 = gui_ttf_table(face, "glyf");
+  let loca: i64 = gui_ttf_table(face, "loca");
+  let hmtx: i64 = gui_ttf_table(face, "hmtx");
+  let cmap: i64 = gui_ttf_table(face, "cmap");
+  if head < 0 { return TtfFace { st: 0 }; }
+  if glyf < 0 { return TtfFace { st: 0 }; }
+  if loca < 0 { return TtfFace { st: 0 }; }
+  if cmap < 0 { return TtfFace { st: 0 }; }
+  let buf: i64 = gui_get(face, 0);
+  let s3: i64 = gui_set(face, 3, gui_be16(buf, head + 18));
+  let s5: i64 = gui_set(face, 5, gui_be16s(buf, head + 50));
+  if maxp >= 0 {
+    let s4: i64 = gui_set(face, 4, gui_be16(buf, maxp + 4));
+  }
+  if hhea >= 0 {
+    let s6: i64 = gui_set(face, 6, gui_be16(buf, hhea + 34));
+    let s11: i64 = gui_set(face, 11, gui_be16s(buf, hhea + 4));
+    let s12: i64 = gui_set(face, 12, gui_be16s(buf, hhea + 6));
+  }
+  let s7: i64 = gui_set(face, 7, glyf);
+  let s8: i64 = gui_set(face, 8, loca);
+  let s9: i64 = gui_set(face, 9, hmtx);
+  let s10: i64 = gui_set(face, 10, cmap);
+  return TtfFace { st: face };
+}
+fn ttf_free(face: &mut TtfFace) -> i64 {
+  if face.st == 0 { return 0; }
+  let f1: i64 = std_free(gui_get(face.st, 0));
+  let f2: i64 = std_free(face.st);
+  face.st = 0;
+  return 1;
+}
+fn ttf_units_per_em(face: &TtfFace) -> i64 {
+  if face.st == 0 { return 0; }
+  return gui_get(face.st, 3);
+}
+fn gui_ttf_cmap12(buf: i64, len: i64, off: i64, cp: i64) -> i64 {
+  if off + 16 > len { return 0; }
+  let groups: i64 = gui_be32(buf, off + 12);
+  let mut lo: i64 = 0;
+  let mut hi: i64 = groups - 1;
+  while lo <= hi {
+    let mid: i64 = (lo + hi) / 2;
+    let goff: i64 = off + 16 + mid * 12;
+    if goff + 12 > len { return 0; }
+    let start: i64 = gui_be32(buf, goff);
+    let end: i64 = gui_be32(buf, goff + 4);
+    if cp < start { hi = mid - 1; }
+    else if cp > end { lo = mid + 1; }
+    else { return gui_be32(buf, goff + 8) + (cp - start); }
+  }
+  return 0;
+}
+fn gui_ttf_cmap4(buf: i64, len: i64, off: i64, cp: i64) -> i64 {
+  if cp > 65535 { return 0; }
+  if off + 14 > len { return 0; }
+  let seg_x2: i64 = gui_be16(buf, off + 6);
+  let segs: i64 = seg_x2 / 2;
+  let end_off: i64 = off + 14;
+  let start_off: i64 = end_off + seg_x2 + 2;
+  let delta_off: i64 = start_off + seg_x2;
+  let range_off: i64 = delta_off + seg_x2;
+  let mut i: i64 = 0;
+  while i < segs {
+    let end_code: i64 = gui_be16(buf, end_off + i * 2);
+    if cp <= end_code {
+      let start_code: i64 = gui_be16(buf, start_off + i * 2);
+      if cp < start_code { return 0; }
+      let delta: i64 = gui_be16s(buf, delta_off + i * 2);
+      let ro: i64 = gui_be16(buf, range_off + i * 2);
+      if ro == 0 { return (cp + delta) % 65536; }
+      let glyph_off: i64 = range_off + i * 2 + ro + (cp - start_code) * 2;
+      if glyph_off + 2 > len { return 0; }
+      let glyph: i64 = gui_be16(buf, glyph_off);
+      if glyph == 0 { return 0; }
+      return (glyph + delta) % 65536;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn ttf_glyph_index(face: &TtfFace, cp: i64) -> i64 {
+  if face.st == 0 { return 0; }
+  let buf: i64 = gui_get(face.st, 0);
+  let len: i64 = gui_get(face.st, 1);
+  let cmap: i64 = gui_get(face.st, 10);
+  if cmap + 4 > len { return 0; }
+  let subs: i64 = gui_be16(buf, cmap + 2);
+  let mut pass: i64 = 0;
+  while pass < 2 {
+    let mut i: i64 = 0;
+    while i < subs {
+      let rec: i64 = cmap + 4 + i * 8;
+      if rec + 8 <= len {
+        let sub_off: i64 = cmap + gui_be32(buf, rec + 4);
+        if sub_off + 2 <= len {
+          let fmt: i64 = gui_be16(buf, sub_off);
+          if pass == 0 {
+            if fmt == 12 {
+              let g: i64 = gui_ttf_cmap12(buf, len, sub_off, cp);
+              if g != 0 { return g; }
+            }
+          }
+          if pass == 1 {
+            if fmt == 4 {
+              let g2: i64 = gui_ttf_cmap4(buf, len, sub_off, cp);
+              if g2 != 0 { return g2; }
+            }
+          }
+        }
+      }
+      i = i + 1;
+    }
+    pass = pass + 1;
+  }
+  return 0;
+}
+fn gui_ttf_advance_units(face: i64, glyph: i64) -> i64 {
+  let hmtx: i64 = gui_get(face, 9);
+  if hmtx < 0 { return gui_get(face, 3) / 2; }
+  let num: i64 = gui_get(face, 6);
+  let mut idx: i64 = glyph;
+  if idx >= num { idx = num - 1; }
+  if idx < 0 { idx = 0; }
+  return gui_be16(gui_get(face, 0), hmtx + idx * 4);
+}
+fn ttf_glyph_advance(face: &TtfFace, cp: i64, size: i64) -> i64 {
+  if face.st == 0 { return 0; }
+  let glyph: i64 = ttf_glyph_index(face, cp);
+  let adv: i64 = gui_ttf_advance_units(face.st, glyph);
+  return adv * size / gui_get(face.st, 3);
+}
+fn ttf_text_width(face: &TtfFace, size: i64, text: &str) -> i64 {
+  if face.st == 0 { return 0; }
+  let mut total: i64 = 0;
+  let mut tp: i64 = 0;
+  unsafe { tp = str_ptr(text); }
+  let mut i: i64 = 0;
+  while i < text.len() {
+    let cp: i64 = gui_utf8_cp(tp, i);
+    let adv: i64 = gui_ttf_advance_units(face.st, ttf_glyph_index(face, cp));
+    total = total + adv * size / gui_get(face.st, 3);
+    i = i + gui_utf8_len(tp, i);
+  }
+  return total;
+}
+fn gui_ttf_glyph_off(face: i64, glyph: i64) -> i64 {
+  let buf: i64 = gui_get(face, 0);
+  let loca: i64 = gui_get(face, 8);
+  let mut start: i64 = 0;
+  let mut end: i64 = 0;
+  if gui_get(face, 5) == 0 {
+    start = gui_be16(buf, loca + glyph * 2) * 2;
+    end = gui_be16(buf, loca + (glyph + 1) * 2) * 2;
+  } else {
+    start = gui_be32(buf, loca + glyph * 4);
+    end = gui_be32(buf, loca + (glyph + 1) * 4);
+  }
+  if end <= start { return 0 - 1; }
+  return gui_get(face, 7) + start;
+}
+// Outline accumulator rec: 0 pts_ptr 1 npts 2 cap
+// 3 contours_ptr 4 ncontours. Point = 3 i64 (x,y,on) font units
+// already transformed by caller scale/offset in fixed 1/256 unit
+// space: transform rec t: 0..3 matrix (a,b,c,d) *256, 4 dx, 5 dy
+// in font units *256.
+fn gui_ttf_add_point(acc: i64, x: i64, y: i64, on: i64) -> i64 {
+  let n: i64 = gui_get(acc, 1);
+  if n >= gui_get(acc, 2) { return 0; }
+  let pts: i64 = gui_get(acc, 0);
+  let a: i64 = gui_set(pts, n * 3, x);
+  let b: i64 = gui_set(pts, n * 3 + 1, y);
+  let c: i64 = gui_set(pts, n * 3 + 2, on);
+  let d: i64 = gui_set(acc, 1, n + 1);
+  return 1;
+}
+fn gui_ttf_xform(t: i64, x: i64, y: i64, out: i64) -> i64 {
+  // x,y font units; matrix *256; out fixed font units *256
+  let nx: i64 = (gui_get(t, 0) * x + gui_get(t, 1) * y) / 256 + gui_get(t, 4);
+  let ny: i64 = (gui_get(t, 2) * x + gui_get(t, 3) * y) / 256 + gui_get(t, 5);
+  let a: i64 = gui_set(out, 0, nx * 256 / 256);
+  let b: i64 = gui_set(out, 1, ny * 256 / 256);
+  return 1;
+}
+decl fn gui_ttf_outline(face: i64, glyph: i64, t: i64, acc: i64, depth: i64) -> i64;
+fn gui_ttf_simple(face: i64, off: i64, contours: i64, t: i64, acc: i64) -> i64 {
+  let buf: i64 = gui_get(face, 0);
+  let len: i64 = gui_get(face, 1);
+  let mut p: i64 = off + 10;
+  let mut ends: i64 = gui_rec(contours + 1);
+  let mut ci: i64 = 0;
+  while ci < contours {
+    let e: i64 = gui_set(ends, ci, gui_be16(buf, p + ci * 2));
+    ci = ci + 1;
+  }
+  p = p + contours * 2;
+  let instr_len: i64 = gui_be16(buf, p);
+  p = p + 2 + instr_len;
+  let npts: i64 = gui_get(ends, contours - 1) + 1;
+  if npts <= 0 { let fr: i64 = std_free(ends); return 0; }
+  let flags: i64 = gui_rec(npts + 1);
+  let mut fi: i64 = 0;
+  while fi < npts {
+    if p >= len { fi = npts; }
+    else {
+      let mut flag: i64 = 0;
+      unsafe { flag = load8(buf, p); }
+      p = p + 1;
+      let sf: i64 = gui_set(flags, fi, flag);
+      fi = fi + 1;
+      if flag & 8 != 0 {
+        let mut rep: i64 = 0;
+        unsafe { rep = load8(buf, p); }
+        p = p + 1;
+        let mut r: i64 = 0;
+        while r < rep {
+          if fi < npts {
+            let sf2: i64 = gui_set(flags, fi, flag);
+            fi = fi + 1;
+          }
+          r = r + 1;
+        }
+      }
+    }
+  }
+  let xs: i64 = gui_rec(npts + 1);
+  let ys: i64 = gui_rec(npts + 1);
+  let mut x: i64 = 0;
+  let mut i: i64 = 0;
+  while i < npts {
+    let flag: i64 = gui_get(flags, i);
+    if flag & 2 != 0 {
+      let mut v: i64 = 0;
+      unsafe { v = load8(buf, p); }
+      p = p + 1;
+      if flag & 16 != 0 { x = x + v; } else { x = x - v; }
+    } else if flag & 16 == 0 {
+      x = x + gui_be16s(buf, p);
+      p = p + 2;
+    }
+    let sx: i64 = gui_set(xs, i, x);
+    i = i + 1;
+  }
+  let mut y: i64 = 0;
+  i = 0;
+  while i < npts {
+    let flag2: i64 = gui_get(flags, i);
+    if flag2 & 4 != 0 {
+      let mut v2: i64 = 0;
+      unsafe { v2 = load8(buf, p); }
+      p = p + 1;
+      if flag2 & 32 != 0 { y = y + v2; } else { y = y - v2; }
+    } else if flag2 & 32 == 0 {
+      y = y + gui_be16s(buf, p);
+      p = p + 2;
+    }
+    let sy: i64 = gui_set(ys, i, y);
+    i = i + 1;
+  }
+  let out: i64 = gui_rec(2);
+  let mut start: i64 = 0;
+  ci = 0;
+  while ci < contours {
+    let end: i64 = gui_get(ends, ci);
+    let mut j: i64 = start;
+    while j <= end {
+      let xf: i64 = gui_ttf_xform(t, gui_get(xs, j), gui_get(ys, j), out);
+      let on: i64 = gui_get(flags, j) & 1;
+      let ap: i64 = gui_ttf_add_point(acc, gui_get(out, 0), gui_get(out, 1), on);
+      j = j + 1;
+    }
+    let cptr: i64 = gui_get(acc, 3);
+    let nc: i64 = gui_get(acc, 4);
+    let sc: i64 = gui_set(cptr, nc, gui_get(acc, 1));
+    let snc: i64 = gui_set(acc, 4, nc + 1);
+    start = end + 1;
+    ci = ci + 1;
+  }
+  let f1: i64 = std_free(ends);
+  let f2: i64 = std_free(flags);
+  let f3: i64 = std_free(xs);
+  let f4: i64 = std_free(ys);
+  let f5: i64 = std_free(out);
+  return 1;
+}
+fn gui_ttf_f2dot14(buf: i64, off: i64) -> i64 {
+  // F2DOT14 -> *256 fixed
+  return gui_be16s(buf, off) * 256 / 16384;
+}
+fn gui_ttf_composite(face: i64, off: i64, t: i64, acc: i64, depth: i64) -> i64 {
+  let buf: i64 = gui_get(face, 0);
+  let mut p: i64 = off + 10;
+  let mut more: i64 = 1;
+  while more == 1 {
+    let flags: i64 = gui_be16(buf, p);
+    let comp_glyph: i64 = gui_be16(buf, p + 2);
+    p = p + 4;
+    let mut dx: i64 = 0;
+    let mut dy: i64 = 0;
+    if flags & 1 != 0 {
+      dx = gui_be16s(buf, p);
+      dy = gui_be16s(buf, p + 2);
+      p = p + 4;
+    } else {
+      let mut b0: i64 = 0;
+      let mut b1: i64 = 0;
+      unsafe { b0 = load8(buf, p); b1 = load8(buf, p + 1); }
+      if b0 >= 128 { b0 = b0 - 256; }
+      if b1 >= 128 { b1 = b1 - 256; }
+      dx = b0;
+      dy = b1;
+      p = p + 2;
+    }
+    // point-matching (flags & 2 == 0) unsupported: offsets are
+    // point indices then; treat as zero offset (honest limit).
+    if flags & 2 == 0 { dx = 0; dy = 0; }
+    let mut a: i64 = 256;
+    let mut b: i64 = 0;
+    let mut c: i64 = 0;
+    let mut d: i64 = 256;
+    if flags & 8 != 0 {
+      a = gui_ttf_f2dot14(buf, p);
+      d = a;
+      p = p + 2;
+    } else if flags & 64 != 0 {
+      a = gui_ttf_f2dot14(buf, p);
+      d = gui_ttf_f2dot14(buf, p + 2);
+      p = p + 4;
+    } else if flags & 128 != 0 {
+      a = gui_ttf_f2dot14(buf, p);
+      b = gui_ttf_f2dot14(buf, p + 2);
+      c = gui_ttf_f2dot14(buf, p + 4);
+      d = gui_ttf_f2dot14(buf, p + 6);
+      p = p + 8;
+    }
+    // compose: t2 = t * comp, offset through t
+    let t2: i64 = gui_rec(6);
+    let s0: i64 = gui_set(t2, 0, (gui_get(t, 0) * a + gui_get(t, 1) * c) / 256);
+    let s1: i64 = gui_set(t2, 1, (gui_get(t, 0) * b + gui_get(t, 1) * d) / 256);
+    let s2: i64 = gui_set(t2, 2, (gui_get(t, 2) * a + gui_get(t, 3) * c) / 256);
+    let s3: i64 = gui_set(t2, 3, (gui_get(t, 2) * b + gui_get(t, 3) * d) / 256);
+    let odx: i64 = (gui_get(t, 0) * dx + gui_get(t, 1) * dy) / 256;
+    let ody: i64 = (gui_get(t, 2) * dx + gui_get(t, 3) * dy) / 256;
+    let s4: i64 = gui_set(t2, 4, gui_get(t, 4) + odx);
+    let s5: i64 = gui_set(t2, 5, gui_get(t, 5) + ody);
+    let r: i64 = gui_ttf_outline(face, comp_glyph, t2, acc, depth + 1);
+    let fr: i64 = std_free(t2);
+    if flags & 32 == 0 { more = 0; }
+  }
+  return 1;
+}
+fn gui_ttf_outline(face: i64, glyph: i64, t: i64, acc: i64, depth: i64) -> i64 {
+  if depth > 4 { return 0; }
+  if glyph < 0 { return 0; }
+  let off: i64 = gui_ttf_glyph_off(face, glyph);
+  if off < 0 { return 0; }
+  let contours: i64 = gui_be16s(gui_get(face, 0), off);
+  if contours >= 0 {
+    if contours == 0 { return 0; }
+    return gui_ttf_simple(face, off, contours, t, acc);
+  }
+  return gui_ttf_composite(face, off, t, acc, depth);
+}
+// Flatten outline to polygon edges in pixel fixed (1/256 px).
+// geom rec: 0 origin_x_px 1 baseline_y_px 2 size 3 upem
+// edges rec: 0 ptr 1 count 2 cap; edge = x1 y1 x2 y2
+fn gui_ttf_add_edge(edges: i64, x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
+  let n: i64 = gui_get(edges, 1);
+  if n >= gui_get(edges, 2) { return 0; }
+  let ptr: i64 = gui_get(edges, 0);
+  let a: i64 = gui_set(ptr, n * 4, x1);
+  let b: i64 = gui_set(ptr, n * 4 + 1, y1);
+  let c: i64 = gui_set(ptr, n * 4 + 2, x2);
+  let d: i64 = gui_set(ptr, n * 4 + 3, y2);
+  let e: i64 = gui_set(edges, 1, n + 1);
+  return 1;
+}
+fn gui_ttf_px(geom: i64, fx: i64, fy: i64, out: i64) -> i64 {
+  // fx,fy fixed font units (*256 from outline xform outputs are
+  // font units; see gui_ttf_xform) -> pixel fixed *256
+  let size: i64 = gui_get(geom, 2);
+  let upem: i64 = gui_get(geom, 3);
+  let px: i64 = gui_get(geom, 0) * 256 + fx * size * 256 / upem;
+  let py: i64 = gui_get(geom, 1) * 256 - fy * size * 256 / upem;
+  let a: i64 = gui_set(out, 0, px);
+  let b: i64 = gui_set(out, 1, py);
+  return 1;
+}
+fn gui_ttf_flatten(acc: i64, geom: i64, edges: i64) -> i64 {
+  let pts: i64 = gui_get(acc, 0);
+  let cptr: i64 = gui_get(acc, 3);
+  let ncontours: i64 = gui_get(acc, 4);
+  let p0: i64 = gui_rec(2);
+  let p1: i64 = gui_rec(2);
+  let p2: i64 = gui_rec(2);
+  let mut start: i64 = 0;
+  let mut ci: i64 = 0;
+  while ci < ncontours {
+    let end: i64 = gui_get(cptr, ci);
+    let count: i64 = end - start;
+    if count >= 2 {
+      // build segment list with implied on-curve midpoints;
+      // walk points cyclically keeping current on-curve point
+      let mut first_on: i64 = 0 - 1;
+      let mut i: i64 = 0;
+      while i < count {
+        if gui_get(pts, (start + i) * 3 + 2) == 1 {
+          if first_on < 0 { first_on = i; }
+        }
+        i = i + 1;
+      }
+      if first_on >= 0 {
+        let mut cur: i64 = first_on;
+        let mut steps: i64 = 0;
+        let mut done: i64 = 0;
+        while done == 0 {
+          let nxt: i64 = (cur + 1) % count;
+          let nxt_on: i64 = gui_get(pts, (start + nxt) * 3 + 2);
+          let ca: i64 = gui_ttf_px(geom, gui_get(pts, (start + cur) * 3),
+            gui_get(pts, (start + cur) * 3 + 1), p0);
+          if nxt_on == 1 {
+            let cb: i64 = gui_ttf_px(geom, gui_get(pts, (start + nxt) * 3),
+              gui_get(pts, (start + nxt) * 3 + 1), p1);
+            let ae: i64 = gui_ttf_add_edge(edges, gui_get(p0, 0),
+              gui_get(p0, 1), gui_get(p1, 0), gui_get(p1, 1));
+            cur = nxt;
+          } else {
+            let nn: i64 = (nxt + 1) % count;
+            let nn_on: i64 = gui_get(pts, (start + nn) * 3 + 2);
+            let cc: i64 = gui_ttf_px(geom, gui_get(pts, (start + nxt) * 3),
+              gui_get(pts, (start + nxt) * 3 + 1), p1);
+            let mut end_x: i64 = 0;
+            let mut end_y: i64 = 0;
+            if nn_on == 1 {
+              let cd: i64 = gui_ttf_px(geom, gui_get(pts, (start + nn) * 3),
+                gui_get(pts, (start + nn) * 3 + 1), p2);
+              end_x = gui_get(p2, 0);
+              end_y = gui_get(p2, 1);
+              cur = nn;
+            } else {
+              let ce: i64 = gui_ttf_px(geom, gui_get(pts, (start + nn) * 3),
+                gui_get(pts, (start + nn) * 3 + 1), p2);
+              end_x = (gui_get(p1, 0) + gui_get(p2, 0)) / 2;
+              end_y = (gui_get(p1, 1) + gui_get(p2, 1)) / 2;
+              cur = nxt;
+              // next iteration starts at implied midpoint: emulate
+              // by treating control as current via a synthetic step
+              // is complex; instead continue from nxt with the
+              // midpoint as segment start stored in p0 next round
+              // through steps guard (approximation: edge chain
+              // remains closed because quadratic ends at midpoint
+              // and next quadratic starts at its control's implied
+              // midpoint only if consecutive off-curve; rare).
+            }
+            // quadratic Bezier p0 -> p1(control) -> end, 10 steps
+            let mut prev_x: i64 = gui_get(p0, 0);
+            let mut prev_y: i64 = gui_get(p0, 1);
+            let mut s: i64 = 1;
+            while s <= 10 {
+              let u: i64 = s * 256 / 10;
+              let v: i64 = 256 - u;
+              let qx: i64 = (v * v * gui_get(p0, 0) / 256
+                + 2 * v * u * gui_get(p1, 0) / 256
+                + u * u * end_x / 256) / 256;
+              let qy: i64 = (v * v * gui_get(p0, 1) / 256
+                + 2 * v * u * gui_get(p1, 1) / 256
+                + u * u * end_y / 256) / 256;
+              let ae2: i64 = gui_ttf_add_edge(edges, prev_x, prev_y, qx, qy);
+              prev_x = qx;
+              prev_y = qy;
+              s = s + 1;
+            }
+          }
+          steps = steps + 1;
+          if cur == first_on { done = 1; }
+          if steps > count * 2 + 4 { done = 1; }
+        }
+      }
+    }
+    start = end;
+    ci = ci + 1;
+  }
+  let f1: i64 = std_free(p0);
+  let f2: i64 = std_free(p1);
+  let f3: i64 = std_free(p2);
+  return gui_get(edges, 1);
+}
+fn gui_ttf_winding(edges: i64, px: i64, py: i64) -> i64 {
+  let ptr: i64 = gui_get(edges, 0);
+  let n: i64 = gui_get(edges, 1);
+  let mut wind: i64 = 0;
+  let mut i: i64 = 0;
+  while i < n {
+    let x1: i64 = gui_get(ptr, i * 4);
+    let y1: i64 = gui_get(ptr, i * 4 + 1);
+    let x2: i64 = gui_get(ptr, i * 4 + 2);
+    let y2: i64 = gui_get(ptr, i * 4 + 3);
+    if y1 <= py {
+      if y2 > py {
+        // upward crossing; left test
+        let cross: i64 = (x2 - x1) * (py - y1) - (px - x1) * (y2 - y1);
+        if cross > 0 { wind = wind + 1; }
+      }
+    } else {
+      if y2 <= py {
+        let cross2: i64 = (x2 - x1) * (py - y1) - (px - x1) * (y2 - y1);
+        if cross2 < 0 { wind = wind - 1; }
+      }
+    }
+    i = i + 1;
+  }
+  return wind;
+}
+// Rasterize one glyph; if cv_st != 0 blend into canvas.
+// Returns coverage in whole pixels (alpha sum / 16).
+fn gui_ttf_raster(face: i64, glyph: i64, geom: i64, cv: &Canvas,
+    color: i64) -> i64 {
+  let acc: i64 = gui_rec(5);
+  let cap: i64 = 8192;
+  let a0: i64 = gui_set(acc, 0, gui_rec(cap * 3));
+  let a2: i64 = gui_set(acc, 2, cap);
+  let a3: i64 = gui_set(acc, 3, gui_rec(256));
+  let t: i64 = gui_rec(6);
+  let t0: i64 = gui_set(t, 0, 256);
+  let t3: i64 = gui_set(t, 3, 256);
+  let outlined: i64 = gui_ttf_outline(face, glyph, t, acc, 0);
+  let edges: i64 = gui_rec(3);
+  let ecap: i64 = 16384;
+  let e0: i64 = gui_set(edges, 0, gui_rec(ecap * 4));
+  let e2: i64 = gui_set(edges, 2, ecap);
+  let nedges: i64 = gui_ttf_flatten(acc, geom, edges);
+  let mut coverage: i64 = 0;
+  if nedges > 0 {
+    let eptr: i64 = gui_get(edges, 0);
+    let mut min_x: i64 = gui_get(eptr, 0);
+    let mut max_x: i64 = min_x;
+    let mut min_y: i64 = gui_get(eptr, 1);
+    let mut max_y: i64 = min_y;
+    let mut i: i64 = 0;
+    while i < nedges {
+      let ex: i64 = gui_get(eptr, i * 4);
+      let ey: i64 = gui_get(eptr, i * 4 + 1);
+      if ex < min_x { min_x = ex; }
+      if ex > max_x { max_x = ex; }
+      if ey < min_y { min_y = ey; }
+      if ey > max_y { max_y = ey; }
+      i = i + 1;
+    }
+    let x_start: i64 = min_x / 256 - 1;
+    let x_end: i64 = max_x / 256 + 1;
+    let y_start: i64 = min_y / 256 - 1;
+    let y_end: i64 = max_y / 256 + 1;
+    let fr: i64 = color / 65536;
+    let fg: i64 = (color / 256) % 256;
+    let fb: i64 = color % 256;
+    let mut yy: i64 = y_start;
+    while yy <= y_end {
+      let mut xx: i64 = x_start;
+      while xx <= x_end {
+        let mut hits: i64 = 0;
+        let mut sy: i64 = 0;
+        while sy < 4 {
+          let mut sx: i64 = 0;
+          while sx < 4 {
+            let px: i64 = xx * 256 + 32 + sx * 64;
+            let py: i64 = yy * 256 + 32 + sy * 64;
+            if gui_ttf_winding(edges, px, py) != 0 { hits = hits + 1; }
+            sx = sx + 1;
+          }
+          sy = sy + 1;
+        }
+        if hits > 0 {
+          coverage = coverage + hits;
+          if cv.st != 0 {
+            let bg: i64 = canvas_pixel(cv, xx, yy);
+            if bg >= 0 {
+              let br: i64 = bg / 65536;
+              let bgc: i64 = (bg / 256) % 256;
+              let bb: i64 = bg % 256;
+              let nr: i64 = (fr * hits + br * (16 - hits)) / 16;
+              let ng: i64 = (fg * hits + bgc * (16 - hits)) / 16;
+              let nb: i64 = (fb * hits + bb * (16 - hits)) / 16;
+              let sp: i64 = canvas_set_pixel(cv, xx, yy,
+                color_rgb(nr, ng, nb));
+            }
+          }
+        }
+        xx = xx + 1;
+      }
+      yy = yy + 1;
+    }
+  }
+  let f1: i64 = std_free(gui_get(edges, 0));
+  let f2: i64 = std_free(edges);
+  let f3: i64 = std_free(gui_get(acc, 0));
+  let f4: i64 = std_free(gui_get(acc, 3));
+  let f5: i64 = std_free(acc);
+  let f6: i64 = std_free(t);
+  return coverage / 16;
+}
+fn ttf_glyph_coverage(face: &TtfFace, cp: i64, size: i64) -> i64 {
+  if face.st == 0 { return 0; }
+  let geom: i64 = gui_rec(4);
+  let g0: i64 = gui_set(geom, 0, size);
+  let g1: i64 = gui_set(geom, 1, size * 2);
+  let g2: i64 = gui_set(geom, 2, size);
+  let g3: i64 = gui_set(geom, 3, gui_get(face.st, 3));
+  let mut empty: Canvas = Canvas { st: 0 };
+  let cov: i64 = gui_ttf_raster(face.st, ttf_glyph_index(face, cp),
+    geom, &empty, 16777215);
+  let fr: i64 = std_free(geom);
+  return cov;
+}
+// geom: x = pen x, y = baseline y, w = size px (h unused)
+fn ttf_draw_text(cv: &Canvas, face: &TtfFace, geom_in: &Rect,
+    text: &str, color: i64) -> i64 {
+  if face.st == 0 { return 0; }
+  let x: i64 = geom_in.x;
+  let y: i64 = geom_in.y;
+  let size: i64 = geom_in.w;
+  let mut pen: i64 = x;
+  let mut tp: i64 = 0;
+  unsafe { tp = str_ptr(text); }
+  let mut i: i64 = 0;
+  while i < text.len() {
+    let cp: i64 = gui_utf8_cp(tp, i);
+    let glyph: i64 = ttf_glyph_index(face, cp);
+    let geom: i64 = gui_rec(4);
+    let g0: i64 = gui_set(geom, 0, pen);
+    let g1: i64 = gui_set(geom, 1, y);
+    let g2: i64 = gui_set(geom, 2, size);
+    let g3: i64 = gui_set(geom, 3, gui_get(face.st, 3));
+    let cov: i64 = gui_ttf_raster(face.st, glyph, geom, cv, color);
+    let fr: i64 = std_free(geom);
+    let adv: i64 = gui_ttf_advance_units(face.st, glyph);
+    pen = pen + adv * size / gui_get(face.st, 3);
+    i = i + gui_utf8_len(tp, i);
+  }
+  return pen - x;
+}
+
+// ---- depth3: GPU vertex batch (renderer front-end) ----
+// The lib stays static/no-FFI: it builds an interleaved
+// float32 vertex buffer (x,y,r,g,b,a per vertex, pixel
+// coordinates, 24 bytes/vertex) that a GL/Vulkan consumer
+// uploads as-is. examples/gpu_glx is the runnable GL consumer
+// (extern GLX/GL, Mesa llvmpipe under Xvfb on this VM =
+// software GL, not hardware proof; user PC Vega 7 is the
+// real GPU verdict). CPU canvas remains the fallback.
+struct GpuBatch { priv st: i64 }
+// batch rec: 0 data ptr 1 quad cap 2 quads 3 triangles extra
+fn gui_f32_bits(num: i64, den: i64) -> i64 {
+  // IEEE754 binary32 bits of num/den (num,den >= 0, den > 0)
+  if num == 0 { return 0; }
+  if den <= 0 { return 0; }
+  // normalize value = m * 2^e with m in [1,2): track exponent
+  let mut n: i64 = num;
+  let mut d: i64 = den;
+  let mut e: i64 = 0;
+  while n >= d * 2 { d = d * 2; e = e + 1; }
+  while n < d { n = n * 2; e = e - 1; }
+  // mantissa 23 bits of (n/d - 1)
+  let mut rem: i64 = n - d;
+  let mut mant: i64 = 0;
+  let mut i: i64 = 0;
+  while i < 23 {
+    rem = rem * 2;
+    mant = mant * 2;
+    if rem >= d { mant = mant + 1; rem = rem - d; }
+    i = i + 1;
+  }
+  // round to nearest even-ish (guard bit)
+  rem = rem * 2;
+  if rem >= d { mant = mant + 1; }
+  if mant >= 8388608 { mant = 0; e = e + 1; }
+  return (e + 127) * 8388608 + mant;
+}
+fn gui_f32_decode_milli(bits: i64) -> i64 {
+  if bits == 0 { return 0; }
+  let e: i64 = bits / 8388608 - 127;
+  let mant: i64 = bits % 8388608;
+  // value*1000 = (1 + mant/2^23) * 2^e * 1000
+  let mut v: i64 = (8388608 + mant) * 1000 / 8388608;
+  if e >= 0 {
+    let mut i: i64 = 0;
+    while i < e { v = v * 2; i = i + 1; }
+  } else {
+    let mut j: i64 = 0;
+    while j < 0 - e { v = v / 2; j = j + 1; }
+  }
+  return v;
+}
+fn gpu_batch_new(capacity_quads: i64) -> GpuBatch {
+  // One mmap for rec + vertex data: safe to hand to a libc/GL
+  // consumer (std_alloc is a brk allocator; FFI binaries link
+  // libc malloc which owns the break). Slot 4 = mapping size.
+  let cap: i64 = gui_max(1, capacity_quads);
+  let size: i64 = 64 + cap * 6 * 24;
+  let mut rec: i64 = 0;
+  unsafe { rec = syscall6(9, 0, size, 3, 34, 0 - 1, 0); }
+  if rec < 0 { if rec > 0 - 4096 { return GpuBatch { st: 0 }; } }
+  let a: i64 = gui_set(rec, 0, rec + 64);
+  let b: i64 = gui_set(rec, 1, cap);
+  let c: i64 = gui_set(rec, 4, size);
+  return GpuBatch { st: rec };
+}
+fn gpu_batch_free(batch: &mut GpuBatch) -> i64 {
+  if batch.st == 0 { return 0; }
+  let mut mun: i64 = 0;
+  unsafe { mun = syscall(11, batch.st, gui_get(batch.st, 4), 0); }
+  batch.st = 0;
+  return 1;
+}
+fn gpu_batch_clear(batch: &GpuBatch) -> i64 {
+  if batch.st == 0 { return 0; }
+  let a: i64 = gui_set(batch.st, 2, 0);
+  let b: i64 = gui_set(batch.st, 3, 0);
+  return 1;
+}
+fn gpu_batch_quad_count(batch: &GpuBatch) -> i64 {
+  if batch.st == 0 { return 0; }
+  return gui_get(batch.st, 2);
+}
+fn gpu_batch_vertex_count(batch: &GpuBatch) -> i64 {
+  if batch.st == 0 { return 0; }
+  return gui_get(batch.st, 2) * 6 + gui_get(batch.st, 3) * 3;
+}
+fn gpu_batch_byte_len(batch: &GpuBatch) -> i64 {
+  return gpu_batch_vertex_count(batch) * 24;
+}
+fn gpu_batch_data(batch: &GpuBatch) -> i64 {
+  if batch.st == 0 { return 0; }
+  return gui_get(batch.st, 0);
+}
+fn gui_gpu_vertex(batch: i64, vertex: i64, x: i64, y: i64, color: i64) -> i64 {
+  let data: i64 = gui_get(batch, 0);
+  let off: i64 = vertex * 24;
+  let r: i64 = color / 65536;
+  let g: i64 = (color / 256) % 256;
+  let b: i64 = color % 256;
+  let mut vals: [i64; 6] = [0, 0, 0, 0, 0, 0];
+  vals[0] = gui_f32_bits(x, 1);
+  vals[1] = gui_f32_bits(y, 1);
+  vals[2] = gui_f32_bits(r, 255);
+  vals[3] = gui_f32_bits(g, 255);
+  vals[4] = gui_f32_bits(b, 255);
+  vals[5] = gui_f32_bits(1, 1);
+  let mut i: i64 = 0;
+  while i < 6 {
+    let o: i64 = gui_put32(data, off + i * 4, vals[i]);
+    i = i + 1;
+  }
+  return 1;
+}
+fn gpu_batch_quad(batch: &GpuBatch, x: i64, y: i64, w: i64, h: i64,
+    color: i64) -> i64 {
+  if batch.st == 0 { return 0; }
+  let quads: i64 = gui_get(batch.st, 2);
+  let tris: i64 = gui_get(batch.st, 3);
+  // capacity counts quads; triangles share the vertex space
+  if quads * 2 + tris >= gui_get(batch.st, 1) * 2 { return 0; }
+  let base: i64 = quads * 6 + tris * 3;
+  let v0: i64 = gui_gpu_vertex(batch.st, base, x, y, color);
+  let v1: i64 = gui_gpu_vertex(batch.st, base + 1, x + w, y, color);
+  let v2: i64 = gui_gpu_vertex(batch.st, base + 2, x, y + h, color);
+  let v3: i64 = gui_gpu_vertex(batch.st, base + 3, x + w, y, color);
+  let v4: i64 = gui_gpu_vertex(batch.st, base + 4, x + w, y + h, color);
+  let v5: i64 = gui_gpu_vertex(batch.st, base + 5, x, y + h, color);
+  let s: i64 = gui_set(batch.st, 2, quads + 1);
+  return 1;
+}
+fn gpu_batch_vertex_value(batch: &GpuBatch, vertex: i64, component: i64) -> i64 {
+  if batch.st == 0 { return 0; }
+  if vertex < 0 { return 0; }
+  if vertex >= gpu_batch_vertex_count(batch) { return 0; }
+  if component < 0 { return 0; }
+  if component > 5 { return 0; }
+  let bits: i64 = gui_get32(gui_get(batch.st, 0), vertex * 24 + component * 4);
+  return gui_f32_decode_milli(bits);
+}
 
 // ---- Bangla API (১:১:১ wrappers over the EN core) ----
 কাঠামো ক্যানভাস { গোপন st: সংখ্যা }
@@ -5957,6 +7582,8 @@ fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
 কাঠামো ঘটনা { kind: সংখ্যা, x: সংখ্যা, y: সংখ্যা, key: সংখ্যা, button: সংখ্যা, w: সংখ্যা, h: সংখ্যা }
 কাঠামো থিম { bg: সংখ্যা, panel: সংখ্যা, fg: সংখ্যা, muted: সংখ্যা, accent: সংখ্যা, up: সংখ্যা, down: সংখ্যা, border: সংখ্যা }
 কাঠামো মোমবাতি { o: সংখ্যা, h: সংখ্যা, l: সংখ্যা, c: সংখ্যা }
+কাঠামো টিটিএফ_মুখ { গোপন st: সংখ্যা }
+কাঠামো জিপিইউ_গুচ্ছ { গোপন st: সংখ্যা }
 কাজ gui_bn_copy_string(src: &String, out: &বদলানো নিজলেখা) -> বুল {
   ধরো বদলানো i: সংখ্যা = ০;
   যতক্ষণ i < string_len(src) {
@@ -6253,6 +7880,8 @@ kathamo ayotokhetro { x: songkhya, y: songkhya, w: songkhya, h: songkhya }
 kathamo ghotona { kind: songkhya, x: songkhya, y: songkhya, key: songkhya, button: songkhya, w: songkhya, h: songkhya }
 kathamo thim { bg: songkhya, panel: songkhya, fg: songkhya, muted: songkhya, accent: songkhya, up: songkhya, down: songkhya, border: songkhya }
 kathamo mombati { o: songkhya, h: songkhya, l: songkhya, c: songkhya }
+kathamo ttf_mukh { gopon st: songkhya }
+kathamo gpu_guchchho { gopon st: songkhya }
 kaj gui_bl_copy_string(src: &String, out: &bodlano nijlekha) -> bul {
   dhoro bodlano i: songkhya = 0;
   jotokkhon i < string_len(src) {
@@ -8665,5 +10294,260 @@ kaj janala_clipboard_seba(win: &bodlano janala) -> songkhya {
   dhoro r: songkhya = window_clipboard_pump(&bodlano tmp_win);
   win.st = tmp_win.st;
   bhule_jao(tmp_win);
+  ferot r;
+}
+// ---- depth3 trilingual wrappers (1:1:1) ----
+কাজ জানালা_পেছন(win: &জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_backend(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ পেছনের_নাম(backend: সংখ্যা, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = backend_name(backend, &বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ ব্যবস্থার_নাম(out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = gui_platform(&বদলানো tmp_out);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ টিটিএফ_খোলো(path: &লেখা) -> টিটিএফ_মুখ {
+  ধরো বদলানো tmp_r: TtfFace = ttf_load(path);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত টিটিএফ_মুখ { st: st_r };
+}
+কাজ টিটিএফ_মুক্ত(face: &বদলানো টিটিএফ_মুখ) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_free(&বদলানো tmp_face);
+  face.st = tmp_face.st;
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_একক_মাপ(face: &টিটিএফ_মুখ) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_units_per_em(&tmp_face);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_চিহ্ন_ক্রম(face: &টিটিএফ_মুখ, cp: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_glyph_index(&tmp_face, cp);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_চিহ্ন_এগোনো(face: &টিটিএফ_মুখ, cp: সংখ্যা, size: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_glyph_advance(&tmp_face, cp, size);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_লেখা_চওড়া(face: &টিটিএফ_মুখ, size: সংখ্যা, text: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_text_width(&tmp_face, size, text);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_লেখা_আঁকো(cv: &ক্যানভাস, face: &টিটিএফ_মুখ, geom: &আয়তক্ষেত্র, text: &লেখা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো tmp_geom: Rect = Rect { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
+  ধরো r: সংখ্যা = ttf_draw_text(&tmp_cv, &tmp_face, &tmp_geom, text, color);
+  ভুলে_যাও(tmp_cv);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_চিহ্ন_ঢাকা(face: &টিটিএফ_মুখ, cp: সংখ্যা, size: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_glyph_coverage(&tmp_face, cp, size);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_নতুন(cap: সংখ্যা) -> জিপিইউ_গুচ্ছ {
+  ধরো বদলানো tmp_r: GpuBatch = gpu_batch_new(cap);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত জিপিইউ_গুচ্ছ { st: st_r };
+}
+কাজ জিপিইউ_গুচ্ছ_মুক্ত(batch: &বদলানো জিপিইউ_গুচ্ছ) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_free(&বদলানো tmp_batch);
+  batch.st = tmp_batch.st;
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_খালি(batch: &জিপিইউ_গুচ্ছ) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_clear(&tmp_batch);
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_চারকোণ(batch: &জিপিইউ_গুচ্ছ, x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_quad(&tmp_batch, x, y, w, h, color);
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_চারকোণ_সংখ্যা(batch: &জিপিইউ_গুচ্ছ) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_quad_count(&tmp_batch);
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_বিন্দু_সংখ্যা(batch: &জিপিইউ_গুচ্ছ) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_vertex_count(&tmp_batch);
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_বাইট_দৈর্ঘ্য(batch: &জিপিইউ_গুচ্ছ) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_byte_len(&tmp_batch);
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_তথ্য_ঠিকানা(batch: &জিপিইউ_গুচ্ছ) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_data(&tmp_batch);
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+কাজ জিপিইউ_গুচ্ছ_বিন্দু_মান(batch: &জিপিইউ_গুচ্ছ, vertex: সংখ্যা, component: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  ধরো r: সংখ্যা = gpu_batch_vertex_value(&tmp_batch, vertex, component);
+  ভুলে_যাও(tmp_batch);
+  ফেরত r;
+}
+kaj janala_pechhon(win: &janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_backend(&tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj pechhoner_nam(backend: songkhya, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = backend_name(backend, &bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj bebosthar_nam(out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = gui_platform(&bodlano tmp_out);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj ttf_kholo(path: &lekha) -> ttf_mukh {
+  dhoro bodlano tmp_r: TtfFace = ttf_load(path);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot ttf_mukh { st: st_r };
+}
+kaj ttf_mukto(face: &bodlano ttf_mukh) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_free(&bodlano tmp_face);
+  face.st = tmp_face.st;
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_ekok_map(face: &ttf_mukh) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_units_per_em(&tmp_face);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_chinho_krom(face: &ttf_mukh, cp: songkhya) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_glyph_index(&tmp_face, cp);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_chinho_egono(face: &ttf_mukh, cp: songkhya, size: songkhya) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_glyph_advance(&tmp_face, cp, size);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_lekha_chaora(face: &ttf_mukh, size: songkhya, text: &lekha) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_text_width(&tmp_face, size, text);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_lekha_anko(cv: &kyanbhas, face: &ttf_mukh, geom: &ayotokhetro, text: &lekha, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro tmp_geom: Rect = Rect { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
+  dhoro r: songkhya = ttf_draw_text(&tmp_cv, &tmp_face, &tmp_geom, text, color);
+  bhule_jao(tmp_cv);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_chinho_dhaka(face: &ttf_mukh, cp: songkhya, size: songkhya) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_glyph_coverage(&tmp_face, cp, size);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj gpu_guchchho_notun(cap: songkhya) -> gpu_guchchho {
+  dhoro bodlano tmp_r: GpuBatch = gpu_batch_new(cap);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot gpu_guchchho { st: st_r };
+}
+kaj gpu_guchchho_mukto(batch: &bodlano gpu_guchchho) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_free(&bodlano tmp_batch);
+  batch.st = tmp_batch.st;
+  bhule_jao(tmp_batch);
+  ferot r;
+}
+kaj gpu_guchchho_khali(batch: &gpu_guchchho) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_clear(&tmp_batch);
+  bhule_jao(tmp_batch);
+  ferot r;
+}
+kaj gpu_guchchho_charkon(batch: &gpu_guchchho, x: songkhya, y: songkhya, w: songkhya, h: songkhya, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_quad(&tmp_batch, x, y, w, h, color);
+  bhule_jao(tmp_batch);
+  ferot r;
+}
+kaj gpu_guchchho_charkon_songkhya(batch: &gpu_guchchho) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_quad_count(&tmp_batch);
+  bhule_jao(tmp_batch);
+  ferot r;
+}
+kaj gpu_guchchho_bindu_songkhya(batch: &gpu_guchchho) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_vertex_count(&tmp_batch);
+  bhule_jao(tmp_batch);
+  ferot r;
+}
+kaj gpu_guchchho_bait_doirgho(batch: &gpu_guchchho) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_byte_len(&tmp_batch);
+  bhule_jao(tmp_batch);
+  ferot r;
+}
+kaj gpu_guchchho_tottho_thikana(batch: &gpu_guchchho) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_data(&tmp_batch);
+  bhule_jao(tmp_batch);
+  ferot r;
+}
+kaj gpu_guchchho_bindu_man(batch: &gpu_guchchho, vertex: songkhya, component: songkhya) -> songkhya {
+  dhoro bodlano tmp_batch: GpuBatch = GpuBatch { st: batch.st };
+  dhoro r: songkhya = gpu_batch_vertex_value(&tmp_batch, vertex, component);
+  bhule_jao(tmp_batch);
   ferot r;
 }

@@ -16,7 +16,7 @@ check() { # name expected_exit cmd...
 build_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null && "$PIRBABA" build >/dev/null)
 }
-for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 tests/bn tests/banglish tests/view tests/fake_wayland; do
+for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 tests/bn tests/banglish tests/view tests/fake_wayland; do
   if build_pkg "$pkg"; then pass=$((pass+1)); echo "ok build $pkg"
   else fail=$((fail+1)); echo "FAIL build $pkg"; fi
 done
@@ -47,6 +47,14 @@ check "depth2 a11y tree" 0 examples/depth2/depth2 --a11y
 check "depth2 snap" 0 examples/depth2/depth2 --snap "$TMP/depth2.png"
 check "depth2 script drag" 0 examples/depth2/depth2 --script "drag 60 230 260 230"
 check "depth2 probe (gpu/wayland/font)" 0 examples/depth2/depth2 --probe
+check "depth3 check (ttf rasterizer/gpu batch/backend)" 42 examples/depth3/depth3 --check
+# gpu_glx needs cc + Mesa libGL/libX11 at link time; gate it
+if [ -e /usr/lib/x86_64-linux-gnu/libGL.so.1 ]; then
+  if build_pkg examples/gpu_glx; then pass=$((pass+1)); echo "ok build examples/gpu_glx"
+  else fail=$((fail+1)); echo "FAIL build examples/gpu_glx"; fi
+else
+  echo "skip gpu_glx build (no libGL.so.1)"
+fi
 # fake Wayland compositor: registry probe must see mask 15
 mkdir -p "$TMP/wl"
 tests/fake_wayland/fake_wayland "$TMP/wl/wayland-test" >"$TMP/wl.log" 2>&1 &
@@ -64,6 +72,15 @@ fi
 wl_srv=0; wait $WL_PID 2>/dev/null || wl_srv=$?
 if [ "$wl_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland server exit 42"
 else fail=$((fail+1)); echo "FAIL fake wayland server exit=$wl_srv want=42"; fi
+# fake Wayland compositor, full protocol: surface/xdg/shm pool
+# fd, presented-pixel check in compositor, injected input events
+tests/fake_wayland/fake_wayland "$TMP/wl/wayland-full" >"$TMP/wl_full.log" 2>&1 &
+WL2_PID=$!
+i=0; while [ ! -S "$TMP/wl/wayland-full" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+check "wayland window full protocol (fake compositor)" 42 env XDG_RUNTIME_DIR="$TMP/wl" WAYLAND_DISPLAY=wayland-full timeout 15 examples/depth3/depth3 --wayland
+wl2_srv=0; wait $WL2_PID 2>/dev/null || wl2_srv=$?
+if [ "$wl2_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland full server exit 42 (pixels/ack/title)"
+else fail=$((fail+1)); echo "FAIL fake wayland full server exit=$wl2_srv want=42"; cat "$TMP/wl_full.log"; fi
 if command -v Xvfb >/dev/null 2>&1; then
   Xvfb :97 -screen 0 1280x800x24 >"$TMP/xvfb.log" 2>&1 &
   XVFB_PID=$!
@@ -73,10 +90,18 @@ if command -v Xvfb >/dev/null 2>&1; then
   check "rune_switch X11 window (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/rune_switch/rune_switch --frames 20
   check "depth X11 window (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/depth/depth --frames 20
   check "depth2 X11 window (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/depth2/depth2 --frames 20
+  check "depth3 X11 window (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/depth3/depth3 --frames
+  if [ -e /usr/lib/x86_64-linux-gnu/libGL.so.1 ]; then
+    check "gpu_glx GLX render + gpu batch (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/gpu_glx/gpu_glx
+  fi
+  # G2: $XAUTHORITY honoured under xvfb-run (temp auth file)
+  if command -v xvfb-run >/dev/null 2>&1; then
+    check "hello X11 window (xvfb-run, G2 XAUTHORITY)" 42 timeout 20 xvfb-run -a examples/hello/hello --frames 20
+  fi
   # X11 CLIPBOARD selection across two processes
   env DISPLAY=:97 timeout 15 examples/depth2/depth2 --clipboard-serve "pirbaba-clip-42" >"$TMP/clip_serve.log" 2>&1 &
   CLIP_PID=$!
-  sleep 1
+  i=0; while ! grep -q "clipboard serving" "$TMP/clip_serve.log" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
   set +e
   env DISPLAY=:97 timeout 15 examples/depth2/depth2 --clipboard-get >"$TMP/clip_get" 2>&1
   clip_rc=$?

@@ -13,3 +13,6 @@ examples/depth/depth
 tests/view/gui_test_view
 examples/depth2/depth2
 tests/fake_wayland/fake_wayland
+examples/depth3/depth3
+examples/gpu_glx/gpu_glx
+examples/gpu_glx/*.pir.s

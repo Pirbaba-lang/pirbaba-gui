@@ -1,0 +1,145 @@
+use std;
+use gui;
+// Depth3 example: Wayland window backend, TTF rasterizer,
+// GPU vertex batch. Modes:
+//   --check    headless asserts (TTF + batch + backend), exit 42
+//   --wayland  open window (Wayland preferred), present pattern,
+//              poll until close; exit 42 if move/down/wheel/key
+//              events all arrived (fake compositor test)
+//   --frames N window mode like hello (X11 or Wayland)
+fn count_non_bg(cv: &Canvas, bg: i64) -> i64 {
+  let mut n: i64 = 0;
+  let mut y: i64 = 0;
+  while y < canvas_height(cv) {
+    let mut x: i64 = 0;
+    while x < canvas_width(cv) {
+      if canvas_pixel(cv, x, y) != bg { n = n + 1; }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return n;
+}
+fn check() -> i64 {
+  let mut face: TtfFace = ttf_load("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+  if ttf_units_per_em(&face) != 2048 { return 10; }
+  if ttf_glyph_index(&face, 65) == 0 { return 11; }
+  let adv_a: i64 = ttf_glyph_advance(&face, 65, 48);
+  if adv_a < 20 { return 12; }
+  if adv_a > 48 { return 13; }
+  let w_ag: i64 = ttf_text_width(&face, 48, "Ag");
+  if w_ag <= adv_a { return 14; }
+  let cov_a: i64 = ttf_glyph_coverage(&face, 65, 48);
+  print("ttf cov A="); println_i64(cov_a);
+  if cov_a < 100 { return 15; }
+  let cov_e: i64 = ttf_glyph_coverage(&face, 101, 48);
+  let cov_eacute: i64 = ttf_glyph_coverage(&face, 233, 48);
+  print("ttf cov e="); print_i64(cov_e);
+  print(" eacute="); println_i64(cov_eacute);
+  if cov_eacute <= cov_e { return 16; }
+  let cov_space: i64 = ttf_glyph_coverage(&face, 32, 48);
+  if cov_space != 0 { return 17; }
+  let mut cv: Canvas = canvas_new(320, 120);
+  let bg: i64 = color_rgb(16, 32, 48);
+  let f: i64 = canvas_fill(&cv, bg);
+  let geom: Rect = Rect { x: 10, y: 70, w: 48, h: 0 };
+  let drawn: i64 = ttf_draw_text(&cv, &face, &geom, "Agé", color_rgb(255, 128, 0));
+  print("ttf drawn width="); println_i64(drawn);
+  if drawn <= 0 { return 18; }
+  let ink: i64 = count_non_bg(&cv, bg);
+  print("ttf ink pixels="); println_i64(ink);
+  if ink < 200 { return 19; }
+  let ff: i64 = ttf_free(&mut face);
+  // Bengali glyph from Noto (no GSUB shaping, single glyph)
+  let mut bn: TtfFace = ttf_load("/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf");
+  if ttf_units_per_em(&bn) <= 0 { return 20; }
+  let cov_bn: i64 = ttf_glyph_coverage(&bn, 2437, 48);
+  print("ttf cov bengali="); println_i64(cov_bn);
+  if cov_bn <= 0 { return 21; }
+  let fb: i64 = ttf_free(&mut bn);
+  // GPU batch
+  let mut batch: GpuBatch = gpu_batch_new(16);
+  let q1: i64 = gpu_batch_quad(&batch, 10, 20, 100, 50, color_rgb(255, 128, 0));
+  let q2: i64 = gpu_batch_quad(&batch, 0, 0, 320, 200, color_rgb(16, 32, 48));
+  if gpu_batch_quad_count(&batch) != 2 { return 22; }
+  if gpu_batch_vertex_count(&batch) != 12 { return 23; }
+  if gpu_batch_byte_len(&batch) != 288 { return 24; }
+  if gpu_batch_data(&batch) == 0 { return 25; }
+  // vertex0 = (10,20, 1.0, 128/255, 0, 1.0) in milliunits
+  if gpu_batch_vertex_value(&batch, 0, 0) != 10000 { return 26; }
+  if gpu_batch_vertex_value(&batch, 0, 1) != 20000 { return 27; }
+  if gpu_batch_vertex_value(&batch, 0, 2) != 1000 { return 28; }
+  let gv: i64 = gpu_batch_vertex_value(&batch, 0, 3);
+  print("gpu batch g milli="); println_i64(gv);
+  if gv < 495 { return 29; }
+  if gv > 510 { return 30; }
+  if gpu_batch_vertex_value(&batch, 0, 4) != 0 { return 31; }
+  if gpu_batch_vertex_value(&batch, 0, 5) != 1000 { return 32; }
+  let cl: i64 = gpu_batch_clear(&batch);
+  if gpu_batch_vertex_count(&batch) != 0 { return 33; }
+  let bf: i64 = gpu_batch_free(&mut batch);
+  // backend reporting truthful
+  let mut name: String = string_new();
+  let ni: i64 = string_init(&mut name);
+  let nn: i64 = backend_name(GUI_BACKEND_WINDOWS, &mut name);
+  if nn <= 0 { return 34; }
+  let mut plat: String = string_new();
+  let pi: i64 = string_init(&mut plat);
+  if gui_platform(&mut plat) <= 0 { return 35; }
+  println("depth3 check ok");
+  return 42;
+}
+fn window_mode(frames: i64, need_events: i64) -> i64 {
+  let mut cv: Canvas = canvas_new(320, 200);
+  let f: i64 = canvas_fill(&cv, color_rgb(16, 32, 48));
+  let r: i64 = canvas_rect(&cv, 40, 40, 80, 60, color_rgb(255, 128, 0));
+  let t: i64 = canvas_text(&cv, 16, 140, "Pirbaba GUI depth3", color_rgb(255, 255, 255));
+  let mut win: Window = window_open("Pirbaba GUI depth3", 320, 200);
+  if window_is_open(&win) == false {
+    eprintln("no window backend");
+    return 4;
+  }
+  print("backend="); println_i64(window_backend(&win));
+  let pres: i64 = window_present(&win, &cv);
+  if pres != 1 { return 5; }
+  let mut mask: i64 = 0;
+  let mut polls: i64 = 0;
+  let mut running: i64 = 1;
+  while running == 1 {
+    let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+    let got: i64 = window_poll(&mut win, 100, &mut ev);
+    polls = polls + 1;
+    if got == 1 {
+      print("ev kind="); print_i64(ev.kind);
+      print(" x="); print_i64(ev.x);
+      print(" y="); print_i64(ev.y);
+      print(" key="); print_i64(ev.key);
+      print(" button="); println_i64(ev.button);
+      if ev.kind == GUI_EV_MOUSE_MOVE { if mask % 2 == 0 { mask = mask + 1; } }
+      if ev.kind == GUI_EV_MOUSE_DOWN { if (mask / 2) % 2 == 0 { mask = mask + 2; } }
+      if ev.kind == GUI_EV_WHEEL { if (mask / 4) % 2 == 0 { mask = mask + 4; } }
+      if ev.kind == GUI_EV_KEY { if ev.key == 97 { if (mask / 8) % 2 == 0 { mask = mask + 8; } } }
+      if ev.kind == GUI_EV_EXPOSE {
+        let p2: i64 = window_present(&win, &cv);
+      }
+      if ev.kind == GUI_EV_CLOSE { running = 0; }
+    }
+    if frames >= 0 { if polls >= frames { running = 0; } }
+    if polls > 200 { running = 0; }
+  }
+  print("event mask="); println_i64(mask);
+  let closed: i64 = window_close(&mut win);
+  if need_events == 1 {
+    if window_backend(&win) != GUI_BACKEND_HEADLESS { return 6; }
+    if mask != 15 { return 7; }
+  }
+  return 42;
+}
+fn main() -> i64 {
+  if args_count() > 1 {
+    if arg_eq(1, "--check") { return check(); }
+    if arg_eq(1, "--wayland") { return window_mode(0 - 1, 1); }
+    if arg_eq(1, "--frames") { return window_mode(20, 0); }
+  }
+  return window_mode(0 - 1, 0);
+}

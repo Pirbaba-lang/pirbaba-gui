@@ -575,5 +575,36 @@ fn main() -> i64 {
   if wayland_available() == 0 {
     if wayland_probe() != 0 - 1 { return 144; }
   }
+  // depth3: TTF rasterizer + GPU batch + backend names
+  let mut face: TtfFace = ttf_load(string_slice(&dejavu));
+  if ttf_units_per_em(&face) != 2048 { return 145; }
+  if ttf_glyph_index(&face, 65) == 0 { return 146; }
+  if ttf_glyph_advance(&face, 65, 48) < 20 { return 147; }
+  if ttf_text_width(&face, 48, "Ag") <= ttf_glyph_advance(&face, 65, 48) { return 148; }
+  if ttf_glyph_coverage(&face, 65, 48) < 100 { return 149; }
+  if ttf_glyph_coverage(&face, 233, 48) <= ttf_glyph_coverage(&face, 101, 48) { return 150; }
+  if ttf_glyph_coverage(&face, 32, 48) != 0 { return 151; }
+  let mut tcv: Canvas = canvas_new(200, 100);
+  let tf: i64 = canvas_fill(&tcv, color_rgb(0, 0, 0));
+  let tgeom: Rect = Rect { x: 10, y: 60, w: 48, h: 0 };
+  if ttf_draw_text(&tcv, &face, &tgeom, "Ag", color_rgb(255, 255, 255)) <= 0 { return 152; }
+  let tff: i64 = ttf_free(&mut face);
+  let mut batch: GpuBatch = gpu_batch_new(4);
+  let bq: i64 = gpu_batch_quad(&batch, 10, 20, 100, 50, color_rgb(255, 128, 0));
+  if gpu_batch_quad_count(&batch) != 1 { return 153; }
+  if gpu_batch_vertex_count(&batch) != 6 { return 154; }
+  if gpu_batch_byte_len(&batch) != 144 { return 155; }
+  if gpu_batch_data(&batch) == 0 { return 156; }
+  if gpu_batch_vertex_value(&batch, 0, 0) != 10000 { return 157; }
+  if gpu_batch_vertex_value(&batch, 0, 2) != 1000 { return 158; }
+  let bc: i64 = gpu_batch_clear(&batch);
+  if gpu_batch_vertex_count(&batch) != 0 { return 159; }
+  let bf: i64 = gpu_batch_free(&mut batch);
+  let mut bname: String = string_new();
+  let bname_i: i64 = string_init(&mut bname);
+  if backend_name(GUI_BACKEND_WAYLAND, &mut bname) != 7 { return 160; }
+  let mut plat: String = string_new();
+  let plat_i: i64 = string_init(&mut plat);
+  if gui_platform(&mut plat) <= 0 { return 161; }
   return 42;
 }

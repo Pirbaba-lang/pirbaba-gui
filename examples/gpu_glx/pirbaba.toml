@@ -1,0 +1,14 @@
+[package]
+name = "gpu_glx"
+version = "0.1.0"
+entry = "main.prr"
+output = "gpu_glx"
+# FFI link line (manifest `link`, space-separated cc tokens).
+# -l:libGL.so.1 instead of -lGL: this machine has the Mesa
+# runtime (libGL.so.1) but no libGL.so dev symlink, so plain
+# -lGL fails to link here. On a machine with libgl-dev either
+# form works; the soname form also works there.
+link = "-l:libGL.so.1 -lX11"
+
+[dependencies]
+gui = { path = "../.." }
