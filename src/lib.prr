@@ -1508,20 +1508,28 @@ fn gui_next_rid(rec: i64) -> i64 {
   let s: i64 = gui_set(rec, 6, n);
   return gui_get(rec, 4) + (n % (gui_get(rec, 5) + 1));
 }
-// read ~/.Xauthority, find MIT-MAGIC-COOKIE-1 for display num;
-// writes cookie bytes into buf (16), returns len or 0
+// read the X authority file ($XAUTHORITY, else ~/.Xauthority), find
+// MIT-MAGIC-COOKIE-1 for display num; writes cookie bytes into buf
+// (16), returns len or 0. Honouring $XAUTHORITY matters under
+// xvfb-run / ssh -X, which point it at a temp file (calculator G2).
 fn gui_xauth_cookie(disp: i64, buf: i64) -> i64 {
-  let mut home: String = string_new();
-  let hi: i64 = string_init(&mut home);
-  if env_get("HOME", &mut home) == false { return 0; }
   let mut path: String = string_new();
   let pi: i64 = string_init(&mut path);
-  let mut i: i64 = 0;
-  while i < string_len(&home) {
-    let p: bool = string_push_byte(&mut path, string_byte_at(&home, i));
-    i = i + 1;
+  let mut have_path: i64 = 0;
+  if env_get("XAUTHORITY", &mut path) {
+    if string_len(&path) > 0 { have_path = 1; }
   }
-  let suf: bool = string_push_str(&mut path, "/.Xauthority");
+  if have_path == 0 {
+    let mut home: String = string_new();
+    let hi: i64 = string_init(&mut home);
+    if env_get("HOME", &mut home) == false { return 0; }
+    let mut i: i64 = 0;
+    while i < string_len(&home) {
+      let p: bool = string_push_byte(&mut path, string_byte_at(&home, i));
+      i = i + 1;
+    }
+    let suf: bool = string_push_str(&mut path, "/.Xauthority");
+  }
   let mut data: String = string_new();
   let di: i64 = string_init(&mut data);
   let pathbuf: i64 = std_alloc(string_len(&path) + 8);
