@@ -16,7 +16,7 @@ check() { # name expected_exit cmd...
 build_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null && "$PIRBABA" build >/dev/null)
 }
-for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 examples/wayland_depth examples/shaping examples/shaped_view tests/bn tests/banglish tests/view tests/fake_wayland; do
+for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 examples/wayland_depth examples/shaping examples/shaped_view examples/focus_timer tests/bn tests/banglish tests/view tests/fake_wayland; do
   if build_pkg "$pkg"; then pass=$((pass+1)); echo "ok build $pkg"
   else fail=$((fail+1)); echo "FAIL build $pkg"; fi
 done
@@ -51,6 +51,7 @@ check "depth3 check (ttf rasterizer/gpu batch/backend)" 42 examples/depth3/depth
 check "depth4 check (wayland clipboard/text-input/scale headless)" 42 examples/wayland_depth/wayland_depth --check
 check "depth5+6 shaping corpus (GSUB/GPOS/bidi vs HarfBuzz oracle)" 42 examples/shaping/shaping --check
 check "depth6 shaped el_text declarative view" 42 examples/shaped_view/shaped_view --check
+check "depth9 headless focus/timer (repeat/cancel/one-shot/runtime)" 42 env -u DISPLAY -u WAYLAND_DISPLAY examples/focus_timer/focus_timer --check
 # gpu_glx needs cc + Mesa libGL/libX11 at link time; gate it
 if [ -e /usr/lib/x86_64-linux-gnu/libGL.so.1 ]; then
   if build_pkg examples/gpu_glx; then pass=$((pass+1)); echo "ok build examples/gpu_glx"
@@ -94,6 +95,15 @@ check "wayland depth4 clipboard/ime/scale (fake compositor)" 42 env XDG_RUNTIME_
 wl4_srv=0; wait $WL4_PID 2>/dev/null || wl4_srv=$?
 if [ "$wl4_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland depth4 server exit 42 (clipboard/ime/scale)"
 else fail=$((fail+1)); echo "FAIL fake wayland depth4 server exit=$wl4_srv want=42"; cat "$TMP/wl_d4.log"; fi
+# fake Wayland compositor, depth9: activated configure +
+# keyboard enter/leave/enter focus sequence in -> out -> in
+tests/fake_wayland/fake_wayland "$TMP/wl/wayland-focus" >"$TMP/wl_focus.log" 2>&1 &
+WL9_PID=$!
+i=0; while [ ! -S "$TMP/wl/wayland-focus" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+check "wayland depth9 focus in/out/in (fake compositor)" 42 env XDG_RUNTIME_DIR="$TMP/wl" WAYLAND_DISPLAY=wayland-focus timeout 15 examples/focus_timer/focus_timer --wayland
+wl9_srv=0; wait $WL9_PID 2>/dev/null || wl9_srv=$?
+if [ "$wl9_srv" = 42 ]; then pass=$((pass+1)); echo "ok fake wayland depth9 server exit 42 (focus)"
+else fail=$((fail+1)); echo "FAIL fake wayland depth9 server exit=$wl9_srv want=42"; cat "$TMP/wl_focus.log"; fi
 if command -v Xvfb >/dev/null 2>&1; then
   Xvfb :97 -screen 0 1280x800x24 >"$TMP/xvfb.log" 2>&1 &
   XVFB_PID=$!
@@ -127,12 +137,23 @@ if command -v Xvfb >/dev/null 2>&1; then
   clip_srv=0; wait $CLIP_PID 2>/dev/null || clip_srv=$?
   if [ "$clip_srv" = 42 ]; then pass=$((pass+1)); echo "ok X11 clipboard server exit 42"
   else fail=$((fail+1)); echo "FAIL X11 clipboard server exit=$clip_srv want=42"; cat "$TMP/clip_serve.log"; fi
+  # depth9 X11 focus: second raw-protocol connection
+  # SetInputFocus to our window then away (tests/x11_focus.py);
+  # client must see FocusIn -> FocusOut plus >=3 timer events
+  env DISPLAY=:97 timeout 15 examples/focus_timer/focus_timer --x11 >"$TMP/ft_x11.log" 2>&1 &
+  FT_PID=$!
+  i=0; while ! grep -q "x11 ready" "$TMP/ft_x11.log" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+  check "x11 focus helper SetInputFocus (second connection)" 0 env DISPLAY=:97 timeout 15 python3 tests/x11_focus.py
+  ft_rc=0; wait $FT_PID 2>/dev/null || ft_rc=$?
+  if [ "$ft_rc" = 42 ]; then pass=$((pass+1)); echo "ok X11 depth9 focus in/out + timer (Xvfb)"
+  else fail=$((fail+1)); echo "FAIL X11 depth9 focus rc=$ft_rc want=42"; cat "$TMP/ft_x11.log"; fi
   kill $XVFB_PID 2>/dev/null || true
 else
   echo "skip X11 window tests (no Xvfb)"
 fi
-# depth8 platform backends: splice module + example (subset has
-# no mod), build PE/Mach-O, host-stub execute with recording
+# depth8 platform backends: splice module + example (subset
+# mod/use exists since compiler 3af1a211; splice removal is a
+# separate gate), build PE/Mach-O, host-stub execute with recording
 # Win32/Cocoa stubs + injected input (tests/platform_verify.py).
 # NOT real Windows/macOS runs.
 cat src/platform/win32.prr examples/win32_hello/main.prr > "$TMP/win32_hello.prr"
@@ -155,7 +176,7 @@ if "$PIRBABA" build --target macos "$TMP/cocoa_parity.prr" "$TMP/cocoa_parity.ma
   pass=$((pass+1)); echo "ok build cocoa parity (Bangla/Banglish)"
 else fail=$((fail+1)); echo "FAIL build cocoa parity"; cat "$TMP/out"; fi
 check "cocoa parity + event translation host-stub" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_parity.macho" 42
-check "platform fn budget headroom (62/64 each)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('src/platform/win32.prr','src/platform/cocoa.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>62]"
+check "platform fn budget headroom (62/512 each)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('src/platform/win32.prr','src/platform/cocoa.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
 check "event kinds 11/12 trilingual consts" 0 grep -q "GUI_EV_TIMER: i64 = 12" src/lib.prr
 echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

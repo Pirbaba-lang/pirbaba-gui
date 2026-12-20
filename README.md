@@ -639,3 +639,55 @@ emission is follow-up debt).
 - **Proof**: host-stub only, extended scripted sequences
   both platforms; stub calls the real Cocoa IMPs. Real
   Windows/macOS runs still owed. Tests **66/66 local**.
+
+## Depth9 slice (2026-12-20): Linux focus + timer parity
+
+User gate: "Linux focus parity X11 Wayland focus timer
+events, tests push report creator". Package version 0.11.0.
+Event kinds 11 focus / 12 timer now emit on Linux too, same
+field convention as Win32/Cocoa (focus `button` 1 in / 0
+out, timer `key` = 1).
+
+- **X11 focus**: `FocusChangeMask` selected; FocusIn/FocusOut
+  parsed with detail filtering (Ancestor/Nonlinear only —
+  Virtual/Inferior are internal subtree moves,
+  Pointer/PointerRoot/None are not this window), deduped by
+  state; initial state from `GetInputFocus` after map, with
+  pre-reply packets queued for `window_poll` instead of
+  discarded. Clipboard pump/get queue focus packets they
+  consume instead of swallowing them.
+- **Wayland focus**: `wl_keyboard` enter/leave on our
+  surface is authoritative (serial tracked as before);
+  `xdg_toplevel` configure activated state corroborates and
+  can drive focus when no keyboard enter arrives, deduped
+  so activated + enter emits one event. Pointer enter/leave
+  is not focus.
+- **Timer**: trilingual `window_timer_set(win, ms, repeat)`
+  + `window_now_ms()` (monotonic `clock_gettime`) +
+  `window_focused(win)`, matching platform `window_ctl`
+  semantics. `window_poll` timeout is
+  `min(caller timeout, timer deadline)` on X11, Wayland and
+  headless handles; repeat re-arms drift-aware (deadline
+  advances by whole intervals, missed ones skipped),
+  one-shot disarms, `timer_set(0)` cancels. Poll-driven,
+  no thread/signal; one timer per window.
+- **Runtime**: `runtime_event` / `runtime_window_event`
+  consume focus/timer in the declarative loop (focus loss
+  clears hover/pressed/drag and suspends Wayland text-input,
+  focus gain re-enables with the remembered caret);
+  `runtime_focused` / `runtime_timer_count` getters.
+  Bangla/Banglish wrappers 1:1:1, parity asserts exit 42.
+- **Proof**: `examples/focus_timer` — headless 50 ms repeat
+  ≥3 fires + cancel + one-shot + monotonic `now_ms`; fake
+  Wayland compositor activated + keyboard leave/enter gives
+  focus in → out → in; Xvfb second raw-protocol connection
+  (`tests/x11_focus.py`, no xdotool) `SetInputFocus` to the
+  window then away gives FocusIn → FocusOut plus ≥3 timer
+  events. Platform host-stub tests re-verified green with
+  compiler `3af1a211` (`call_ptr` fix, 512-fn cap, subset
+  `mod`/`use`); splice removal / named platform API remains
+  a separate gate. Tests **72/72 local**.
+- **Honest limits**: fake compositor + Xvfb only — no real
+  Wayland compositor / desktop WM verdict yet; timer fires
+  at the app's poll cadence; X11 internal descendant focus
+  moves are suppressed by design.

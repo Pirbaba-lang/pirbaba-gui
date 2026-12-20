@@ -180,6 +180,13 @@ sthir pechhon_macos: songkhya = 4;
 // text-input-v3 IME (preedit/commit events), fractional
 // scaling (wp_fractional_scale + wp_viewport, wl_output
 // integer fallback). No DnD, no primary selection yet.
+// Depth9: Linux focus + timer parity with Win32/Cocoa.
+// GUI_EV_FOCUS button 1 = gained, 0 = lost; GUI_EV_TIMER
+// key = 1. X11 FocusChangeMask + GetInputFocus initial
+// state; Wayland wl_keyboard enter/leave is authoritative,
+// xdg_toplevel activated corroborates. One timer per window
+// (window_timer_set/window_now_ms), integrated into
+// window_poll on X11, Wayland and headless handles.
 
 struct Canvas { priv st: i64 }
 struct Window { priv st: i64 }
@@ -1534,6 +1541,129 @@ fn gui_next_rid(rec: i64) -> i64 {
   let s: i64 = gui_set(rec, 6, n);
   return gui_get(rec, 4) + (n % (gui_get(rec, 5) + 1));
 }
+// ---- depth9: Linux focus + timer parity ----
+// Common Window rec slots (X11 and Wayland records are both
+// 128 slots): 96 timer deadline ms 97 timer interval ms
+// 98 timer repeat 99 focus state (0 unknown, 1 in, 2 out)
+// 100 xdg activated (-1 unknown on Wayland, else 0/1)
+// 101 lifecycle (0 headless/failed open, 1 open, 2 closed)
+// 102..105 text-input caret x/y/w/h 106 text-input suspended
+// by focus loss 107 timer fires. X11-only queue slots are
+// 108 queue ptr 109 queue head 110 queue count.
+fn window_now_ms() -> i64 {
+  let ts: i64 = gui_rec(2);
+  let mut rc: i64 = 0;
+  unsafe { rc = syscall(228, 1, ts, 0); }
+  let now: i64 = gui_get(ts, 0) * 1000 + gui_get(ts, 1) / 1000000;
+  let fr: i64 = std_free(ts);
+  return now;
+}
+fn gui_sleep_ms(ms: i64) -> i64 {
+  if ms <= 0 { return 0; }
+  let ts: i64 = gui_rec(2);
+  let a: i64 = gui_set(ts, 0, ms / 1000);
+  let b: i64 = gui_set(ts, 1, (ms % 1000) * 1000000);
+  let mut rc: i64 = 0;
+  unsafe { rc = syscall(35, ts, 0, 0); }
+  let fr: i64 = std_free(ts);
+  return 1;
+}
+// One timer per window, matching the Win32/Cocoa window_ctl
+// timer semantics: ms <= 0 cancels, repeat != 0 re-arms,
+// expiry arrives as GUI_EV_TIMER with key = 1. Works on a
+// headless / failed-open handle until window_close; a closed
+// handle rejects it. Returns 1 on success, 0 on a null or
+// closed window.
+fn window_timer_set(win: &Window, ms: i64, repeat: i64) -> i64 {
+  if win.st == 0 { return 0; }
+  if gui_get(win.st, 101) == 2 { return 0; }
+  if ms <= 0 {
+    let a: i64 = gui_set(win.st, 96, 0);
+    let b: i64 = gui_set(win.st, 97, 0);
+    let c: i64 = gui_set(win.st, 98, 0);
+    return 1;
+  }
+  let mut rep: i64 = 0;
+  if repeat != 0 { rep = 1; }
+  let a: i64 = gui_set(win.st, 97, ms);
+  let b: i64 = gui_set(win.st, 98, rep);
+  let c: i64 = gui_set(win.st, 96, window_now_ms() + ms);
+  return 1;
+}
+fn window_focused(win: &Window) -> i64 {
+  if win.st == 0 { return 0; }
+  if gui_get(win.st, 101) == 2 { return 0; }
+  if gui_get(win.st, 99) == 1 { return 1; }
+  if gui_get(win.st, 99) == 0 {
+    if gui_get(win.st, 100) == 1 { return 1; }
+  }
+  return 0;
+}
+// Record a focus transition; returns 1 when the caller should
+// emit GUI_EV_FOCUS (state actually changed, or first known
+// state), 0 for a duplicate report of the same state.
+fn gui_window_focus_transition(rec: i64, focused: i64) -> i64 {
+  let mut state: i64 = 2;
+  if focused != 0 { state = 1; }
+  if gui_get(rec, 99) == state { return 0; }
+  let s: i64 = gui_set(rec, 99, state);
+  return 1;
+}
+fn gui_window_timer_clear(rec: i64) -> i64 {
+  let a: i64 = gui_set(rec, 96, 0);
+  let b: i64 = gui_set(rec, 97, 0);
+  let c: i64 = gui_set(rec, 98, 0);
+  return 1;
+}
+// Milliseconds window_poll may block before it must wake for
+// the timer (or the caller's own timeout). -1 = block until
+// a native event, exactly as before depth9.
+fn gui_window_poll_slice(rec: i64, timeout_ms: i64,
+    caller_deadline: i64) -> i64 {
+  let mut slice: i64 = timeout_ms;
+  if caller_deadline >= 0 {
+    slice = caller_deadline - window_now_ms();
+    if slice < 0 { slice = 0; }
+  }
+  let deadline: i64 = gui_get(rec, 96);
+  if deadline > 0 {
+    let remain: i64 = deadline - window_now_ms();
+    if remain <= 0 { return 0; }
+    if slice < 0 { return remain; }
+    if remain < slice { return remain; }
+  }
+  return slice;
+}
+// If the timer is due, fill ev (GUI_EV_TIMER, key = 1) and
+// re-arm drift-aware: the next deadline advances by whole
+// intervals from the previous deadline, skipping intervals
+// already missed instead of bursting or drifting to now.
+fn gui_window_timer_take(rec: i64, ev: &mut GuiEvent) -> i64 {
+  let deadline: i64 = gui_get(rec, 96);
+  if deadline <= 0 { return 0; }
+  let now: i64 = window_now_ms();
+  if now < deadline { return 0; }
+  ev.kind = GUI_EV_TIMER;
+  ev.x = 0;
+  ev.y = 0;
+  ev.key = 1;
+  ev.button = 0;
+  ev.w = gui_get(rec, 7);
+  ev.h = gui_get(rec, 8);
+  let fires: i64 = gui_set(rec, 107, gui_get(rec, 107) + 1);
+  if gui_get(rec, 98) != 0 {
+    let interval: i64 = gui_get(rec, 97);
+    if interval > 0 {
+      let steps: i64 = (now - deadline) / interval + 1;
+      let next: i64 = gui_set(rec, 96, deadline + steps * interval);
+      return 1;
+    }
+  }
+  let cleared: i64 = gui_window_timer_clear(rec);
+  return 1;
+}
+decl fn gui_x11_initial_focus(win: &Window) -> i64;
+decl fn gui_x11_queue_packet(win: &Window, buf: i64) -> i64;
 // read the X authority file ($XAUTHORITY, else ~/.Xauthority), find
 // MIT-MAGIC-COOKIE-1 for display num; writes cookie bytes into buf
 // (16), returns len or 0. Honouring $XAUTHORITY matters under
@@ -1659,9 +1789,10 @@ fn gui_intern_atom(fd: i64, name: &str) -> i64 {
   return atom;
 }
 fn gui_x11_window_open(title: &str, w: i64, h: i64) -> Window {
-  let rec: i64 = gui_rec(64);
+  let rec: i64 = gui_rec(128);
   let sback: i64 = gui_set(rec, 23, GUI_BACKEND_X11);
   let s0: i64 = gui_set(rec, 0, 0 - 1);
+  let squeue: i64 = gui_set(rec, 108, gui_rec(64 * 7));
   let disp: i64 = gui_display_num();
   if disp < 0 { return Window { st: rec }; }
   // AF_UNIX socket to /tmp/.X11-unix/X<disp>
@@ -1818,7 +1949,10 @@ fn gui_x11_window_open(title: &str, w: i64, h: i64) -> Window {
   c = gui_put32(cw, c, root_visual);
   c = gui_put32(cw, c, 2 + 2048);
   c = gui_put32(cw, c, color_rgb(16, 20, 28));
-  c = gui_put32(cw, c, 163917);
+  // event mask: KeyPress|ButtonPress|ButtonRelease|
+  // PointerMotion|Exposure|StructureNotify|FocusChange
+  // (depth9: FocusChangeMask = 1<<21 for GUI_EV_FOCUS)
+  c = gui_put32(cw, c, 163917 + 2097152);
   let cww: i64 = gui_write_all(fd, cw, c);
   // WM_NAME
   let prop: i64 = std_alloc(512);
@@ -1889,7 +2023,10 @@ fn gui_x11_window_open(title: &str, w: i64, h: i64) -> Window {
   m = gui_put16(mb, m, 2);
   m = gui_put32(mb, m, win);
   let mw: i64 = gui_write_all(fd, mb, m);
-  return Window { st: rec };
+  let slife: i64 = gui_set(rec, 101, 1);
+  let opened: Window = Window { st: rec };
+  let init_focus: i64 = gui_x11_initial_focus(&opened);
+  return opened;
 }
 fn window_is_open(win: &Window) -> bool {
   if win.st == 0 { return false; }
@@ -1952,25 +2089,57 @@ fn gui_keysym(win: &Window, keycode: i64) -> i64 {
   if idx < 0 { return keycode; }
   return gui_get32(ptr, idx * 4);
 }
-// poll one event; timeout_ms < 0 blocks. Returns 1 if event filled.
-fn gui_x11_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
+// Parse one 32-byte X11 packet into ev. Returns 1 when ev is
+// a deliverable event, 0 for packets handled internally
+// (selection requests, duplicate/internal focus reports...).
+fn gui_x11_parse_packet(win: &Window, buf: i64,
+    ev: &mut GuiEvent) -> i64 {
   ev.kind = GUI_EV_NONE;
-  if window_is_open(win) == false { return 0; }
-  let fd: i64 = gui_get(win.st, 0);
-  let pfd: i64 = std_alloc(16);
-  let mut o: i64 = 0;
-  o = gui_put32(pfd, o, fd);
-  o = gui_put16(pfd, o, 1);
-  o = gui_put16(pfd, o, 0);
-  let mut pr: i64 = 0; unsafe { pr = syscall(7, pfd, 1, timeout_ms); }
-  let fr: i64 = std_free(pfd);
-  if pr <= 0 { return 0; }
-  let buf: i64 = std_alloc(64);
-  let r: i64 = gui_read_exact(fd, buf, 32);
-  if r < 32 { let f2: i64 = std_free(buf); ev.kind = GUI_EV_CLOSE; return 1; }
+  ev.x = 0;
+  ev.y = 0;
+  ev.key = 0;
+  ev.button = 0;
+  ev.w = gui_get(win.st, 7);
+  ev.h = gui_get(win.st, 8);
   let mut code: i64 = 0; unsafe { code = load8(buf, 0) % 128; }
   let mut detail: i64 = 0; unsafe { detail = load8(buf, 1); }
-  if code == 12 { ev.kind = GUI_EV_EXPOSE; }
+  if code == 9 {
+    // FocusIn. detail: 0 Ancestor, 1 Virtual, 2 Inferior,
+    // 3 Nonlinear, 4 NonlinearVirtual, 5 Pointer,
+    // 6 PointerRoot, 7 None. Only Ancestor/Nonlinear mean
+    // keyboard focus entered this window from outside it;
+    // Virtual/Inferior are moves within the window subtree
+    // (already focused), Pointer/PointerRoot/None are not
+    // this window. Duplicates are deduped by state.
+    if detail == 0 {
+      if gui_window_focus_transition(win.st, 1) == 1 {
+        ev.kind = GUI_EV_FOCUS;
+        ev.button = 1;
+      }
+    }
+    if detail == 3 {
+      if gui_window_focus_transition(win.st, 1) == 1 {
+        ev.kind = GUI_EV_FOCUS;
+        ev.button = 1;
+      }
+    }
+  }
+  else if code == 10 {
+    // FocusOut, same detail filtering as FocusIn.
+    if detail == 0 {
+      if gui_window_focus_transition(win.st, 0) == 1 {
+        ev.kind = GUI_EV_FOCUS;
+        ev.button = 0;
+      }
+    }
+    if detail == 3 {
+      if gui_window_focus_transition(win.st, 0) == 1 {
+        ev.kind = GUI_EV_FOCUS;
+        ev.button = 0;
+      }
+    }
+  }
+  else if code == 12 { ev.kind = GUI_EV_EXPOSE; }
   else if code == 2 {
     ev.kind = GUI_EV_KEY;
     ev.key = gui_keysym(win, detail);
@@ -2013,9 +2182,144 @@ fn gui_x11_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
   else if code == 29 {
     let s29: i64 = gui_set(win.st, 22, 0);
   }
-  let f3: i64 = std_free(buf);
   if ev.kind == GUI_EV_NONE { return 0; }
   return 1;
+}
+fn gui_x11_queue_push(win: &Window, ev: &GuiEvent) -> i64 {
+  let q: i64 = gui_get(win.st, 108);
+  if q == 0 { return 0; }
+  let count: i64 = gui_get(win.st, 110);
+  if count >= 64 { return 0; }
+  let idx: i64 = (gui_get(win.st, 109) + count) % 64;
+  let base: i64 = idx * 7;
+  let s0: i64 = gui_set(q, base, ev.kind);
+  let s1: i64 = gui_set(q, base + 1, ev.x);
+  let s2: i64 = gui_set(q, base + 2, ev.y);
+  let s3: i64 = gui_set(q, base + 3, ev.key);
+  let s4: i64 = gui_set(q, base + 4, ev.button);
+  let s5: i64 = gui_set(q, base + 5, ev.w);
+  let s6: i64 = gui_set(q, base + 6, ev.h);
+  let sc: i64 = gui_set(win.st, 110, count + 1);
+  return 1;
+}
+fn gui_x11_queue_pop(win: &Window, ev: &mut GuiEvent) -> i64 {
+  let count: i64 = gui_get(win.st, 110);
+  if count <= 0 { return 0; }
+  let q: i64 = gui_get(win.st, 108);
+  if q == 0 { return 0; }
+  let base: i64 = gui_get(win.st, 109) * 7;
+  ev.kind = gui_get(q, base);
+  ev.x = gui_get(q, base + 1);
+  ev.y = gui_get(q, base + 2);
+  ev.key = gui_get(q, base + 3);
+  ev.button = gui_get(q, base + 4);
+  ev.w = gui_get(q, base + 5);
+  ev.h = gui_get(q, base + 6);
+  let sh: i64 = gui_set(win.st, 109, (gui_get(win.st, 109) + 1) % 64);
+  let sc: i64 = gui_set(win.st, 110, count - 1);
+  return 1;
+}
+// Parse + queue a packet consumed by another X11 reader
+// (GetInputFocus at open, clipboard pump/get) so focus and
+// other events are not lost; window_poll drains the queue.
+fn gui_x11_queue_packet(win: &Window, buf: i64) -> i64 {
+  let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0,
+    key: 0, button: 0, w: 0, h: 0 };
+  if gui_x11_parse_packet(win, buf, &mut ev) == 1 {
+    return gui_x11_queue_push(win, &ev);
+  }
+  return 0;
+}
+// GetInputFocus right after MapWindow: establishes the
+// initial focus state without inventing an event. Packets
+// that arrive before the reply (Expose, FocusIn...) are
+// queued for window_poll, not discarded.
+fn gui_x11_initial_focus(win: &Window) -> i64 {
+  let fd: i64 = gui_get(win.st, 0);
+  if fd < 0 { return 0; }
+  let req: i64 = std_alloc(16);
+  let mut o: i64 = 0;
+  o = gui_put8(req, o, 43);
+  o = gui_put8(req, o, 0);
+  o = gui_put16(req, o, 1);
+  let wr: i64 = gui_write_all(fd, req, o);
+  let fr: i64 = std_free(req);
+  let buf: i64 = std_alloc(64);
+  let mut tries: i64 = 0;
+  let mut done: i64 = 0;
+  while tries < 64 {
+    if done == 1 { tries = 64; }
+    else {
+      let r: i64 = gui_read_exact(fd, buf, 32);
+      if r < 32 { done = 1; }
+      else {
+        let mut code: i64 = 0;
+        unsafe { code = load8(buf, 0); }
+        if code == 1 {
+          // GetInputFocus reply: focus window at offset 8
+          let focus_win: i64 = gui_get32(buf, 8);
+          if focus_win == gui_get(win.st, 1) {
+            let s: i64 = gui_set(win.st, 99, 1);
+          } else {
+            if gui_get(win.st, 99) == 0 {
+              let s2: i64 = gui_set(win.st, 99, 2);
+            }
+          }
+          done = 1;
+        }
+        if code == 0 { done = 1; }
+        if code > 1 {
+          let queued: i64 = gui_x11_queue_packet(win, buf);
+        }
+      }
+      tries = tries + 1;
+    }
+  }
+  let f2: i64 = std_free(buf);
+  return window_focused(win);
+}
+// poll one event; timeout_ms < 0 blocks. Returns 1 if event
+// filled. Depth9: the wait wakes for the window timer, and
+// internally-handled packets do not consume the timeout.
+fn gui_x11_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
+  ev.kind = GUI_EV_NONE;
+  if window_is_open(win) == false { return 0; }
+  if gui_x11_queue_pop(win, ev) == 1 { return 1; }
+  let fd: i64 = gui_get(win.st, 0);
+  let mut caller_deadline: i64 = 0 - 1;
+  if timeout_ms >= 0 { caller_deadline = window_now_ms() + timeout_ms; }
+  let mut running: i64 = 1;
+  while running == 1 {
+    let slice: i64 = gui_window_poll_slice(win.st, timeout_ms,
+      caller_deadline);
+    let pfd: i64 = std_alloc(16);
+    let mut o: i64 = 0;
+    o = gui_put32(pfd, o, fd);
+    o = gui_put16(pfd, o, 1);
+    o = gui_put16(pfd, o, 0);
+    let mut pr: i64 = 0; unsafe { pr = syscall(7, pfd, 1, slice); }
+    let fr: i64 = std_free(pfd);
+    if pr > 0 {
+      let buf: i64 = std_alloc(64);
+      let r: i64 = gui_read_exact(fd, buf, 32);
+      if r < 32 {
+        let f2: i64 = std_free(buf);
+        ev.kind = GUI_EV_CLOSE;
+        return 1;
+      }
+      let parsed: i64 = gui_x11_parse_packet(win, buf, ev);
+      let f3: i64 = std_free(buf);
+      if parsed == 1 { return 1; }
+      if timeout_ms == 0 { return 0; }
+    } else {
+      if gui_window_timer_take(win.st, ev) == 1 { return 1; }
+      if caller_deadline >= 0 {
+        if window_now_ms() >= caller_deadline { return 0; }
+      }
+      if timeout_ms == 0 { return 0; }
+    }
+  }
+  return 0;
 }
 fn gui_x11_close(win: &mut Window) -> i64 {
   if window_is_open(win) == false { return 0; }
@@ -2027,8 +2331,12 @@ fn gui_x11_close(win: &mut Window) -> i64 {
   o = gui_put16(buf, o, 2);
   o = gui_put32(buf, o, gui_get(win.st, 1));
   let wr: i64 = gui_write_all(fd, buf, o);
+  let fbuf: i64 = std_free(buf);
   let mut cl: i64 = 0; unsafe { cl = syscall(3, fd, 0, 0); }
   let s: i64 = gui_set(win.st, 0, 0 - 1);
+  let slife: i64 = gui_set(win.st, 101, 2);
+  let sfocus: i64 = gui_set(win.st, 99, 2);
+  let stimer: i64 = gui_window_timer_clear(win.st);
   return 1;
 }
 
@@ -3668,11 +3976,14 @@ fn spring_settled(s: &Spring, target: i64) -> i64 {
 // 5 hover rec 6 pressed rec 7 time ms 8 entries ptr 9 entry n 10 dt
 // 11 announce ptr 12 announce len 13 last value 14 last scroll y
 // 15 input ptr 16 input len
+// Depth9: 30 OS window focus (0 unknown, 1 in, 2 out)
+// 31 timer fires 32 last timer window_now_ms
+// 33 focus transitions
 // Entry (16 slots): 0 hash 1 x256 2 y256 3 w256 4 h256
 // 5 vx 6 vy 7 vw 8 vh 9 knob256 10 knob v 11 init
 // 12 retained scroll x 13 retained scroll y 14 scroll init
 fn runtime_new() -> ViewRuntime {
-  let rec: i64 = gui_rec(32);
+  let rec: i64 = gui_rec(48);
   let entries: i64 = gui_rec(512 * 16);
   let a: i64 = gui_set(rec, 8, entries);
   return ViewRuntime { st: rec };
@@ -4115,6 +4426,50 @@ fn runtime_text(rt: &mut ViewRuntime, root: &El, text: &str) -> i64 {
   }
   let fr: i64 = std_free(out);
   return action;
+}
+// Depth9 runtime focus/timer handling. Feed GUI_EV_FOCUS /
+// GUI_EV_TIMER events from window_poll here (or use
+// runtime_window_event, which also suspends Wayland text
+// input on focus loss). Element keyboard focus is separate
+// and is preserved across OS focus loss; hover/pressed/drag
+// are cleared so nothing sticks while unfocused. Returns
+// the event kind when handled, 0 for other kinds.
+fn runtime_event(rt: &mut ViewRuntime, root: &El,
+    ev: &GuiEvent) -> i64 {
+  if rt.st == 0 { return 0; }
+  if ev.kind == GUI_EV_FOCUS {
+    let mut state: i64 = 2;
+    if ev.button != 0 { state = 1; }
+    if gui_get(rt.st, 30) != state {
+      let s30: i64 = gui_set(rt.st, 30, state);
+      let s33: i64 = gui_set(rt.st, 33, gui_get(rt.st, 33) + 1);
+    }
+    if state == 2 {
+      let sh: i64 = gui_set(rt.st, 5, 0);
+      let sp: i64 = gui_set(rt.st, 6, 0);
+      let sd: i64 = gui_set(rt.st, 17, 0);
+      let sd2: i64 = gui_set(rt.st, 18, 0);
+      let sd3: i64 = gui_set(rt.st, 24, 0);
+    }
+    return GUI_EV_FOCUS;
+  }
+  if ev.kind == GUI_EV_TIMER {
+    let s31: i64 = gui_set(rt.st, 31, gui_get(rt.st, 31) + 1);
+    let s32: i64 = gui_set(rt.st, 32, window_now_ms());
+    return GUI_EV_TIMER;
+  }
+  return 0;
+}
+// 1 when the OS window is known focused (distinct from
+// element focus: runtime_focused_action).
+fn runtime_focused(rt: &ViewRuntime) -> i64 {
+  if rt.st == 0 { return 0; }
+  if gui_get(rt.st, 30) == 1 { return 1; }
+  return 0;
+}
+fn runtime_timer_count(rt: &ViewRuntime) -> i64 {
+  if rt.st == 0 { return 0; }
+  return gui_get(rt.st, 31);
 }
 fn runtime_key(rt: &mut ViewRuntime, root: &El, key: i64) -> i64 {
   if key == 9 { let a: i64 = runtime_focus_next(rt, root); return 0; }
@@ -5927,6 +6282,12 @@ fn window_clipboard_pump(win: &mut Window) -> i64 {
   if code == 29 {
     let s: i64 = gui_set(win.st, 22, 0);
   }
+  if code != 30 {
+    if code != 29 {
+      // depth9: do not swallow focus/other events here
+      let queued: i64 = gui_x11_queue_packet(win, buf);
+    }
+  }
   let f3: i64 = std_free(buf);
   return served;
 }
@@ -5968,6 +6329,11 @@ fn gui_x11_clipboard_get_once(win: &mut Window, out: &mut String) -> i64 {
             // we own it ourselves: serve, then notify arrives
             let served: i64 = gui_x11_serve_selection(win, ev);
           }
+          if code != 30 {
+            if code != 31 {
+              let queued: i64 = gui_x11_queue_packet(win, ev);
+            }
+          }
           if code == 31 {
             let prop: i64 = gui_get32(ev, 20);
             if prop == 0 { result = 0 - 1; }
@@ -5996,6 +6362,11 @@ fn gui_x11_clipboard_get_once(win: &mut Window, out: &mut String) -> i64 {
                     unsafe { rcode = load8(rep, 0) % 128; }
                     if rcode == 30 {
                       let served2: i64 = gui_x11_serve_selection(win, rep);
+                    }
+                    if rcode != 30 {
+                      if rcode != 1 {
+                        let queued2: i64 = gui_x11_queue_packet(win, rep);
+                      }
                     }
                     if rcode == 1 {
                       let mut format: i64 = 0;
@@ -6081,7 +6452,9 @@ fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
 // 82 delete_after 83 preedit cursor begin 84 text done serial
 // 85 text_input enabled 86 received-fd queue ptr
 // 87 fd queue head 88 fd queue count 89 previous data_source
-// 90 fractional scale seen
+// 90 fractional scale seen 91 fractional manager
+// 92 sync done 93/94 last preedit snapshot
+// Depth9 common slots 96..107: see timer/focus core above.
 // Event queue entries are 7 i64: kind x y key button w h.
 fn window_backend(win: &Window) -> i64 {
   if win.st == 0 { return GUI_BACKEND_HEADLESS; }
@@ -6475,6 +6848,37 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
   if obj == gui_get(rec, 26) {
     if opcode == 0 {
       // xdg_toplevel.configure(width, height, states)
+      // Depth9: state 4 = activated. wl_keyboard enter/leave
+      // is the authoritative focus signal; activated only
+      // corroborates (and drives focus on a seat where no
+      // keyboard enter ever arrives). Transitions dedupe
+      // through the common focus state, so an activated
+      // configure + keyboard enter pair emits one event.
+      let states_len: i64 = gui_get32(buf, pos + 16);
+      let mut activated: i64 = 0;
+      let mut si: i64 = 0;
+      while si + 4 <= states_len {
+        if gui_get32(buf, pos + 20 + si) == 4 { activated = 1; }
+        si = si + 4;
+      }
+      if activated != gui_get(rec, 100) {
+        let prev_activated: i64 = gui_get(rec, 100);
+        let sa: i64 = gui_set(rec, 100, activated);
+        if activated == 1 {
+          if gui_window_focus_transition(rec, 1) == 1 {
+            let qf: i64 = gui_wl_push_ev(rec, GUI_EV_FOCUS,
+              0, 0, 0, 1);
+          }
+        }
+        if activated == 0 {
+          if prev_activated == 1 {
+            if gui_window_focus_transition(rec, 0) == 1 {
+              let qf2: i64 = gui_wl_push_ev(rec, GUI_EV_FOCUS,
+                0, 0, 0, 0);
+            }
+          }
+        }
+      }
       let w: i64 = gui_get32(buf, pos + 8);
       let h: i64 = gui_get32(buf, pos + 12);
       if w > 0 { if h > 0 {
@@ -6496,7 +6900,8 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
     return 1;
   }
   if obj == gui_get(rec, 31) {
-    // wl_pointer
+    // wl_pointer. Pointer enter/leave is NOT keyboard focus
+    // and never emits GUI_EV_FOCUS (depth9).
     if opcode == 0 {
       let ss: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
       let x: i64 = gui_wl_fixed(gui_get32(buf, pos + 16));
@@ -6534,7 +6939,9 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
   }
   if obj == gui_get(rec, 32) {
     // wl_keyboard: keymap 0 (format,fd,size) fd ancillary;
-    // enter 1 (serial,surface,keys); key 3 (serial,time,key,state)
+    // enter 1 (serial,surface,keys); leave 2 (serial,surface);
+    // key 3 (serial,time,key,state). Enter/leave on our
+    // surface is the authoritative GUI_EV_FOCUS signal.
     if opcode == 0 {
       let kfd: i64 = gui_wl_fd_pop(rec);
       if kfd >= 0 {
@@ -6544,6 +6951,21 @@ fn gui_wl_dispatch(rec: i64, buf: i64, pos: i64, size: i64) -> i64 {
     }
     if opcode == 1 {
       let ss1: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
+      if gui_get32(buf, pos + 12) == gui_get(rec, 24) {
+        if gui_window_focus_transition(rec, 1) == 1 {
+          let qf: i64 = gui_wl_push_ev(rec, GUI_EV_FOCUS,
+            0, 0, 0, 1);
+        }
+      }
+    }
+    if opcode == 2 {
+      let ss2: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
+      if gui_get32(buf, pos + 12) == gui_get(rec, 24) {
+        if gui_window_focus_transition(rec, 0) == 1 {
+          let qf2: i64 = gui_wl_push_ev(rec, GUI_EV_FOCUS,
+            0, 0, 0, 0);
+        }
+      }
     }
     if opcode == 3 {
       let ss2: i64 = gui_set(rec, 58, gui_get32(buf, pos + 8));
@@ -6822,6 +7244,7 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
   let squeue: i64 = gui_set(rec, 46, gui_rec(64 * 7));
   let sreg: i64 = gui_set(rec, 43, 2);
   let sscale: i64 = gui_set(rec, 65, 1000);
+  let sact: i64 = gui_set(rec, 100, 0 - 1);
   let scratch: i64 = gui_rec(18);
   let mut si: i64 = 0;
   while si < 18 { let ss: i64 = gui_set(scratch, si, 0 - 1); si = si + 1; }
@@ -6991,6 +7414,7 @@ fn gui_wayland_window_open(title: &str, w: i64, h: i64) -> Window {
       rounds = rounds + 1;
     }
   }
+  let slife: i64 = gui_set(rec, 101, 1);
   return Window { st: rec };
 }
 fn gui_wl_ensure_buffer(rec: i64, w: i64, h: i64) -> i64 {
@@ -7128,14 +7552,32 @@ fn gui_wayland_present(win: &Window, cv: &Canvas) -> i64 {
 }
 fn gui_wayland_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
   let rec: i64 = win.st;
-  if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
-  let rn: i64 = gui_wl_read(rec, timeout_ms);
-  if rn < 0 {
-    ev.kind = GUI_EV_CLOSE;
-    return 1;
-  }
-  if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
   ev.kind = GUI_EV_NONE;
+  if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
+  let mut caller_deadline: i64 = 0 - 1;
+  if timeout_ms >= 0 { caller_deadline = window_now_ms() + timeout_ms; }
+  let mut running: i64 = 1;
+  while running == 1 {
+    let slice: i64 = gui_window_poll_slice(rec, timeout_ms,
+      caller_deadline);
+    let rn: i64 = gui_wl_read(rec, slice);
+    if rn < 0 {
+      ev.kind = GUI_EV_CLOSE;
+      ev.x = 0;
+      ev.y = 0;
+      ev.key = 0;
+      ev.button = 0;
+      ev.w = gui_get(rec, 7);
+      ev.h = gui_get(rec, 8);
+      return 1;
+    }
+    if gui_wl_queue_pop(rec, ev) == 1 { return 1; }
+    if gui_window_timer_take(rec, ev) == 1 { return 1; }
+    if timeout_ms == 0 { return 0; }
+    if caller_deadline >= 0 {
+      if window_now_ms() >= caller_deadline { return 0; }
+    }
+  }
   return 0;
 }
 fn gui_wayland_close(win: &mut Window) -> i64 {
@@ -7201,6 +7643,9 @@ fn gui_wayland_close(win: &mut Window) -> i64 {
   let mut cl2: i64 = 0;
   unsafe { cl2 = syscall(3, fd, 0, 0); }
   let s: i64 = gui_set(rec, 0, 0 - 1);
+  let slife: i64 = gui_set(rec, 101, 2);
+  let sfocus: i64 = gui_set(rec, 99, 2);
+  let stimer: i64 = gui_window_timer_clear(rec);
   return 1;
 }
 // ---- depth4: Wayland clipboard (wl_data_device) ----
@@ -7388,6 +7833,13 @@ fn window_text_input_enable(win: &Window, x: i64, y: i64,
   let m3: i64 = gui_wl_msg(fd, ti, 7, 0, 0);
   let fargs: i64 = std_free(args);
   let s85: i64 = gui_set(rec, 85, 1);
+  // depth9: remember the caret so runtime_window_event can
+  // suspend on focus loss and re-enable on focus gain
+  let scx: i64 = gui_set(rec, 102, x);
+  let scy: i64 = gui_set(rec, 103, y);
+  let scw: i64 = gui_set(rec, 104, w);
+  let sch: i64 = gui_set(rec, 105, h);
+  let ssus: i64 = gui_set(rec, 106, 0);
   return 1;
 }
 fn window_text_input_disable(win: &Window) -> i64 {
@@ -7398,6 +7850,7 @@ fn window_text_input_disable(win: &Window) -> i64 {
   let m0: i64 = gui_wl_msg(fd, gui_get(rec, 60), 2, 0, 0);
   let m1: i64 = gui_wl_msg(fd, gui_get(rec, 60), 7, 0, 0);
   let s85: i64 = gui_set(rec, 85, 0);
+  let ssus: i64 = gui_set(rec, 106, 0);
   return 1;
 }
 fn window_text_input_preedit(win: &Window, out: &mut String) -> i64 {
@@ -7457,7 +7910,17 @@ fn window_open(title: &str, w: i64, h: i64) -> Window {
     let win: Window = gui_wayland_window_open(title, w, h);
     if window_is_open(&win) { return win; }
   }
-  return gui_x11_window_open(title, w, h);
+  if gui_has_display() { return gui_x11_window_open(title, w, h); }
+  // Headless handle: no native window (window_is_open is
+  // false, backend reports headless), but the depth9 timer
+  // still works through window_poll until window_close.
+  let rec: i64 = gui_rec(128);
+  let sfd: i64 = gui_set(rec, 0, 0 - 1);
+  let sw: i64 = gui_set(rec, 7, w);
+  let sh: i64 = gui_set(rec, 8, h);
+  let sback: i64 = gui_set(rec, 23, GUI_BACKEND_HEADLESS);
+  let sfocus: i64 = gui_set(rec, 99, 2);
+  return Window { st: rec };
 }
 fn window_present(win: &Window, cv: &Canvas) -> i64 {
   if window_is_open(win) == false { return 0; }
@@ -7468,18 +7931,88 @@ fn window_present(win: &Window, cv: &Canvas) -> i64 {
 }
 fn window_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
   ev.kind = GUI_EV_NONE;
-  if window_is_open(win) == false { return 0; }
-  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
-    return gui_wayland_poll(win, timeout_ms, ev);
+  ev.x = 0;
+  ev.y = 0;
+  ev.key = 0;
+  ev.button = 0;
+  if win.st == 0 { return 0; }
+  ev.w = gui_get(win.st, 7);
+  ev.h = gui_get(win.st, 8);
+  if gui_get(win.st, 101) == 2 { return 0; }
+  if window_is_open(win) {
+    if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+      return gui_wayland_poll(win, timeout_ms, ev);
+    }
+    return gui_x11_poll(win, timeout_ms, ev);
   }
-  return gui_x11_poll(win, timeout_ms, ev);
+  // Headless / failed-open handle: only the timer can fire.
+  let mut caller_deadline: i64 = 0 - 1;
+  if timeout_ms >= 0 { caller_deadline = window_now_ms() + timeout_ms; }
+  let mut running: i64 = 1;
+  while running == 1 {
+    if gui_window_timer_take(win.st, ev) == 1 { return 1; }
+    let slice: i64 = gui_window_poll_slice(win.st, timeout_ms,
+      caller_deadline);
+    if slice == 0 { return 0; }
+    if slice < 0 {
+      // Blocking poll with no timer and no native window:
+      // sleep in chunks (nothing else can arrive).
+      let slept: i64 = gui_sleep_ms(1000);
+    } else {
+      let slept2: i64 = gui_sleep_ms(slice);
+    }
+    if gui_window_timer_take(win.st, ev) == 1 { return 1; }
+    if caller_deadline >= 0 {
+      if window_now_ms() >= caller_deadline { return 0; }
+    }
+  }
+  return 0;
 }
 fn window_close(win: &mut Window) -> i64 {
-  if window_is_open(win) == false { return 0; }
-  if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
-    return gui_wayland_close(win);
+  if win.st == 0 { return 0; }
+  if gui_get(win.st, 101) == 2 { return 0; }
+  if window_is_open(win) {
+    if gui_get(win.st, 23) == GUI_BACKEND_WAYLAND {
+      return gui_wayland_close(win);
+    }
+    return gui_x11_close(win);
   }
-  return gui_x11_close(win);
+  let slife: i64 = gui_set(win.st, 101, 2);
+  let sfocus: i64 = gui_set(win.st, 99, 2);
+  let stimer: i64 = gui_window_timer_clear(win.st);
+  return 1;
+}
+// Declarative runtime + window event bridge (depth9): feed
+// every window_poll event here. Focus/timer update runtime
+// state (see runtime_event); on focus loss an enabled
+// Wayland text-input is suspended, on focus gain it is
+// re-enabled with the remembered caret rectangle. Returns
+// the event kind for focus/timer, 0 for other kinds (the
+// app still dispatches click/move/wheel/key/text itself).
+fn runtime_window_event(rt: &mut ViewRuntime, root: &El,
+    win: &Window, ev: &GuiEvent) -> i64 {
+  let handled: i64 = runtime_event(rt, root, ev);
+  if ev.kind == GUI_EV_FOCUS {
+    if win.st != 0 {
+      if ev.button == 0 {
+        if gui_get(win.st, 85) == 1 {
+          let dis: i64 = window_text_input_disable(win);
+          let ssus: i64 = gui_set(win.st, 106, 1);
+        }
+      }
+      if ev.button != 0 {
+        if gui_get(win.st, 106) == 1 {
+          let en: i64 = window_text_input_enable(win,
+            gui_get(win.st, 102), gui_get(win.st, 103),
+            gui_get(win.st, 104), gui_get(win.st, 105));
+          if en == 1 {
+            let ssus2: i64 = gui_set(win.st, 106, 0);
+          }
+        }
+      }
+    }
+  }
+  return handled;
 }
 
 // ---- depth3: TTF rasterizer (glyf outlines, AA coverage) ----
@@ -13553,5 +14086,105 @@ kaj janala_lekha_probesh_obostha(win: &janala) -> songkhya {
   dhoro bodlano tmp_win: Window = Window { st: win.st };
   dhoro r: songkhya = window_text_input_state(&tmp_win);
   bhule_jao(tmp_win);
+  ferot r;
+}
+// ---- depth9 wrappers: focus + timer (Bangla) ----
+কাজ জানালা_সময়_বসাও(win: &জানালা, ms: সংখ্যা, repeat: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_timer_set(&tmp_win, ms, repeat);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_এখন_মিলিসেকেন্ড() -> সংখ্যা {
+  ফেরত window_now_ms();
+}
+কাজ জানালা_মনোযোগ_আছে(win: &জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_focused(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ চালক_ঘটনা(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, ev: &ঘটনা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_root: El = El { st: root.st };
+  ধরো বদলানো tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  ধরো r: সংখ্যা = runtime_event(&বদলানো tmp_rt, &tmp_root, &tmp_ev);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_root);
+  ফেরত r;
+}
+কাজ চালক_জানালা_ঘটনা(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, win: &জানালা, ev: &ঘটনা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_root: El = El { st: root.st };
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  ধরো r: সংখ্যা = runtime_window_event(&বদলানো tmp_rt, &tmp_root, &tmp_win, &tmp_ev);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_root);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ চালক_মনোযোগ_আছে(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_focused(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_সময়_সংখ্যা(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_timer_count(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+// ---- depth9 wrappers: focus + timer (Banglish) ----
+kaj janala_somoy_bosao(win: &janala, ms: songkhya, repeat: songkhya) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_timer_set(&tmp_win, ms, repeat);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_ekhon_milisekend() -> songkhya {
+  ferot window_now_ms();
+}
+kaj janala_monojog_ache(win: &janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_focused(&tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj chalok_ghotona(rt: &bodlano drishyo_chalok, root: &upadan, ev: &ghotona) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_root: El = El { st: root.st };
+  dhoro bodlano tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  dhoro r: songkhya = runtime_event(&bodlano tmp_rt, &tmp_root, &tmp_ev);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_root);
+  ferot r;
+}
+kaj chalok_janala_ghotona(rt: &bodlano drishyo_chalok, root: &upadan, win: &janala, ev: &ghotona) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_root: El = El { st: root.st };
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  dhoro r: songkhya = runtime_window_event(&bodlano tmp_rt, &tmp_root, &tmp_win, &tmp_ev);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_root);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj chalok_monojog_ache(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_focused(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_somoy_songkhya(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_timer_count(&tmp_rt);
+  bhule_jao(tmp_rt);
   ferot r;
 }

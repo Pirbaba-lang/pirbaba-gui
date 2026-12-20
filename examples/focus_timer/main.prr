@@ -1,0 +1,187 @@
+use std;
+use gui;
+// Depth9 focus + timer proof.
+//   --check   headless handle: monotonic now_ms, 50ms repeat
+//             timer (>=3 fires), cancel stops it, one-shot
+//             fires once, runtime focus/timer state. Exit 42.
+//   --wayland fake compositor: focus sequence must be
+//             in -> out -> in before close. Exit 42.
+//   --x11     real X11 (Xvfb in tests): prints ready, a
+//             second connection SetInputFocus to us then
+//             away; focus in -> out plus >=3 timer fires.
+fn collect_timers(win: &mut Window, want: i64,
+    budget_ms: i64) -> i64 {
+  let start: i64 = window_now_ms();
+  let mut timers: i64 = 0;
+  let mut running: i64 = 1;
+  while running == 1 {
+    let remain: i64 = budget_ms - (window_now_ms() - start);
+    if remain <= 0 { running = 0; }
+    else {
+      let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0,
+        key: 0, button: 0, w: 0, h: 0 };
+      let got: i64 = window_poll(win, remain, &mut ev);
+      if got == 1 {
+        if ev.kind == GUI_EV_TIMER {
+          if ev.key != 1 { return 0 - 1; }
+          timers = timers + 1;
+          if timers >= want { running = 0; }
+        }
+      }
+    }
+  }
+  return timers;
+}
+fn check_mode() -> i64 {
+  let mut win: Window = window_open("focus timer headless", 320, 200);
+  if window_is_open(&win) {
+    eprintln("check mode needs no display (headless handle)");
+    return 3;
+  }
+  let t0: i64 = window_now_ms();
+  let set1: i64 = window_timer_set(&win, 50, 1);
+  if set1 != 1 { return 4; }
+  let timers: i64 = collect_timers(&mut win, 3, 2000);
+  print("headless timers="); println_i64(timers);
+  if timers < 3 { return 5; }
+  let t1: i64 = window_now_ms();
+  if t1 < t0 + 100 { return 6; }
+  let cancel: i64 = window_timer_set(&win, 0, 0);
+  if cancel != 1 { return 7; }
+  let after: i64 = collect_timers(&mut win, 1, 160);
+  print("headless timers after cancel="); println_i64(after);
+  if after != 0 { return 8; }
+  let set2: i64 = window_timer_set(&win, 40, 0);
+  if set2 != 1 { return 9; }
+  let once: i64 = collect_timers(&mut win, 2, 400);
+  print("headless one-shot timers="); println_i64(once);
+  if once != 1 { return 10; }
+  // runtime focus/timer state via synthetic events
+  let root: El = el_text("focus timer");
+  let mut rt: ViewRuntime = runtime_new();
+  let mut ev_in: GuiEvent = GuiEvent { kind: GUI_EV_FOCUS,
+    x: 0, y: 0, key: 0, button: 1, w: 320, h: 200 };
+  let h1: i64 = runtime_window_event(&mut rt, &root, &win, &ev_in);
+  if h1 != GUI_EV_FOCUS { return 11; }
+  if runtime_focused(&rt) != 1 { return 12; }
+  let mut ev_timer: GuiEvent = GuiEvent { kind: GUI_EV_TIMER,
+    x: 0, y: 0, key: 1, button: 0, w: 320, h: 200 };
+  let h2: i64 = runtime_event(&mut rt, &root, &ev_timer);
+  if h2 != GUI_EV_TIMER { return 13; }
+  if runtime_timer_count(&rt) != 1 { return 14; }
+  let mut ev_out: GuiEvent = GuiEvent { kind: GUI_EV_FOCUS,
+    x: 0, y: 0, key: 0, button: 0, w: 320, h: 200 };
+  let h3: i64 = runtime_window_event(&mut rt, &root, &win, &ev_out);
+  if h3 != GUI_EV_FOCUS { return 15; }
+  if runtime_focused(&rt) != 0 { return 16; }
+  let closed: i64 = window_close(&mut win);
+  if closed != 1 { return 17; }
+  if window_timer_set(&win, 10, 0) != 0 { return 18; }
+  println("focus_timer check ok");
+  return 42;
+}
+fn wayland_mode() -> i64 {
+  let mut win: Window = window_open("Pirbaba GUI focus timer", 320, 200);
+  if window_is_open(&win) == false { return 3; }
+  if window_backend(&win) != GUI_BACKEND_WAYLAND { return 4; }
+  let mut cv: Canvas = canvas_new(320, 200);
+  // same pattern the fake compositor pixel-checks
+  let fill: i64 = canvas_fill(&cv, color_rgb(16, 32, 48));
+  let rect: i64 = canvas_rect(&cv, 40, 40, 80, 60,
+    color_rgb(255, 128, 0));
+  let pres: i64 = window_present(&win, &cv);
+  if pres != 1 { return 5; }
+  let mut mask: i64 = 0;
+  let mut stage: i64 = 0;
+  let mut running: i64 = 1;
+  let start: i64 = window_now_ms();
+  while running == 1 {
+    if window_now_ms() - start > 5000 { running = 0; }
+    else {
+      let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0,
+        key: 0, button: 0, w: 0, h: 0 };
+      let got: i64 = window_poll(&mut win, 500, &mut ev);
+      if got == 1 {
+        if ev.kind == GUI_EV_FOCUS {
+          print("wayland focus button="); println_i64(ev.button);
+          if stage == 0 {
+            if ev.button == 1 { mask = mask + 1; stage = 1; }
+          }
+          else if stage == 1 {
+            if ev.button == 0 { mask = mask + 2; stage = 2; }
+          }
+          else if stage == 2 {
+            if ev.button == 1 { mask = mask + 4; stage = 3; }
+          }
+        }
+        if ev.kind == GUI_EV_CLOSE { running = 0; }
+      }
+    }
+  }
+  print("wayland focus mask="); println_i64(mask);
+  if window_focused(&win) != 1 { return 6; }
+  let closed: i64 = window_close(&mut win);
+  if mask != 7 { return 7; }
+  println("focus_timer wayland ok");
+  return 42;
+}
+fn x11_mode() -> i64 {
+  let mut win: Window = window_open("Pirbaba GUI focus timer", 320, 200);
+  if window_is_open(&win) == false { return 3; }
+  if window_backend(&win) != GUI_BACKEND_X11 { return 4; }
+  let mut cv: Canvas = canvas_new(320, 200);
+  let fill: i64 = canvas_fill(&cv, color_rgb(20, 24, 32));
+  let pres: i64 = window_present(&win, &cv);
+  if pres != 1 { return 5; }
+  let set1: i64 = window_timer_set(&win, 50, 1);
+  if set1 != 1 { return 6; }
+  println("focus_timer x11 ready");
+  let mut mask: i64 = 0;
+  let mut stage: i64 = 0;
+  let mut timers: i64 = 0;
+  let mut running: i64 = 1;
+  let start: i64 = window_now_ms();
+  while running == 1 {
+    if window_now_ms() - start > 8000 { running = 0; }
+    else {
+      if mask == 3 { if timers >= 3 { running = 0; } }
+      let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0,
+        key: 0, button: 0, w: 0, h: 0 };
+      let got: i64 = window_poll(&mut win, 250, &mut ev);
+      if got == 1 {
+        if ev.kind == GUI_EV_FOCUS {
+          print("x11 focus button="); println_i64(ev.button);
+          if stage == 0 {
+            if ev.button == 1 { mask = mask + 1; stage = 1; }
+          }
+          else if stage == 1 {
+            if ev.button == 0 { mask = mask + 2; stage = 2; }
+          }
+        }
+        if ev.kind == GUI_EV_TIMER {
+          if ev.key != 1 { return 8; }
+          timers = timers + 1;
+        }
+        if ev.kind == GUI_EV_CLOSE { running = 0; }
+      }
+    }
+  }
+  print("x11 focus mask="); println_i64(mask);
+  print("x11 timers="); println_i64(timers);
+  if window_focused(&win) != 0 { return 7; }
+  let cancel: i64 = window_timer_set(&win, 0, 0);
+  let closed: i64 = window_close(&mut win);
+  if mask != 3 { return 9; }
+  if timers < 3 { return 10; }
+  println("focus_timer x11 ok");
+  return 42;
+}
+fn main() -> i64 {
+  if args_count() > 1 {
+    if arg_eq(1, "--check") { return check_mode(); }
+    if arg_eq(1, "--wayland") { return wayland_mode(); }
+    if arg_eq(1, "--x11") { return x11_mode(); }
+  }
+  eprintln("usage: focus_timer --check|--wayland|--x11");
+  return 2;
+}

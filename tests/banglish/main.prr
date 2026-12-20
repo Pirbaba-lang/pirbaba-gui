@@ -271,5 +271,43 @@ kaj mul() -> songkhya {
   dhoro lt6: songkhya = upadan_lekha_ttf(&lebel6, "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf", 32);
   jodi upadan_lekha_ttf_map(&lebel6) != 32 { ferot 83; }
   dhoro mu5: songkhya = ttf_mukto(&bodlano mukh5);
+  // depth9: focus + timer parity
+  jodi GHOTONA_MONOJOG != 11 { ferot 84; }
+  jodi GHOTONA_SOMOY != 12 { ferot 85; }
+  dhoro bodlano janala9: janala = janala_kholo("depth9", 64, 64);
+  dhoro ekhon1: songkhya = janala_ekhon_milisekend();
+  jodi ekhon1 <= 0 { ferot 86; }
+  jodi janala_somoy_bosao(&janala9, 30, 0) != 1 { ferot 87; }
+  dhoro bodlano somoy_peyechi: songkhya = 0;
+  dhoro bodlano chesta9: songkhya = 0;
+  jotokkhon chesta9 < 40 {
+    jodi somoy_peyechi == 1 { chesta9 = 40; }
+    nahole {
+      dhoro bodlano ghotona9: ghotona = ghotona { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+      dhoro peyechi9: songkhya = janala_ghotona_opekkha(&bodlano janala9, 100, &bodlano ghotona9);
+      jodi peyechi9 == 1 {
+        jodi ghotona9.kind == GHOTONA_SOMOY {
+          jodi ghotona9.key != 1 { ferot 88; }
+          somoy_peyechi = 1;
+        }
+      }
+      chesta9 = chesta9 + 1;
+    }
+  }
+  jodi somoy_peyechi != 1 { ferot 89; }
+  jodi janala_somoy_bosao(&janala9, 0, 0) != 1 { ferot 90; }
+  jodi janala_ekhon_milisekend() < ekhon1 { ferot 91; }
+  dhoro mul9: upadan = upadan_lekha("monojog");
+  dhoro bodlano chalok9: drishyo_chalok = chalok_notun();
+  dhoro monojog_bhitore: ghotona = ghotona { kind: GHOTONA_MONOJOG, x: 0, y: 0, key: 0, button: 1, w: 64, h: 64 };
+  jodi chalok_janala_ghotona(&bodlano chalok9, &mul9, &janala9, &monojog_bhitore) != GHOTONA_MONOJOG { ferot 92; }
+  jodi chalok_monojog_ache(&chalok9) != 1 { ferot 93; }
+  dhoro somoy_ghotona9: ghotona = ghotona { kind: GHOTONA_SOMOY, x: 0, y: 0, key: 1, button: 0, w: 64, h: 64 };
+  jodi chalok_ghotona(&bodlano chalok9, &mul9, &somoy_ghotona9) != GHOTONA_SOMOY { ferot 94; }
+  jodi chalok_somoy_songkhya(&chalok9) != 1 { ferot 95; }
+  dhoro monojog_baire: ghotona = ghotona { kind: GHOTONA_MONOJOG, x: 0, y: 0, key: 0, button: 0, w: 64, h: 64 };
+  jodi chalok_janala_ghotona(&bodlano chalok9, &mul9, &janala9, &monojog_baire) != GHOTONA_MONOJOG { ferot 96; }
+  jodi chalok_monojog_ache(&chalok9) != 0 { ferot 97; }
+  dhoro bondho9: songkhya = janala_bondho(&bodlano janala9);
   ferot 42;
 }

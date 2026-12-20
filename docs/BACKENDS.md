@@ -1,6 +1,6 @@
 # Window backends — what is real, what is host-stub proven
 
-Linux dispatch (`src/lib.prr`, gui 0.10.0): Wayland first when
+Linux dispatch (`src/lib.prr`, gui 0.11.0): Wayland first when
 `$WAYLAND_DISPLAY` resolves to a live socket, X11 fallback,
 headless otherwise. `window_backend(win)` reports the backend
 that actually opened; `gui_backend()` reports the preference;
@@ -8,8 +8,11 @@ that actually opened; `gui_backend()` reports the preference;
 
 Windows/macOS (depth8) are **separate subset modules**, not
 part of the Linux library: `src/lib.prr` is Linux-syscall code
-and cannot compile for the PE/Mach-O subset, and the subset
-has no `mod`/`use`/`const`/`struct`/`static mut`. Each module
+and cannot compile for the PE/Mach-O subset. Since compiler
+`3af1a211` the subset has `mod`/`use` and a 512-function cap,
+but the modules still use the splice-in shape and the
+multiplexed `window_ctl` API; migrating them to named APIs /
+`mod` is a separate gate, not done in depth9. Each module
 is spliced in front of the app and built for its target:
 
 ```sh
@@ -30,7 +33,7 @@ down/up, 6 move, 7 resize, 8 wheel, 9 text preedit,
 (0 x, 1 y, 2 key, 3 button, 4 w, 5 h), `window_close`,
 `window_scale_milli`, `window_clipboard_set/get`, and
 depth8 `window_ctl(op,a,b)` (one multiplexed fn instead of
-six named APIs, 64-fn cap): 1 timer_set(ms,repeat),
+six named APIs, from the old 64-fn cap): 1 timer_set(ms,repeat),
 2 now_ms, 3 cursor(kind), 4 title(utf8), 5 close_allow,
 6 text_get(out,cap), 7 ime_caret(x,y), 8 text_enable.
 The framebuffer is a fixed logical ARGB8888 canvas sized at
@@ -42,11 +45,42 @@ button 1 gained / 0 lost; TIMER key = 1.
 
 | Backend | Constant | State |
 |---|---|---|
-| Headless | `GUI_BACKEND_HEADLESS` (0) | real (canvas/PPM/PNG) |
-| X11 | `GUI_BACKEND_X11` (1) | real: raw protocol, unix socket, MIT-MAGIC-COOKIE-1 from `$XAUTHORITY` else `~/.Xauthority` (G2, commit `a96c6fe`), PutImage present, events, CLIPBOARD selection. TCP displays (`host:0`) unsupported. |
-| Wayland | `GUI_BACKEND_WAYLAND` (2) | real client: registry bind (`wl_compositor`/`wl_shm`/`xdg_wm_base`/`wl_seat` + depth4 `wl_data_device_manager`/`zwp_text_input_manager_v3`/`wp_fractional_scale_manager_v1`/`wp_viewporter`/`wl_output`, each optional), `wl_surface` + `xdg_surface`/`xdg_toplevel` (title/app_id, ack_configure, ping/pong), `wl_shm` pool via `memfd_create` + `SCM_RIGHTS` fd passing, ARGB8888 present, frame callback, pointer, keyboard (evdev→keysym subset), configure/close. Depth4: clipboard selection via `wl_data_device` (set with input serial, send served over fd, get via offer receive+pipe; no DnD, no primary selection), text-input-v3 IME (enable/cursor-rect, preedit/commit events + getters; delete-surrounding recorded not applied, surrounding text not sent), fractional scaling (`preferred_scale` → `window_scale_milli`, viewport destination = logical size, physical canvas; `wl_output` integer scale + `set_buffer_scale` fallback). Proven against the in-repo fake compositor (`tests/fake_wayland`, depth3 pixels/input + depth4 clipboard Bangla set/get, preedit/commit, 150% scale + destination check); **not yet run on a real compositor** — real-desktop verdict is the user's. No subsurface/decoration negotiation yet. |
+| Headless | `GUI_BACKEND_HEADLESS` (0) | real (canvas/PPM/PNG); depth9 timer works on the headless handle through `window_poll` sleep until `window_close` |
+| X11 | `GUI_BACKEND_X11` (1) | real: raw protocol, unix socket, MIT-MAGIC-COOKIE-1 from `$XAUTHORITY` else `~/.Xauthority` (G2, commit `a96c6fe`), PutImage present, events, CLIPBOARD selection, depth9 focus (`FocusChangeMask`, FocusIn/FocusOut Ancestor/Nonlinear only, `GetInputFocus` initial state) + poll-integrated timer. TCP displays (`host:0`) unsupported. |
+| Wayland | `GUI_BACKEND_WAYLAND` (2) | real client: registry bind (`wl_compositor`/`wl_shm`/`xdg_wm_base`/`wl_seat` + depth4 `wl_data_device_manager`/`zwp_text_input_manager_v3`/`wp_fractional_scale_manager_v1`/`wp_viewporter`/`wl_output`, each optional), `wl_surface` + `xdg_surface`/`xdg_toplevel` (title/app_id, ack_configure, ping/pong), `wl_shm` pool via `memfd_create` + `SCM_RIGHTS` fd passing, ARGB8888 present, frame callback, pointer, keyboard (evdev→keysym subset), configure/close, depth9 focus (`wl_keyboard` enter/leave authoritative, `xdg_toplevel` activated corroborating) + poll-integrated timer. Depth4: clipboard selection via `wl_data_device` (set with input serial, send served over fd, get via offer receive+pipe; no DnD, no primary selection), text-input-v3 IME (enable/cursor-rect, preedit/commit events + getters; delete-surrounding recorded not applied, surrounding text not sent), fractional scaling (`preferred_scale` → `window_scale_milli`, viewport destination = logical size, physical canvas; `wl_output` integer scale + `set_buffer_scale` fallback). Proven against the in-repo fake compositor (`tests/fake_wayland`, depth3 pixels/input + depth4 clipboard Bangla set/get, preedit/commit, 150% scale + destination check); **not yet run on a real compositor** — real-desktop verdict is the user's. No subsurface/decoration negotiation yet. |
 | Windows | `GUI_BACKEND_WINDOWS` (3) | **implemented subset module** `src/platform/win32.prr` (depth8): wndproc close/destroy/size/paint/erase, mouse L/R/M + wheel (inverse letterbox mapping), VK key + `WM_CHAR` (`VK_PROCESSKEY` filtered), focus in/out, `WM_TIMER`, cursor via `WM_SETCURSOR`, IME via imm32 (`WM_IME_START/COMPOSITION/END` consumed, never `DefWindowProc`, so no duplicate commit; preedit/commit UTF-8 exact, candidate caret via `ImmSetCompositionWindow`), `CreateWindowExW` wide title, present `StretchBlt` (11 params, HALFTONE + `PatBlt` bars) from a cached `CreateDIBSection` framebuffer, pump stops dispatching once an event is queued (IME buffers stay valid until read), clipboard `CF_UNICODETEXT`, DPI static `GetDpiForWindow` (**exe floor Windows 10 1607+**), close vetoed by default (`window_ctl` 5 opts into OS destroy). Host-stub proven; **not yet run on real Windows**. |
 | macOS | `GUI_BACKEND_MACOS` (4) | **implemented subset module** `src/platform/cocoa.prr` (depth8): `NSApplication`, `NSWindow` via `NSInvocation` (struct/double bridge), runtime delegate subclass (`objc_allocateClassPair` + one multiplexed IMP: `windowShouldClose:` veto, `windowWillClose:`, `windowDidResize:`, become/resign key focus) and `NSView` subclass conforming to `NSTextInputClient` (`insertText:`/`setMarkedText:`/`unmarkText` preedit/commit, `keyDown:` → `inputContext handleEvent:` when text enabled; struct-return methods blocked, below), present `CALayer` contents `CGImage` gravity `resizeAspect`, `contentsScale` follows backing changes, poll-deadline timer (`clock_gettime` Darwin monotonic), cursor re-applied per poll, title, `NSPasteboard` clipboard. Host-stub proven (stub calls the real IMPs); **not yet run on real macOS**. No signing/notarization. |
+
+## Focus + timer semantics (depth9 Linux parity)
+
+`GUI_EV_FOCUS` (11) carries `button` 1 = gained, 0 = lost on
+every backend; `GUI_EV_TIMER` (12) carries `key` = 1. Linux
+named API (trilingual): `window_timer_set(win, ms, repeat)`
+(`ms <= 0` cancels), `window_now_ms()` (monotonic
+`clock_gettime`), `window_focused(win)`. One timer per
+window; `window_poll` wakes at `min(caller timeout, timer
+deadline)`, repeat re-arms drift-aware (deadline advances by
+whole intervals, missed intervals skipped, no burst),
+one-shot disarms. The timer is poll-driven (no thread, no
+signal): it fires when the app polls. Declarative runtime:
+`runtime_event` / `runtime_window_event` consume focus/timer
+(focus loss clears hover/pressed/drag and suspends Wayland
+text-input; focus gain re-enables it with the remembered
+caret), `runtime_focused` / `runtime_timer_count` getters.
+
+| Backend | Focus source | Timer source | Proof |
+|---|---|---|---|
+| Headless | none (never focused) | poll sleep to deadline | `focus_timer --check`: 50 ms repeat ≥3 fires, cancel stops, one-shot once, `now_ms` monotonic |
+| X11 | `FocusChangeMask` FocusIn/FocusOut, detail Ancestor/Nonlinear only (Virtual/Inferior/Pointer/PointerRoot/None ignored as internal/non-window), deduped; initial state from `GetInputFocus`, pre-reply packets queued not lost | poll timeout = min(caller, deadline) | Xvfb + second raw-protocol connection `SetInputFocus` to window then away (`tests/x11_focus.py`): in → out, ≥3 timers |
+| Wayland | `wl_keyboard` enter/leave on our surface (authoritative, serial tracked); `xdg_toplevel` activated state corroborates and can drive focus if no keyboard enter arrives; pointer enter/leave is **not** focus | poll timeout = min(caller, deadline) | fake compositor activated configure + keyboard leave/enter: in → out → in, one event per transition |
+| Windows | `WM_SETFOCUS`/`WM_KILLFOCUS` (depth8) | `SetTimer`/`WM_TIMER` via `window_ctl` (depth8) | host-stub scripted sequence |
+| macOS | become/resign key via delegate IMP (depth8) | poll-deadline timer via `window_ctl` (depth8) | host-stub, stub calls real IMPs |
+
+Honest limits: no real Wayland compositor or real desktop
+window-manager verdict yet (fake compositor + Xvfb only);
+X11 detail filtering suppresses internal descendant focus
+moves by design; one timer per window; timer granularity is
+the app's poll cadence.
 
 ## Depth8 proof: host-stub execution
 
@@ -83,7 +117,14 @@ signing) remains unverified until run on those machines.
 
 ## Compiler problems found by depth7/8 (for pirbaba-lang)
 
-1. **`call_ptr` arg1 shift on x86 subset targets (bug).**
+Fixed in compiler `3af1a211` (verified depth9: platform
+host-stub tests green with the new compiler): problem 1
+(`call_ptr` arg shift), problem 2 (fn cap 64 → 512), and
+subset `mod`/`use` now exist. The platform modules have not
+yet been migrated off the splice-in shape (separate gate).
+Problem 3 remains open.
+
+1. **`call_ptr` arg1 shift on x86 subset targets (bug, FIXED).**
    `call_ptr(p, a, b)` delivers the fn pointer itself as
    argument 1 and shifts the rest: in
    `compiler/targets.prr` `be_extern_call`, register loads use
@@ -99,7 +140,7 @@ signing) remains unverified until run on those machines.
    `GetProcAddress`+`call_ptr`. Fixing this also unblocks
    dynamic DPI loading (pre-1607 Windows) and any
    `objc_msgSend` arity.
-2. **64-function cap per subset program** (`be_prescan` dies
+2. **64-function cap per subset program (FIXED, now 512)** (`be_prescan` dies
    above 64 fns total, app `main` included). A trilingual
    backend (17 public × 3 + internals) nearly fills it; the
    API uses one `window_event(field)` getter instead of six
@@ -125,9 +166,9 @@ signing) remains unverified until run on those machines.
    `window_open` overflowed it silently — same generic
    error), static buffer ≤ 1 MiB each, no
    `const`/`struct`/`static mut`, `load32` zero-extends.
-   Both platform modules sit at 62/64 fns (app gets `main`
-   + 1 helper) after inlining state accessors and merging
-   helpers to afford `window_ctl` + the Cocoa IMP.
+   Both platform modules sit at 62 fns (of the new 512 cap)
+   after inlining state accessors and merging helpers to
+   afford `window_ctl` + the Cocoa IMP.
 
 ## GPU path
 

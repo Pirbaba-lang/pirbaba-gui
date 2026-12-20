@@ -6,6 +6,7 @@ use std;
 //   xdg toplevel configure, wl_shm pool fd via SCM_RIGHTS,
 //   buffer attach/commit, verify presented pixels in the shm
 //   mapping, inject pointer/button/axis/key/close events,
+//   depth9: activated configure + keyboard leave/enter focus,
 //   client disconnects -> exit 42 only if pixels+ack+title ok.
 static mut F_REGISTRY: i64 = 0;
 static mut F_COMP: i64 = 0;
@@ -280,6 +281,15 @@ fn inject_events(fd: i64) -> i64 {
     store64(args, 1, 0);
     store64(args, 2, 4294964736);
     let m4: i64 = send_msg(fd, F_POINTER, 4, args, 3);
+    // depth9 focus: keyboard leave serial=11 surface, then
+    // keyboard enter serial=12 surface keys=[]
+    store64(args, 0, 11);
+    store64(args, 1, F_SURFACE);
+    let m4b: i64 = send_msg(fd, F_KEYBOARD, 2, args, 2);
+    store64(args, 0, 12);
+    store64(args, 1, F_SURFACE);
+    store64(args, 2, 0);
+    let m4c: i64 = send_msg(fd, F_KEYBOARD, 1, args, 3);
     // keyboard key serial time 30(evdev A) pressed
     store64(args, 0, 3);
     store64(args, 1, 1003);
@@ -350,8 +360,10 @@ fn dispatch(fd: i64, buf: i64, pos: i64, size: i64) -> i64 {
         let args: i64 = std_alloc(64);
         store64(args, 0, 320);
         store64(args, 1, 200);
-        store64(args, 2, 0);
-        let m1: i64 = send_msg(fd, F_TOP, 0, args, 3);
+        // depth9: states = [activated(4)]
+        store64(args, 2, 4);
+        store64(args, 3, 4);
+        let m1: i64 = send_msg(fd, F_TOP, 0, args, 4);
         store64(args, 0, 77);
         let m2: i64 = send_msg(fd, F_XSURF, 0, args, 1);
         if F_KEYBOARD != 0 {
