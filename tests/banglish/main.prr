@@ -245,5 +245,25 @@ kaj mul() -> songkhya {
     dhoro posho2: songkhya = nijlekha_shuru(&bodlano paka);
     jodi janala_lekha_probesh_paka(&janala4, &bodlano paka) != 0 { ferot 70; }
   }
+  // depth5: GSUB/GPOS shaping
+  dhoro bodlano mukh5: ttf_mukh = ttf_kholo("/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf");
+  dhoro bodlano sari: ttf_gothito_sari = ttf_gothon_koro(&mukh5, "ক্ষ");
+  jodi ttf_gothito_songkhya(&sari) != 1 { ferot 71; }
+  jodi ttf_gothito_chinho_e(&sari, 0) != 129 { ferot 72; }
+  jodi ttf_gothito_khondo_e(&sari, 0) != 0 { ferot 73; }
+  jodi ttf_gothito_egono_e(&sari, 0) != 919 { ferot 74; }
+  jodi ttf_gothito_dan_soron_e(&sari, 0) != 0 { ferot 75; }
+  jodi ttf_gothito_upor_soron_e(&sari, 0) != 0 { ferot 76; }
+  jodi ttf_gothito_chaora_ekok(&sari) != 919 { ferot 77; }
+  dhoro sarimu: songkhya = ttf_gothito_mukto(&bodlano sari);
+  dhoro bodlano sari2: ttf_gothito_sari = ttf_gothon_koro(&mukh5, "র্ক");
+  jodi ttf_gothito_dan_soron_e(&sari2, 1) != 0 - 220 { ferot 78; }
+  dhoro sarimu2: songkhya = ttf_gothito_mukto(&bodlano sari2);
+  jodi ttf_lekha_chaora_gothito(&mukh5, 48, "ক্ষা") <= 0 { ferot 79; }
+  dhoro bodlano tk5: kyanbhas = kyanbhas_notun(200, 100);
+  dhoro bhor5: songkhya = kyanbhas_bhorao(&tk5, rong_rgb(0, 0, 0));
+  dhoro jyamiti5: ayotokhetro = ayotokhetro { x: 10, y: 60, w: 48, h: 0 };
+  jodi ttf_lekha_anko_gothito(&tk5, &mukh5, &jyamiti5, "কি", rong_rgb(255, 255, 255)) <= 0 { ferot 80; }
+  dhoro mu5: songkhya = ttf_mukto(&bodlano mukh5);
   ferot 42;
 }

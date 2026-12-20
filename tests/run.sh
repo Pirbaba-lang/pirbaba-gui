@@ -16,7 +16,7 @@ check() { # name expected_exit cmd...
 build_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null && "$PIRBABA" build >/dev/null)
 }
-for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 examples/wayland_depth tests/bn tests/banglish tests/view tests/fake_wayland; do
+for pkg in examples/dashboard examples/hello examples/rune_switch examples/depth examples/depth2 examples/depth3 examples/wayland_depth examples/shaping tests/bn tests/banglish tests/view tests/fake_wayland; do
   if build_pkg "$pkg"; then pass=$((pass+1)); echo "ok build $pkg"
   else fail=$((fail+1)); echo "FAIL build $pkg"; fi
 done
@@ -49,6 +49,7 @@ check "depth2 script drag" 0 examples/depth2/depth2 --script "drag 60 230 260 23
 check "depth2 probe (gpu/wayland/font)" 0 examples/depth2/depth2 --probe
 check "depth3 check (ttf rasterizer/gpu batch/backend)" 42 examples/depth3/depth3 --check
 check "depth4 check (wayland clipboard/text-input/scale headless)" 42 examples/wayland_depth/wayland_depth --check
+check "depth5 shaping corpus (GSUB/GPOS vs HarfBuzz oracle)" 42 examples/shaping/shaping --check
 # gpu_glx needs cc + Mesa libGL/libX11 at link time; gate it
 if [ -e /usr/lib/x86_64-linux-gnu/libGL.so.1 ]; then
   if build_pkg examples/gpu_glx; then pass=$((pass+1)); echo "ok build examples/gpu_glx"

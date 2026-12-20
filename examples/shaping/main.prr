@@ -1,0 +1,158 @@
+use std;
+use gui;
+// Depth5 example: GSUB/GPOS Bangla shaping on the TTF path.
+// Expected glyph IDs/advances/offsets are a HarfBuzz 8.3 oracle
+// corpus (development-time oracle only; no runtime dependency),
+// NotoSansBengali-Regular (upem 1000) + DejaVuSans (upem 2048).
+//   --check  corpus asserts + shaped ink, exit 42
+fn count_non_bg(cv: &Canvas, bg: i64) -> i64 {
+  let mut n: i64 = 0;
+  let mut y: i64 = 0;
+  while y < canvas_height(cv) {
+    let mut x: i64 = 0;
+    while x < canvas_width(cv) {
+      if canvas_pixel(cv, x, y) != bg { n = n + 1; }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return n;
+}
+// expected glyph ids as comma list, e.g. "444,56"
+fn check_word(face: &TtfFace, text: &str, want: &str) -> i64 {
+  let mut run: TtfShapedRun = ttf_shape(face, text);
+  print(text);
+  print(" ->");
+  let mut i: i64 = 0;
+  while i < ttf_shaped_count(&run) {
+    print(" ");
+    print_i64(ttf_shaped_glyph_at(&run, i));
+    print("/");
+    print_i64(ttf_shaped_advance_at(&run, i));
+    if ttf_shaped_x_offset_at(&run, i) != 0 {
+      print("@");
+      print_i64(ttf_shaped_x_offset_at(&run, i));
+    }
+    i = i + 1;
+  }
+  println("");
+  // parse want
+  let mut want_glyphs: [i64; 8] = [0,0,0,0,0,0,0,0];
+  let mut want_count: i64 = 0;
+  let mut cur: i64 = 0;
+  let mut tp: i64 = 0;
+  unsafe { tp = str_ptr(want); }
+  i = 0;
+  while i <= want.len() {
+    let mut b: i64 = 44;
+    if i < want.len() { unsafe { b = load8(tp, i); } }
+    if b == 44 {
+      want_glyphs[want_count] = cur;
+      want_count = want_count + 1;
+      cur = 0;
+    } else {
+      cur = cur * 10 + (b - 48);
+    }
+    i = i + 1;
+  }
+  let mut rc: i64 = 0;
+  if ttf_shaped_count(&run) != want_count { rc = 1; }
+  i = 0;
+  while i < want_count {
+    if ttf_shaped_glyph_at(&run, i) != want_glyphs[i] { rc = 2; }
+    i = i + 1;
+  }
+  let fr: i64 = ttf_shaped_free(&mut run);
+  return rc;
+}
+fn check_adv(face: &TtfFace, text: &str, idx: i64,
+    want_adv: i64, want_xoff: i64) -> i64 {
+  let mut run: TtfShapedRun = ttf_shape(face, text);
+  let mut rc: i64 = 0;
+  if ttf_shaped_advance_at(&run, idx) != want_adv { rc = 1; }
+  if ttf_shaped_x_offset_at(&run, idx) != want_xoff { rc = 2; }
+  if ttf_shaped_y_offset_at(&run, idx) != 0 { rc = 3; }
+  let fr: i64 = ttf_shaped_free(&mut run);
+  return rc;
+}
+fn check() -> i64 {
+  let mut bn: TtfFace = ttf_load(
+    "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf");
+  if ttf_units_per_em(&bn) != 1000 { return 10; }
+  // required corpus (HarfBuzz oracle glyph IDs)
+  if check_word(&bn, "ক্ষ", "129") != 0 { return 11; }
+  if check_word(&bn, "স্ত্রী", "444,56") != 0 { return 12; }
+  if check_word(&bn, "বাংলা", "42,54,6,47,54") != 0 { return 13; }
+  if check_word(&bn, "কি", "55,20") != 0 { return 14; }
+  if check_word(&bn, "কো", "450,20,54") != 0 { return 15; }
+  if check_word(&bn, "র্ক", "20,131") != 0 { return 16; }
+  if check_word(&bn, "দ্য", "37,202") != 0 { return 17; }
+  if check_word(&bn, "ত্র", "219") != 0 { return 18; }
+  if check_word(&bn, "ঙ্ক", "304") != 0 { return 19; }
+  if check_word(&bn, "ক্ত", "287") != 0 { return 20; }
+  // extra probe corpus
+  if check_word(&bn, "র্য", "45,131") != 0 { return 21; }
+  if check_word(&bn, "কৃ", "20,59") != 0 { return 22; }
+  if check_word(&bn, "কে", "450,20") != 0 { return 23; }
+  if check_word(&bn, "কৌ", "450,20,67") != 0 { return 24; }
+  if check_word(&bn, "ক্ষা", "129,54") != 0 { return 25; }
+  if check_word(&bn, "স্কুল", "431,525,47") != 0 { return 26; }
+  if check_word(&bn, "শিক্ষা", "55,48,129,54") != 0 { return 27; }
+  if check_word(&bn, "দ্ধ", "350") != 0 { return 28; }
+  if check_word(&bn, "জ্ঞ", "130") != 0 { return 29; }
+  if check_word(&bn, "প্র", "224") != 0 { return 30; }
+  // advances + GPOS offsets vs oracle
+  if check_adv(&bn, "ক্ষ", 0, 919, 0) != 0 { return 31; }
+  if check_adv(&bn, "র্ক", 1, 0, 0-220) != 0 { return 32; }
+  if check_adv(&bn, "কৃ", 1, 0, 0-220) != 0 { return 33; }
+  if check_adv(&bn, "স্কুল", 1, 0, 0-172) != 0 { return 34; }
+  if check_adv(&bn, "কি", 0, 266, 0) != 0 { return 35; }
+  if check_adv(&bn, "বাংলা", 2, 438, 0) != 0 { return 36; }
+  // shaped width = sum of advances; conjunct count < codepoints
+  let mut run: TtfShapedRun = ttf_shape(&bn, "স্ত্রী");
+  if ttf_shaped_width_units(&run) != 994 { return 37; }
+  if ttf_shaped_cluster_at(&run, 0) != 0 { return 38; }
+  let fr: i64 = ttf_shaped_free(&mut run);
+  let w_shaped: i64 = ttf_text_width_shaped(&bn, 48, "ক্ষা");
+  print("shaped width ksha 48px=");
+  println_i64(w_shaped);
+  if w_shaped <= 0 { return 39; }
+  // shaped ink differs from unshaped ink, both > 0
+  let bg: i64 = color_rgb(16, 32, 48);
+  let mut cv1: Canvas = canvas_new(400, 140);
+  let f1: i64 = canvas_fill(&cv1, bg);
+  let geom: Rect = Rect { x: 10, y: 90, w: 64, h: 0 };
+  let drawn: i64 = ttf_draw_text_shaped(&cv1, &bn, &geom,
+    "শিক্ষা স্ত্রী কি", color_rgb(255, 255, 255));
+  let ink_shaped: i64 = count_non_bg(&cv1, bg);
+  print("ink shaped=");
+  println_i64(ink_shaped);
+  if drawn <= 0 { return 40; }
+  if ink_shaped < 200 { return 41; }
+  let mut cv2: Canvas = canvas_new(400, 140);
+  let f2: i64 = canvas_fill(&cv2, bg);
+  let drawn2: i64 = ttf_draw_text(&cv2, &bn, &geom,
+    "শিক্ষা স্ত্রী কি", color_rgb(255, 255, 255));
+  let ink_unshaped: i64 = count_non_bg(&cv2, bg);
+  print("ink unshaped=");
+  println_i64(ink_unshaped);
+  if ink_unshaped <= 0 { return 43; }
+  if ink_shaped == ink_unshaped { return 44; }
+  let fb: i64 = ttf_free(&mut bn);
+  // Latin liga via DejaVu
+  let mut dv: TtfFace = ttf_load(
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+  if check_word(&dv, "fi", "5042") != 0 { return 45; }
+  if check_word(&dv, "ffi", "5044") != 0 { return 46; }
+  if check_word(&dv, "office", "82,5044,70,72") != 0 { return 47; }
+  if check_adv(&dv, "fi", 0, 1290, 0) != 0 { return 48; }
+  let fd: i64 = ttf_free(&mut dv);
+  println("shaping check ok");
+  return 42;
+}
+fn main() -> i64 {
+  if args_count() > 1 {
+    if arg_eq(1, "--check") { return check(); }
+  }
+  return check();
+}

@@ -432,3 +432,61 @@ parity asserts in view/bn/banglish tests.
   wayland_depth, depth4 headless check, fake-compositor
   depth4 protocol run client+server, plus everything from
   depth3).
+
+## Depth5 slice (2026-12-20): GSUB/GPOS Bangla shaping on TTF path
+
+User gate: "GSUB Bangla shaping". Package version 0.7.0.
+11 new public functions + `TtfShapedRun` struct, trilingual
+1:1:1 (`টিটিএফ_গঠন_করো`/`ttf_gothon_koro`, …), parity
+asserts in bn/banglish tests. Example `examples/shaping`.
+
+- **GSUB engine** (pure Pirbaba, no FFI): script/feature/
+  lookup traversal (`bng2` preferred, `beng` fallback;
+  `latn`/`DFLT` for Latin), coverage + classDef (fmt 1/2),
+  lookup types 1 single, 2 multiple, 3 alternate (first),
+  4 ligature, 5 contextual + 6 chaining contextual
+  (fmt 1/2/3), 7 extension; lookup flags (ignore
+  base/ligature/mark, mark-attachment type, mark filtering
+  sets) via GDEF glyph/mark-attach classes; nested lookups
+  with recursion guard. Reverse-chaining (type 8) not
+  implemented (absent from both test fonts).
+- **Bengali pipeline**: split-matra decomposition
+  (ো = ে + া, ৌ = ে + ৗ), GSUB features in Indic order
+  (nukt, akhn, rphf, blwf, half, pstf, vatu, cjct, init,
+  pres, abvs, blws, psts) on logical order with
+  syllable-scoped matching and half-form syllable-base
+  masking (দ্য keeps দ as base, pstf forms য-ফলা), then
+  pre-base matra (ি/ে/ৈ) and reph reordering per syllable,
+  ZWJ/ZWNJ dropped after shaping. Latin: ccmp, locl, liga,
+  clig (dlig/hlig/aalt/salt stay off, like HarfBuzz
+  defaults).
+- **GPOS subset**: types 1 single adjust, 2 pair (fmt 1/2),
+  4 mark-to-base, 5 mark-to-ligature (last component),
+  6 mark-to-mark, 7/8 contextual/chaining, 9 extension;
+  features kern, dist, abvm, blwm, mark, mkmk. Anchor
+  attachment sets x/y offsets in font units.
+- **API**: `ttf_shape(face, text) -> TtfShapedRun`,
+  `ttf_shaped_count/glyph_at/cluster_at/advance_at/
+  x_offset_at/y_offset_at/width_units/free`,
+  `ttf_text_width_shaped`, `ttf_draw_text_shaped` (pen
+  accumulated in font units). Unshaped API unchanged.
+- **Proof**: corpus in `examples/shaping --check` matches a
+  HarfBuzz 8.3 oracle (development-time only, expectations
+  hardcoded) on glyph IDs, advances and offsets:
+  ক্ষ→[129], স্ত্রী→[444,56], বাংলা→[42,54,6,47,54],
+  কি→[55,20], কো→[450,20,54], র্ক→[20,131] reph x_off
+  −220, দ্য→[37,202], ত্র→[219], ঙ্ক→[304], ক্ত→[287],
+  plus র্য/কৃ/কে/কৌ/ক্ষা/স্কুল/শিক্ষা/দ্ধ/জ্ঞ/প্র and
+  DejaVu fi→[5042], ffi→[5044], office→[82,5044,70,72].
+  Shaped ink 8100 px vs unshaped 10077 px on the test
+  canvas (both > 0, different as required).
+- **Honest limits**: measured corpus parity, not full
+  HarfBuzz/Indic spec parity — no syllable-mask feature
+  scoping beyond half-base + syllable-scoped matching, no
+  bidi interaction, other Indic scripts untested, no
+  hinting, mark-to-ligature attaches to the last component,
+  ZWJ half-form requests work only where the font's half
+  lookup matches before the ZWJ. Bitmap font remains the
+  default text path.
+- Tests: `sh tests/run.sh` — **54/54 local** (shaping build
+  + corpus check added, plus everything from depth4).

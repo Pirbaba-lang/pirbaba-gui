@@ -5987,11 +5987,17 @@ fn window_clipboard_get(win: &mut Window, out: &mut String) -> i64 {
     return gui_wl_clipboard_get(win, out);
   }
   // ConvertSelection can race the owner claiming the selection
-  // (SelectionNotify with property None); retry a few times.
+  // (SelectionNotify with property None); retry with a delay
+  // so the owner pump gets scheduled between attempts.
   let mut attempt: i64 = 0;
-  while attempt < 5 {
+  while attempt < 10 {
     let n: i64 = gui_x11_clipboard_get_once(win, out);
     if n > 0 { return n; }
+    let ts: i64 = gui_rec(2);
+    let ts1: i64 = gui_set(ts, 1, 20000000);
+    let mut slp: i64 = 0;
+    unsafe { slp = syscall(35, ts, 0, 0); }
+    let fr: i64 = std_free(ts);
     attempt = attempt + 1;
   }
   return 0;
@@ -7429,6 +7435,7 @@ struct TtfFace { priv st: i64 }
 // face rec: 0 buf 1 len 2 base 3 upem 4 num_glyphs
 // 5 loca_format 6 num_hmetrics 7 glyf_off 8 loca_off
 // 9 hmtx_off 10 cmap_off 11 ascender 12 descender
+// 13 gsub_off 14 gpos_off 15 gdef_off
 fn gui_be16s(buf: i64, off: i64) -> i64 {
   let v: i64 = gui_be16(buf, off);
   if v >= 32768 { return v - 65536; }
@@ -7482,6 +7489,9 @@ fn ttf_load(path: &str) -> TtfFace {
   let s8: i64 = gui_set(face, 8, loca);
   let s9: i64 = gui_set(face, 9, hmtx);
   let s10: i64 = gui_set(face, 10, cmap);
+  let s13: i64 = gui_set(face, 13, gui_ttf_table(face, "GSUB"));
+  let s14: i64 = gui_set(face, 14, gui_ttf_table(face, "GPOS"));
+  let s15: i64 = gui_set(face, 15, gui_ttf_table(face, "GDEF"));
   return TtfFace { st: face };
 }
 fn ttf_free(face: &mut TtfFace) -> i64 {
@@ -8100,6 +8110,1468 @@ fn ttf_draw_text(cv: &Canvas, face: &TtfFace, geom_in: &Rect,
   return pen - x;
 }
 
+// ---- depth5: GSUB/GPOS shaping on the TTF path ----
+// Pure Pirbaba OpenType shaping: GSUB lookup types 1/2/3/4/5/6
+// (+7 extension), GPOS types 1/2/4/5/6/7/8 (+9 extension),
+// coverage/classDef, lookup flags + mark filtering sets via
+// GDEF. Bengali pipeline: split-matra decomposition, GSUB
+// features in Indic order (nukt akhn rphf blwf half pstf vatu
+// cjct init pres abvs blws psts) on logical order, then
+// pre-base matra + reph reordering per syllable, then GPOS
+// (kern dist abvm blwm mark mkmk). Latin: ccmp locl liga clig
+// + kern/mark/mkmk. Measured against a HarfBuzz oracle corpus
+// in examples/shaping; NOT full HarfBuzz/Indic parity (no
+// syllable-mask feature scoping, no bidi, no hinting).
+struct TtfShapedRun { priv st: i64 }
+// run rec: 0 items 1 count 2 cap. Item stride 12 slots:
+// 0 glyph 1 cluster(byte) 2 x_adv 3 y_adv 4 x_off 5 y_off
+// 6 cp 7 syllable 8 lig_components 9 flags(1 reph 2 prebase)
+// 10 orig_glyph 11 reserved. Advances/offsets in font units.
+// ctx rec: 0 face 1 buf 2 len 3 items 4 count 5 cap
+// 6 table_off 7 gdef_off 8 script(1 bengali 2 latin)
+// 9 depth 10 applied(512) 11 match(64) 12 next_pos
+// 13 table_kind(0 GSUB 1 GPOS) 14 feat_idx(128) 15 feat_count
+decl fn gui_sh_apply_lookup(ctx: i64, lookup_idx: i64, pos: i64) -> i64;
+fn gui_sh_item(ctx: i64, i: i64, slot: i64) -> i64 {
+  return gui_get(gui_get(ctx, 3), i * 12 + slot);
+}
+fn gui_sh_set(ctx: i64, i: i64, slot: i64, v: i64) -> i64 {
+  return gui_set(gui_get(ctx, 3), i * 12 + slot, v);
+}
+fn gui_sh_glyph(ctx: i64, i: i64) -> i64 {
+  return gui_sh_item(ctx, i, 0);
+}
+fn gui_sh_copy_item(ctx: i64, dst: i64, src: i64) -> i64 {
+  let mut s: i64 = 0;
+  while s < 12 {
+    let a: i64 = gui_sh_set(ctx, dst, s, gui_sh_item(ctx, src, s));
+    s = s + 1;
+  }
+  return 1;
+}
+fn gui_sh_insert(ctx: i64, pos: i64) -> i64 {
+  let count: i64 = gui_get(ctx, 4);
+  if count >= gui_get(ctx, 5) { return 0; }
+  let mut i: i64 = count;
+  while i > pos {
+    let c: i64 = gui_sh_copy_item(ctx, i, i - 1);
+    i = i - 1;
+  }
+  let mut s: i64 = 0;
+  while s < 12 {
+    let a: i64 = gui_sh_set(ctx, pos, s, 0);
+    s = s + 1;
+  }
+  let n: i64 = gui_set(ctx, 4, count + 1);
+  return 1;
+}
+fn gui_sh_delete(ctx: i64, pos: i64) -> i64 {
+  let count: i64 = gui_get(ctx, 4);
+  if pos < 0 { return 0; }
+  if pos >= count { return 0; }
+  let mut i: i64 = pos;
+  while i < count - 1 {
+    let c: i64 = gui_sh_copy_item(ctx, i, i + 1);
+    i = i + 1;
+  }
+  let n: i64 = gui_set(ctx, 4, count - 1);
+  return 1;
+}
+fn gui_sh_move(ctx: i64, from: i64, to: i64) -> i64 {
+  if from == to { return 1; }
+  let tmp: i64 = gui_rec(12);
+  let mut s: i64 = 0;
+  while s < 12 {
+    let a: i64 = gui_set(tmp, s, gui_sh_item(ctx, from, s));
+    s = s + 1;
+  }
+  let d: i64 = gui_sh_delete(ctx, from);
+  let ins: i64 = gui_sh_insert(ctx, to);
+  s = 0;
+  while s < 12 {
+    let b: i64 = gui_sh_set(ctx, to, s, gui_get(tmp, s));
+    s = s + 1;
+  }
+  let fr: i64 = std_free(tmp);
+  return 1;
+}
+fn gui_sh_set_glyph(ctx: i64, i: i64, glyph: i64) -> i64 {
+  let a: i64 = gui_sh_set(ctx, i, 0, glyph);
+  let adv: i64 = gui_ttf_advance_units(gui_get(ctx, 0), glyph);
+  let b: i64 = gui_sh_set(ctx, i, 2, adv);
+  return glyph;
+}
+// ---- OpenType table primitives (bounds-checked) ----
+fn gui_ot16(ctx: i64, off: i64) -> i64 {
+  if off < 0 { return 0; }
+  if off + 2 > gui_get(ctx, 2) { return 0; }
+  return gui_be16(gui_get(ctx, 1), off);
+}
+fn gui_ot16s(ctx: i64, off: i64) -> i64 {
+  let v: i64 = gui_ot16(ctx, off);
+  if v >= 32768 { return v - 65536; }
+  return v;
+}
+fn gui_ot32(ctx: i64, off: i64) -> i64 {
+  if off < 0 { return 0; }
+  if off + 4 > gui_get(ctx, 2) { return 0; }
+  return gui_be32(gui_get(ctx, 1), off);
+}
+fn gui_ot_tag_eq(ctx: i64, off: i64, tag: &str) -> bool {
+  if off < 0 { return false; }
+  if off + 4 > gui_get(ctx, 2) { return false; }
+  let mut i: i64 = 0;
+  while i < 4 {
+    let mut b: i64 = 0;
+    let mut t: i64 = 0;
+    unsafe {
+      b = load8(gui_get(ctx, 1), off + i);
+      t = load8(str_ptr(tag), i);
+    }
+    if b != t { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+// tag stored in a longer string at byte pos (feature order list)
+fn gui_ot_tag_at(ctx: i64, off: i64, tags: &str, pos: i64) -> bool {
+  if off < 0 { return false; }
+  if off + 4 > gui_get(ctx, 2) { return false; }
+  let mut i: i64 = 0;
+  while i < 4 {
+    let mut b: i64 = 0;
+    let mut t: i64 = 0;
+    unsafe {
+      b = load8(gui_get(ctx, 1), off + i);
+      t = load8(str_ptr(tags), pos + i);
+    }
+    if b != t { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+fn gui_ot_coverage(ctx: i64, cov: i64, glyph: i64) -> i64 {
+  if cov <= 0 { return 0 - 1; }
+  let fmt: i64 = gui_ot16(ctx, cov);
+  if fmt == 1 {
+    let count: i64 = gui_ot16(ctx, cov + 2);
+    let mut lo: i64 = 0;
+    let mut hi: i64 = count - 1;
+    while lo <= hi {
+      let mid: i64 = (lo + hi) / 2;
+      let g: i64 = gui_ot16(ctx, cov + 4 + mid * 2);
+      if glyph < g { hi = mid - 1; }
+      else if glyph > g { lo = mid + 1; }
+      else { return mid; }
+    }
+    return 0 - 1;
+  }
+  if fmt == 2 {
+    let count: i64 = gui_ot16(ctx, cov + 2);
+    let mut i: i64 = 0;
+    while i < count {
+      let rec: i64 = cov + 4 + i * 6;
+      let start: i64 = gui_ot16(ctx, rec);
+      let end: i64 = gui_ot16(ctx, rec + 2);
+      if glyph >= start {
+        if glyph <= end {
+          return gui_ot16(ctx, rec + 4) + (glyph - start);
+        }
+      }
+      i = i + 1;
+    }
+    return 0 - 1;
+  }
+  return 0 - 1;
+}
+fn gui_ot_class(ctx: i64, classdef: i64, glyph: i64) -> i64 {
+  if classdef <= 0 { return 0; }
+  let fmt: i64 = gui_ot16(ctx, classdef);
+  if fmt == 1 {
+    let start: i64 = gui_ot16(ctx, classdef + 2);
+    let count: i64 = gui_ot16(ctx, classdef + 4);
+    if glyph >= start {
+      if glyph < start + count {
+        return gui_ot16(ctx, classdef + 6 + (glyph - start) * 2);
+      }
+    }
+    return 0;
+  }
+  if fmt == 2 {
+    let count: i64 = gui_ot16(ctx, classdef + 2);
+    let mut i: i64 = 0;
+    while i < count {
+      let rec: i64 = classdef + 4 + i * 6;
+      let start: i64 = gui_ot16(ctx, rec);
+      let end: i64 = gui_ot16(ctx, rec + 2);
+      if glyph >= start {
+        if glyph <= end { return gui_ot16(ctx, rec + 4); }
+      }
+      i = i + 1;
+    }
+    return 0;
+  }
+  return 0;
+}
+fn gui_ot_gdef_off(ctx: i64, slot_off: i64) -> i64 {
+  let gdef: i64 = gui_get(ctx, 7);
+  if gdef <= 0 { return 0; }
+  let rel: i64 = gui_ot16(ctx, gdef + slot_off);
+  if rel == 0 { return 0; }
+  return gdef + rel;
+}
+fn gui_ot_glyph_class(ctx: i64, glyph: i64) -> i64 {
+  return gui_ot_class(ctx, gui_ot_gdef_off(ctx, 4), glyph);
+}
+fn gui_ot_mark_attach(ctx: i64, glyph: i64) -> i64 {
+  return gui_ot_class(ctx, gui_ot_gdef_off(ctx, 10), glyph);
+}
+fn gui_ot_in_filter_set(ctx: i64, set_idx: i64, glyph: i64) -> i64 {
+  let gdef: i64 = gui_get(ctx, 7);
+  if gdef <= 0 { return 1; }
+  if gui_ot16(ctx, gdef + 2) < 2 { return 1; }
+  let sets: i64 = gui_ot_gdef_off(ctx, 12);
+  if sets <= 0 { return 1; }
+  let count: i64 = gui_ot16(ctx, sets + 2);
+  if set_idx >= count { return 1; }
+  let rel: i64 = gui_ot32(ctx, sets + 4 + set_idx * 4);
+  if rel == 0 { return 0; }
+  if gui_ot_coverage(ctx, sets + rel, glyph) >= 0 { return 1; }
+  return 0;
+}
+// Is glyph skipped while matching under these lookup flags?
+fn gui_ot_ignorable(ctx: i64, flags: i64, filter_set: i64,
+    glyph: i64) -> i64 {
+  let class: i64 = gui_ot_glyph_class(ctx, glyph);
+  if class == 1 { if (flags / 2) % 2 == 1 { return 1; } }
+  if class == 2 { if (flags / 4) % 2 == 1 { return 1; } }
+  if class == 3 {
+    if (flags / 8) % 2 == 1 { return 1; }
+    let attach: i64 = flags / 256;
+    if attach != 0 {
+      if gui_ot_mark_attach(ctx, glyph) != attach { return 1; }
+    }
+    if (flags / 16) % 2 == 1 {
+      if gui_ot_in_filter_set(ctx, filter_set, glyph) == 0 {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+// ---- sequence matching (contextual/chaining/ligature) ----
+// spec rec: 0 kind(0 glyphs 1 classes 2 coverages) 1 seq_off
+// 2 count 3 classdef_off 4 base_off(for coverage offsets)
+fn gui_sh_elem_match(ctx: i64, spec: i64, k: i64, glyph: i64) -> i64 {
+  let kind: i64 = gui_get(spec, 0);
+  let seq: i64 = gui_get(spec, 1);
+  if kind == 0 {
+    if gui_ot16(ctx, seq + k * 2) == glyph { return 1; }
+    return 0;
+  }
+  if kind == 1 {
+    let want: i64 = gui_ot16(ctx, seq + k * 2);
+    if gui_ot_class(ctx, gui_get(spec, 3), glyph) == want {
+      return 1;
+    }
+    return 0;
+  }
+  let rel: i64 = gui_ot16(ctx, seq + k * 2);
+  if rel == 0 { return 0; }
+  if gui_ot_coverage(ctx, gui_get(spec, 4) + rel, glyph) >= 0 {
+    return 1;
+  }
+  return 0;
+}
+// Forward match from start; fills match[out..], returns end
+// index (exclusive) or -1. skip_first: ignorable glyphs may
+// precede the first element (lookahead matching).
+fn gui_sh_match_fwd(ctx: i64, flags: i64, filter: i64, start: i64,
+    spec: i64, out: i64) -> i64 {
+  // spec slot 5 = skip_first flag
+  let count: i64 = gui_get(ctx, 4);
+  let n: i64 = gui_get(spec, 2);
+  let mut pos: i64 = start;
+  let mut k: i64 = 0;
+  while k < n {
+    if k > 0 { if gui_get(spec, 5) == 1 { pos = pos; } }
+    let mut skipping: i64 = 0;
+    if k > 0 { skipping = 1; }
+    if k == 0 { if gui_get(spec, 5) == 1 { skipping = 1; } }
+    while skipping == 1 {
+      if pos >= count { skipping = 0; }
+      else if gui_ot_ignorable(ctx, flags, filter,
+          gui_sh_glyph(ctx, pos)) == 1 { pos = pos + 1; }
+      else { skipping = 0; }
+    }
+    if pos >= count { return 0 - 1; }
+    if gui_get(ctx, 17) == 1 {
+      if gui_sh_item(ctx, pos, 7) != gui_get(ctx, 18) {
+        return 0 - 1;
+      }
+    }
+    if gui_sh_elem_match(ctx, spec, k, gui_sh_glyph(ctx, pos)) == 0 {
+      return 0 - 1;
+    }
+    let a: i64 = gui_set(gui_get(ctx, 11), out + k, pos);
+    pos = pos + 1;
+    k = k + 1;
+  }
+  return pos;
+}
+// Backtrack match ending before pos; sequence in logical order.
+fn gui_sh_match_back(ctx: i64, flags: i64, filter: i64, pos: i64,
+    spec: i64) -> i64 {
+  let n: i64 = gui_get(spec, 2);
+  let mut cur: i64 = pos - 1;
+  let mut k: i64 = n - 1;
+  while k >= 0 {
+    let mut skipping: i64 = 1;
+    while skipping == 1 {
+      if cur < 0 { skipping = 0; }
+      else if gui_ot_ignorable(ctx, flags, filter,
+          gui_sh_glyph(ctx, cur)) == 1 { cur = cur - 1; }
+      else { skipping = 0; }
+    }
+    if cur < 0 { return 0; }
+    if gui_get(ctx, 17) == 1 {
+      if gui_sh_item(ctx, cur, 7) != gui_get(ctx, 18) { return 0; }
+    }
+    if gui_sh_elem_match(ctx, spec, k, gui_sh_glyph(ctx, cur)) == 0 {
+      return 0;
+    }
+    cur = cur - 1;
+    k = k - 1;
+  }
+  return 1;
+}
+// One contextual/chaining rule. rule rec: 0 back_spec(or 0)
+// 1 in_spec 2 look_spec(or 0) 3 subst_off 4 subst_count
+// 5 first_in_spec(1 if in_spec includes glyph at pos)
+fn gui_sh_context_rule(ctx: i64, flags: i64, filter: i64,
+    pos: i64, rule: i64) -> i64 {
+  let back: i64 = gui_get(rule, 0);
+  if back != 0 {
+    if gui_sh_match_back(ctx, flags, filter, pos, back) == 0 {
+      return 0;
+    }
+  }
+  let in_spec: i64 = gui_get(rule, 1);
+  let mut input_end: i64 = pos + 1;
+  if gui_get(rule, 5) == 1 {
+    let e: i64 = gui_sh_match_fwd(ctx, flags, filter, pos,
+      in_spec, 0);
+    if e < 0 { return 0; }
+    input_end = e;
+  } else {
+    let a: i64 = gui_set(gui_get(ctx, 11), 0, pos);
+    if gui_get(in_spec, 2) > 0 {
+      let e2: i64 = gui_sh_match_fwd(ctx, flags, filter, pos + 1,
+        in_spec, 1);
+      if e2 < 0 { return 0; }
+      input_end = e2;
+    }
+  }
+  let look: i64 = gui_get(rule, 2);
+  if look != 0 {
+    if gui_get(look, 2) > 0 {
+      let s5: i64 = gui_set(look, 5, 1);
+      let e3: i64 = gui_sh_match_fwd(ctx, flags, filter, input_end,
+        look, 32);
+      if e3 < 0 { return 0; }
+    }
+  }
+  // matched input indices are in ctx match[0..]; snapshot them
+  // because nested contextual lookups reuse the match scratch.
+  let snap: i64 = gui_rec(32);
+  let mut i: i64 = 0;
+  while i < 32 {
+    let a2: i64 = gui_set(snap, i, gui_get(gui_get(ctx, 11), i));
+    i = i + 1;
+  }
+  let subst_off: i64 = gui_get(rule, 3);
+  let subst_count: i64 = gui_get(rule, 4);
+  let mut delta: i64 = 0;
+  let mut r: i64 = 0;
+  while r < subst_count {
+    let seq_idx: i64 = gui_ot16(ctx, subst_off + r * 4);
+    let lookup_idx: i64 = gui_ot16(ctx, subst_off + r * 4 + 2);
+    if seq_idx < 32 {
+      let before: i64 = gui_get(ctx, 4);
+      let nested_pos: i64 = gui_get(snap, seq_idx) + delta;
+      if nested_pos >= 0 {
+        if nested_pos < gui_get(ctx, 4) {
+          let saved_depth: i64 = gui_get(ctx, 9);
+          let applied: i64 = gui_sh_apply_lookup(ctx, lookup_idx,
+            nested_pos);
+          delta = delta + (gui_get(ctx, 4) - before);
+        }
+      }
+    }
+    r = r + 1;
+  }
+  let fr: i64 = std_free(snap);
+  let nx: i64 = gui_set(ctx, 12, pos + 1);
+  return 1;
+}
+fn gui_sh_spec(kind: i64, seq_off: i64, count: i64,
+    classdef: i64, base: i64) -> i64 {
+  let spec: i64 = gui_rec(6);
+  let a: i64 = gui_set(spec, 0, kind);
+  let b: i64 = gui_set(spec, 1, seq_off);
+  let c: i64 = gui_set(spec, 2, count);
+  let d: i64 = gui_set(spec, 3, classdef);
+  let e: i64 = gui_set(spec, 4, base);
+  return spec;
+}
+fn gui_sh_rule(back: i64, in_spec: i64, look: i64,
+    subst_off: i64, subst_count: i64, first: i64) -> i64 {
+  let rule: i64 = gui_rec(6);
+  let a: i64 = gui_set(rule, 0, back);
+  let b: i64 = gui_set(rule, 1, in_spec);
+  let c: i64 = gui_set(rule, 2, look);
+  let d: i64 = gui_set(rule, 3, subst_off);
+  let e: i64 = gui_set(rule, 4, subst_count);
+  let f: i64 = gui_set(rule, 5, first);
+  return rule;
+}
+fn gui_sh_free_rule(rule: i64) -> i64 {
+  let mut i: i64 = 0;
+  while i < 3 {
+    let spec: i64 = gui_get(rule, i);
+    if spec != 0 { let fr: i64 = std_free(spec); }
+    i = i + 1;
+  }
+  let fr2: i64 = std_free(rule);
+  return 1;
+}
+// Contextual (kind 5) / chaining (kind 6) subtable at pos.
+// First glyph must be in coverage (fmt1/2) or first coverage
+// (fmt3); caller checked nothing.
+fn gui_sh_apply_context(ctx: i64, sub: i64, kind: i64, pos: i64,
+    flags: i64, filter: i64) -> i64 {
+  let fmt: i64 = gui_ot16(ctx, sub);
+  let glyph: i64 = gui_sh_glyph(ctx, pos);
+  if fmt == 3 {
+    if kind == 5 {
+      let glyph_count: i64 = gui_ot16(ctx, sub + 2);
+      let subst_count: i64 = gui_ot16(ctx, sub + 4);
+      let in_spec: i64 = gui_sh_spec(2, sub + 6, glyph_count, 0, sub);
+      let rule: i64 = gui_sh_rule(0, in_spec, 0,
+        sub + 6 + glyph_count * 2, subst_count, 1);
+      let r: i64 = gui_sh_context_rule(ctx, flags, filter, pos, rule);
+      let fr: i64 = gui_sh_free_rule(rule);
+      return r;
+    }
+    let back_count: i64 = gui_ot16(ctx, sub + 2);
+    let back_spec: i64 = gui_sh_spec(2, sub + 4, back_count, 0, sub);
+    let in_off: i64 = sub + 4 + back_count * 2;
+    let in_count: i64 = gui_ot16(ctx, in_off);
+    let in_spec2: i64 = gui_sh_spec(2, in_off + 2, in_count, 0, sub);
+    let look_off: i64 = in_off + 2 + in_count * 2;
+    let look_count: i64 = gui_ot16(ctx, look_off);
+    let look_spec: i64 = gui_sh_spec(2, look_off + 2, look_count,
+      0, sub);
+    let subst_off: i64 = look_off + 2 + look_count * 2;
+    let rule2: i64 = gui_sh_rule(back_spec, in_spec2, look_spec,
+      subst_off + 2, gui_ot16(ctx, subst_off), 1);
+    let r2: i64 = gui_sh_context_rule(ctx, flags, filter, pos, rule2);
+    let fr2: i64 = gui_sh_free_rule(rule2);
+    return r2;
+  }
+  if fmt != 1 { if fmt != 2 { return 0; } }
+  let cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  if cov_rel == 0 { return 0; }
+  let cov_idx: i64 = gui_ot_coverage(ctx, sub + cov_rel, glyph);
+  if cov_idx < 0 { return 0; }
+  // locate rule set + classdefs per format/kind
+  let mut set_off: i64 = 0;
+  let mut back_cd: i64 = 0;
+  let mut in_cd: i64 = 0;
+  let mut look_cd: i64 = 0;
+  if kind == 5 {
+    if fmt == 1 {
+      let set_count: i64 = gui_ot16(ctx, sub + 4);
+      if cov_idx >= set_count { return 0; }
+      let rel: i64 = gui_ot16(ctx, sub + 6 + cov_idx * 2);
+      if rel == 0 { return 0; }
+      set_off = sub + rel;
+    } else {
+      let cd_rel: i64 = gui_ot16(ctx, sub + 4);
+      if cd_rel != 0 { in_cd = sub + cd_rel; }
+      let class: i64 = gui_ot_class(ctx, in_cd, glyph);
+      let set_count2: i64 = gui_ot16(ctx, sub + 6);
+      if class >= set_count2 { return 0; }
+      let rel2: i64 = gui_ot16(ctx, sub + 8 + class * 2);
+      if rel2 == 0 { return 0; }
+      set_off = sub + rel2;
+    }
+  } else {
+    if fmt == 1 {
+      let set_count3: i64 = gui_ot16(ctx, sub + 4);
+      if cov_idx >= set_count3 { return 0; }
+      let rel3: i64 = gui_ot16(ctx, sub + 6 + cov_idx * 2);
+      if rel3 == 0 { return 0; }
+      set_off = sub + rel3;
+    } else {
+      let b_rel: i64 = gui_ot16(ctx, sub + 4);
+      let i_rel: i64 = gui_ot16(ctx, sub + 6);
+      let l_rel: i64 = gui_ot16(ctx, sub + 8);
+      if b_rel != 0 { back_cd = sub + b_rel; }
+      if i_rel != 0 { in_cd = sub + i_rel; }
+      if l_rel != 0 { look_cd = sub + l_rel; }
+      let class2: i64 = gui_ot_class(ctx, in_cd, glyph);
+      let set_count4: i64 = gui_ot16(ctx, sub + 10);
+      if class2 >= set_count4 { return 0; }
+      let rel4: i64 = gui_ot16(ctx, sub + 12 + class2 * 2);
+      if rel4 == 0 { return 0; }
+      set_off = sub + rel4;
+    }
+  }
+  let rule_count: i64 = gui_ot16(ctx, set_off);
+  let elem_kind: i64 = fmt - 1;
+  let mut ri: i64 = 0;
+  while ri < rule_count {
+    let rule_rel: i64 = gui_ot16(ctx, set_off + 2 + ri * 2);
+    if rule_rel != 0 {
+      let roff: i64 = set_off + rule_rel;
+      let mut rule: i64 = 0;
+      if kind == 5 {
+        let glyph_count: i64 = gui_ot16(ctx, roff);
+        let subst_count: i64 = gui_ot16(ctx, roff + 2);
+        let in_spec: i64 = gui_sh_spec(elem_kind, roff + 4,
+          glyph_count - 1, in_cd, sub);
+        rule = gui_sh_rule(0, in_spec, 0,
+          roff + 4 + (glyph_count - 1) * 2, subst_count, 0);
+      } else {
+        let back_count: i64 = gui_ot16(ctx, roff);
+        let back_spec: i64 = gui_sh_spec(elem_kind, roff + 2,
+          back_count, back_cd, sub);
+        let in_off: i64 = roff + 2 + back_count * 2;
+        let in_count: i64 = gui_ot16(ctx, in_off);
+        let in_spec2: i64 = gui_sh_spec(elem_kind, in_off + 2,
+          in_count - 1, in_cd, sub);
+        let look_off: i64 = in_off + 2 + (in_count - 1) * 2;
+        let look_count: i64 = gui_ot16(ctx, look_off);
+        let look_spec: i64 = gui_sh_spec(elem_kind, look_off + 2,
+          look_count, look_cd, sub);
+        let subst_off: i64 = look_off + 2 + look_count * 2;
+        rule = gui_sh_rule(back_spec, in_spec2, look_spec,
+          subst_off + 2, gui_ot16(ctx, subst_off), 0);
+      }
+      let r: i64 = gui_sh_context_rule(ctx, flags, filter, pos, rule);
+      let fr: i64 = gui_sh_free_rule(rule);
+      if r == 1 { return 1; }
+    }
+    ri = ri + 1;
+  }
+  return 0;
+}
+// ---- GSUB subtables ----
+fn gui_sh_sub_single(ctx: i64, sub: i64, pos: i64) -> i64 {
+  let fmt: i64 = gui_ot16(ctx, sub);
+  let cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  if cov_rel == 0 { return 0; }
+  let idx: i64 = gui_ot_coverage(ctx, sub + cov_rel,
+    gui_sh_glyph(ctx, pos));
+  if idx < 0 { return 0; }
+  let mut glyph: i64 = 0;
+  if fmt == 1 {
+    glyph = (gui_sh_glyph(ctx, pos) + gui_ot16s(ctx, sub + 4)) % 65536;
+    if glyph < 0 { glyph = glyph + 65536; }
+  } else if fmt == 2 {
+    let count: i64 = gui_ot16(ctx, sub + 4);
+    if idx >= count { return 0; }
+    glyph = gui_ot16(ctx, sub + 6 + idx * 2);
+  } else { return 0; }
+  let a: i64 = gui_sh_set_glyph(ctx, pos, glyph);
+  let nx: i64 = gui_set(ctx, 12, pos + 1);
+  return 1;
+}
+fn gui_sh_sub_multiple(ctx: i64, sub: i64, pos: i64) -> i64 {
+  if gui_ot16(ctx, sub) != 1 { return 0; }
+  let cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  if cov_rel == 0 { return 0; }
+  let idx: i64 = gui_ot_coverage(ctx, sub + cov_rel,
+    gui_sh_glyph(ctx, pos));
+  if idx < 0 { return 0; }
+  let seq_count: i64 = gui_ot16(ctx, sub + 4);
+  if idx >= seq_count { return 0; }
+  let rel: i64 = gui_ot16(ctx, sub + 6 + idx * 2);
+  if rel == 0 { return 0; }
+  let seq: i64 = sub + rel;
+  let glyph_count: i64 = gui_ot16(ctx, seq);
+  if glyph_count == 0 {
+    let d: i64 = gui_sh_delete(ctx, pos);
+    let nx: i64 = gui_set(ctx, 12, pos);
+    return 1;
+  }
+  let first: i64 = gui_ot16(ctx, seq + 2);
+  let a: i64 = gui_sh_set_glyph(ctx, pos, first);
+  let mut i: i64 = 1;
+  while i < glyph_count {
+    let ins: i64 = gui_sh_insert(ctx, pos + i);
+    if ins == 0 { i = glyph_count; }
+    else {
+      let c: i64 = gui_sh_copy_item(ctx, pos + i, pos);
+      let g: i64 = gui_sh_set_glyph(ctx, pos + i,
+        gui_ot16(ctx, seq + 2 + i * 2));
+      i = i + 1;
+    }
+  }
+  let nx2: i64 = gui_set(ctx, 12, pos + glyph_count);
+  return 1;
+}
+fn gui_sh_sub_alternate(ctx: i64, sub: i64, pos: i64) -> i64 {
+  if gui_ot16(ctx, sub) != 1 { return 0; }
+  let cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  if cov_rel == 0 { return 0; }
+  let idx: i64 = gui_ot_coverage(ctx, sub + cov_rel,
+    gui_sh_glyph(ctx, pos));
+  if idx < 0 { return 0; }
+  let set_count: i64 = gui_ot16(ctx, sub + 4);
+  if idx >= set_count { return 0; }
+  let rel: i64 = gui_ot16(ctx, sub + 6 + idx * 2);
+  if rel == 0 { return 0; }
+  let set_off: i64 = sub + rel;
+  if gui_ot16(ctx, set_off) == 0 { return 0; }
+  let a: i64 = gui_sh_set_glyph(ctx, pos, gui_ot16(ctx, set_off + 2));
+  let nx: i64 = gui_set(ctx, 12, pos + 1);
+  return 1;
+}
+fn gui_sh_sub_ligature(ctx: i64, sub: i64, pos: i64,
+    flags: i64, filter: i64) -> i64 {
+  if gui_ot16(ctx, sub) != 1 { return 0; }
+  let cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  if cov_rel == 0 { return 0; }
+  let idx: i64 = gui_ot_coverage(ctx, sub + cov_rel,
+    gui_sh_glyph(ctx, pos));
+  if idx < 0 { return 0; }
+  let set_count: i64 = gui_ot16(ctx, sub + 4);
+  if idx >= set_count { return 0; }
+  let rel: i64 = gui_ot16(ctx, sub + 6 + idx * 2);
+  if rel == 0 { return 0; }
+  let set_off: i64 = sub + rel;
+  let lig_count: i64 = gui_ot16(ctx, set_off);
+  let mut li: i64 = 0;
+  while li < lig_count {
+    let lig_rel: i64 = gui_ot16(ctx, set_off + 2 + li * 2);
+    if lig_rel != 0 {
+      let lig: i64 = set_off + lig_rel;
+      let lig_glyph: i64 = gui_ot16(ctx, lig);
+      let comp_count: i64 = gui_ot16(ctx, lig + 2);
+      if comp_count >= 2 {
+        let spec: i64 = gui_sh_spec(0, lig + 4, comp_count - 1, 0, sub);
+        let end: i64 = gui_sh_match_fwd(ctx, flags, filter, pos + 1,
+          spec, 1);
+        let fr: i64 = std_free(spec);
+        if end > 0 {
+          // snapshot matched component indices
+          let snap: i64 = gui_rec(32);
+          let a0: i64 = gui_set(snap, 0, pos);
+          let mut i: i64 = 1;
+          while i < comp_count {
+            let a: i64 = gui_set(snap, i,
+              gui_get(gui_get(ctx, 11), i));
+            i = i + 1;
+          }
+          let mut total_comp: i64 = 0;
+          i = 0;
+          while i < comp_count {
+            total_comp = total_comp
+              + gui_sh_item(ctx, gui_get(snap, i), 8);
+            i = i + 1;
+          }
+          if total_comp == 0 { total_comp = comp_count; }
+          let g: i64 = gui_sh_set_glyph(ctx, pos, lig_glyph);
+          let lc: i64 = gui_sh_set(ctx, pos, 8, total_comp);
+          // delete components back to front (keeps skipped marks)
+          i = comp_count - 1;
+          while i >= 1 {
+            let d: i64 = gui_sh_delete(ctx, gui_get(snap, i));
+            i = i - 1;
+          }
+          let fr2: i64 = std_free(snap);
+          let nx: i64 = gui_set(ctx, 12, pos + 1);
+          return 1;
+        }
+      }
+    }
+    li = li + 1;
+  }
+  return 0;
+}
+// ---- GPOS subtables ----
+fn gui_sh_value_size(format: i64) -> i64 {
+  let mut n: i64 = 0;
+  let mut i: i64 = 0;
+  while i < 8 {
+    if (format / gui_pow2(i)) % 2 == 1 { n = n + 1; }
+    i = i + 1;
+  }
+  return n * 2;
+}
+fn gui_sh_apply_value(ctx: i64, pos: i64, off: i64,
+    format: i64) -> i64 {
+  let mut p: i64 = off;
+  if format % 2 == 1 {
+    let a: i64 = gui_sh_set(ctx, pos, 4,
+      gui_sh_item(ctx, pos, 4) + gui_ot16s(ctx, p));
+    p = p + 2;
+  }
+  if (format / 2) % 2 == 1 {
+    let b: i64 = gui_sh_set(ctx, pos, 5,
+      gui_sh_item(ctx, pos, 5) + gui_ot16s(ctx, p));
+    p = p + 2;
+  }
+  if (format / 4) % 2 == 1 {
+    let c: i64 = gui_sh_set(ctx, pos, 2,
+      gui_sh_item(ctx, pos, 2) + gui_ot16s(ctx, p));
+    p = p + 2;
+  }
+  if (format / 8) % 2 == 1 {
+    let d: i64 = gui_sh_set(ctx, pos, 3,
+      gui_sh_item(ctx, pos, 3) + gui_ot16s(ctx, p));
+    p = p + 2;
+  }
+  return 1;
+}
+fn gui_sh_pos_single(ctx: i64, sub: i64, pos: i64) -> i64 {
+  let fmt: i64 = gui_ot16(ctx, sub);
+  let cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  if cov_rel == 0 { return 0; }
+  let idx: i64 = gui_ot_coverage(ctx, sub + cov_rel,
+    gui_sh_glyph(ctx, pos));
+  if idx < 0 { return 0; }
+  let format: i64 = gui_ot16(ctx, sub + 4);
+  if fmt == 1 {
+    let a: i64 = gui_sh_apply_value(ctx, pos, sub + 6, format);
+  } else if fmt == 2 {
+    let count: i64 = gui_ot16(ctx, sub + 6);
+    if idx >= count { return 0; }
+    let a2: i64 = gui_sh_apply_value(ctx, pos,
+      sub + 8 + idx * gui_sh_value_size(format), format);
+  } else { return 0; }
+  let nx: i64 = gui_set(ctx, 12, pos + 1);
+  return 1;
+}
+fn gui_sh_next_nonignorable(ctx: i64, flags: i64, filter: i64,
+    pos: i64) -> i64 {
+  let count: i64 = gui_get(ctx, 4);
+  let mut i: i64 = pos + 1;
+  while i < count {
+    if gui_ot_ignorable(ctx, flags, filter, gui_sh_glyph(ctx, i)) == 0 {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn gui_sh_pos_pair(ctx: i64, sub: i64, pos: i64,
+    flags: i64, filter: i64) -> i64 {
+  let fmt: i64 = gui_ot16(ctx, sub);
+  let cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  if cov_rel == 0 { return 0; }
+  let idx: i64 = gui_ot_coverage(ctx, sub + cov_rel,
+    gui_sh_glyph(ctx, pos));
+  if idx < 0 { return 0; }
+  let next: i64 = gui_sh_next_nonignorable(ctx, flags, filter, pos);
+  if next < 0 { return 0; }
+  let vf1: i64 = gui_ot16(ctx, sub + 4);
+  let vf2: i64 = gui_ot16(ctx, sub + 6);
+  let vs1: i64 = gui_sh_value_size(vf1);
+  let vs2: i64 = gui_sh_value_size(vf2);
+  if fmt == 1 {
+    let set_count: i64 = gui_ot16(ctx, sub + 8);
+    if idx >= set_count { return 0; }
+    let rel: i64 = gui_ot16(ctx, sub + 10 + idx * 2);
+    if rel == 0 { return 0; }
+    let set_off: i64 = sub + rel;
+    let pair_count: i64 = gui_ot16(ctx, set_off);
+    let mut i: i64 = 0;
+    while i < pair_count {
+      let rec: i64 = set_off + 2 + i * (2 + vs1 + vs2);
+      if gui_ot16(ctx, rec) == gui_sh_glyph(ctx, next) {
+        let a: i64 = gui_sh_apply_value(ctx, pos, rec + 2, vf1);
+        let b: i64 = gui_sh_apply_value(ctx, next, rec + 2 + vs1, vf2);
+        let nx: i64 = gui_set(ctx, 12, pos + 1);
+        return 1;
+      }
+      i = i + 1;
+    }
+    return 0;
+  }
+  if fmt == 2 {
+    let cd1_rel: i64 = gui_ot16(ctx, sub + 8);
+    let cd2_rel: i64 = gui_ot16(ctx, sub + 10);
+    let class1_count: i64 = gui_ot16(ctx, sub + 12);
+    let class2_count: i64 = gui_ot16(ctx, sub + 14);
+    let mut cd1: i64 = 0;
+    let mut cd2: i64 = 0;
+    if cd1_rel != 0 { cd1 = sub + cd1_rel; }
+    if cd2_rel != 0 { cd2 = sub + cd2_rel; }
+    let c1: i64 = gui_ot_class(ctx, cd1, gui_sh_glyph(ctx, pos));
+    let c2: i64 = gui_ot_class(ctx, cd2, gui_sh_glyph(ctx, next));
+    if c1 >= class1_count { return 0; }
+    if c2 >= class2_count { return 0; }
+    if vf1 == 0 { if vf2 == 0 { return 0; } }
+    let rec2: i64 = sub + 16 + (c1 * class2_count + c2) * (vs1 + vs2);
+    let a2: i64 = gui_sh_apply_value(ctx, pos, rec2, vf1);
+    let b2: i64 = gui_sh_apply_value(ctx, next, rec2 + vs1, vf2);
+    let nx2: i64 = gui_set(ctx, 12, pos + 1);
+    return 1;
+  }
+  return 0;
+}
+fn gui_sh_anchor(ctx: i64, off: i64, out: i64) -> i64 {
+  let a: i64 = gui_set(out, 0, 0);
+  let b: i64 = gui_set(out, 1, 0);
+  if off <= 0 { return 0; }
+  let fmt: i64 = gui_ot16(ctx, off);
+  if fmt < 1 { return 0; }
+  if fmt > 3 { return 0; }
+  let x: i64 = gui_set(out, 0, gui_ot16s(ctx, off + 2));
+  let y: i64 = gui_set(out, 1, gui_ot16s(ctx, off + 4));
+  return 1;
+}
+// MarkToBase(4) / MarkToLigature(5) / MarkToMark(6)
+fn gui_sh_pos_mark(ctx: i64, sub: i64, pos: i64, kind: i64,
+    flags: i64, filter: i64) -> i64 {
+  if gui_ot16(ctx, sub) != 1 { return 0; }
+  let mark_cov_rel: i64 = gui_ot16(ctx, sub + 2);
+  let base_cov_rel: i64 = gui_ot16(ctx, sub + 4);
+  if mark_cov_rel == 0 { return 0; }
+  if base_cov_rel == 0 { return 0; }
+  let mark_idx: i64 = gui_ot_coverage(ctx, sub + mark_cov_rel,
+    gui_sh_glyph(ctx, pos));
+  if mark_idx < 0 { return 0; }
+  let class_count: i64 = gui_ot16(ctx, sub + 6);
+  let mark_array_rel: i64 = gui_ot16(ctx, sub + 8);
+  let base_array_rel: i64 = gui_ot16(ctx, sub + 10);
+  if mark_array_rel == 0 { return 0; }
+  if base_array_rel == 0 { return 0; }
+  let mark_array: i64 = sub + mark_array_rel;
+  let base_array: i64 = sub + base_array_rel;
+  if mark_idx >= gui_ot16(ctx, mark_array) { return 0; }
+  let mark_rec: i64 = mark_array + 2 + mark_idx * 4;
+  let mark_class: i64 = gui_ot16(ctx, mark_rec);
+  if mark_class >= class_count { return 0; }
+  let mark_anchor_rel: i64 = gui_ot16(ctx, mark_rec + 2);
+  // find base glyph backwards
+  let mut base_pos: i64 = 0 - 1;
+  let mut i: i64 = pos - 1;
+  while i >= 0 {
+    let g: i64 = gui_sh_glyph(ctx, i);
+    let class: i64 = gui_ot_glyph_class(ctx, g);
+    if kind == 6 {
+      if class == 3 {
+        if gui_ot_coverage(ctx, sub + base_cov_rel, g) >= 0 {
+          base_pos = i;
+          i = 0 - 1;
+        } else { i = i - 1; }
+      } else { i = 0 - 1; }
+    } else {
+      if class == 3 { i = i - 1; }
+      else {
+        base_pos = i;
+        i = 0 - 1;
+      }
+    }
+  }
+  if base_pos < 0 { return 0; }
+  let base_idx: i64 = gui_ot_coverage(ctx, sub + base_cov_rel,
+    gui_sh_glyph(ctx, base_pos));
+  if base_idx < 0 { return 0; }
+  if base_idx >= gui_ot16(ctx, base_array) { return 0; }
+  let mut base_anchor_off: i64 = 0;
+  if kind == 5 {
+    let lig_rel: i64 = gui_ot16(ctx, base_array + 2 + base_idx * 2);
+    if lig_rel == 0 { return 0; }
+    let lig_attach: i64 = base_array + lig_rel;
+    let comp_count: i64 = gui_ot16(ctx, lig_attach);
+    if comp_count == 0 { return 0; }
+    let mut comp: i64 = gui_sh_item(ctx, base_pos, 8);
+    if comp <= 0 { comp = 1; }
+    if comp > comp_count { comp = comp_count; }
+    comp = comp - 1;
+    let rec: i64 = lig_attach + 2 + (comp * class_count
+      + mark_class) * 2;
+    let rel: i64 = gui_ot16(ctx, rec);
+    if rel == 0 { return 0; }
+    base_anchor_off = lig_attach + rel;
+  } else {
+    let rec2: i64 = base_array + 2
+      + (base_idx * class_count + mark_class) * 2;
+    let rel2: i64 = gui_ot16(ctx, rec2);
+    if rel2 == 0 { return 0; }
+    base_anchor_off = base_array + rel2;
+  }
+  let mark_anchor: i64 = gui_rec(2);
+  let base_anchor: i64 = gui_rec(2);
+  let ma: i64 = gui_sh_anchor(ctx, mark_array + mark_anchor_rel,
+    mark_anchor);
+  let ba: i64 = gui_sh_anchor(ctx, base_anchor_off, base_anchor);
+  let mut adv_sum: i64 = 0;
+  let mut adv_y: i64 = 0;
+  let mut j: i64 = base_pos;
+  while j < pos {
+    adv_sum = adv_sum + gui_sh_item(ctx, j, 2);
+    adv_y = adv_y + gui_sh_item(ctx, j, 3);
+    j = j + 1;
+  }
+  let xo: i64 = gui_sh_set(ctx, pos, 4,
+    gui_get(base_anchor, 0) - gui_get(mark_anchor, 0) - adv_sum);
+  let yo: i64 = gui_sh_set(ctx, pos, 5,
+    gui_get(base_anchor, 1) - gui_get(mark_anchor, 1) - adv_y);
+  let f1: i64 = std_free(mark_anchor);
+  let f2: i64 = std_free(base_anchor);
+  let nx: i64 = gui_set(ctx, 12, pos + 1);
+  return 1;
+}
+// ---- lookup dispatch ----
+fn gui_sh_apply_lookup(ctx: i64, lookup_idx: i64, pos: i64) -> i64 {
+  if gui_get(ctx, 9) > 12 { return 0; }
+  let table: i64 = gui_get(ctx, 6);
+  if table <= 0 { return 0; }
+  let list_rel: i64 = gui_ot16(ctx, table + 8);
+  if list_rel == 0 { return 0; }
+  let lookup_list: i64 = table + list_rel;
+  if lookup_idx >= gui_ot16(ctx, lookup_list) { return 0; }
+  let lookup_rel: i64 = gui_ot16(ctx, lookup_list + 2
+    + lookup_idx * 2);
+  if lookup_rel == 0 { return 0; }
+  let lookup: i64 = lookup_list + lookup_rel;
+  let lookup_type: i64 = gui_ot16(ctx, lookup);
+  let flags: i64 = gui_ot16(ctx, lookup + 2);
+  let sub_count: i64 = gui_ot16(ctx, lookup + 4);
+  let mut filter: i64 = 0;
+  if (flags / 16) % 2 == 1 {
+    filter = gui_ot16(ctx, lookup + 6 + sub_count * 2);
+  }
+  let depth: i64 = gui_set(ctx, 9, gui_get(ctx, 9) + 1);
+  let mut applied: i64 = 0;
+  let mut si: i64 = 0;
+  while si < sub_count {
+    if applied == 0 {
+      let sub_rel: i64 = gui_ot16(ctx, lookup + 6 + si * 2);
+      if sub_rel != 0 {
+        let mut sub: i64 = lookup + sub_rel;
+        let mut eff_type: i64 = lookup_type;
+        if gui_get(ctx, 13) == 0 {
+          if eff_type == 7 {
+            eff_type = gui_ot16(ctx, sub + 2);
+            sub = sub + gui_ot32(ctx, sub + 4);
+          }
+        } else {
+          if eff_type == 9 {
+            eff_type = gui_ot16(ctx, sub + 2);
+            sub = sub + gui_ot32(ctx, sub + 4);
+          }
+        }
+        if gui_get(ctx, 13) == 0 {
+          if eff_type == 1 {
+            applied = gui_sh_sub_single(ctx, sub, pos);
+          } else if eff_type == 2 {
+            applied = gui_sh_sub_multiple(ctx, sub, pos);
+          } else if eff_type == 3 {
+            applied = gui_sh_sub_alternate(ctx, sub, pos);
+          } else if eff_type == 4 {
+            applied = gui_sh_sub_ligature(ctx, sub, pos, flags, filter);
+          } else if eff_type == 5 {
+            applied = gui_sh_apply_context(ctx, sub, 5, pos, flags,
+              filter);
+          } else if eff_type == 6 {
+            applied = gui_sh_apply_context(ctx, sub, 6, pos, flags,
+              filter);
+          }
+        } else {
+          if eff_type == 1 {
+            applied = gui_sh_pos_single(ctx, sub, pos);
+          } else if eff_type == 2 {
+            applied = gui_sh_pos_pair(ctx, sub, pos, flags, filter);
+          } else if eff_type == 4 {
+            applied = gui_sh_pos_mark(ctx, sub, pos, 4, flags, filter);
+          } else if eff_type == 5 {
+            applied = gui_sh_pos_mark(ctx, sub, pos, 5, flags, filter);
+          } else if eff_type == 6 {
+            applied = gui_sh_pos_mark(ctx, sub, pos, 6, flags, filter);
+          } else if eff_type == 7 {
+            applied = gui_sh_apply_context(ctx, sub, 5, pos, flags,
+              filter);
+          } else if eff_type == 8 {
+            applied = gui_sh_apply_context(ctx, sub, 6, pos, flags,
+              filter);
+          }
+        }
+      }
+    }
+    si = si + 1;
+  }
+  let depth2: i64 = gui_set(ctx, 9, gui_get(ctx, 9) - 1);
+  return applied;
+}
+
+// Syllable base for half-form masking: last consonant of the
+// syllable, excluding post-base য/র/ব after a virama (দ্য:
+// base is দ, so half must not fire; pstf forms য-ফলা instead).
+fn gui_sh_is_base(ctx: i64, pos: i64) -> i64 {
+  let syllable: i64 = gui_sh_item(ctx, pos, 7);
+  let mut last: i64 = 0 - 1;
+  let mut i: i64 = 0;
+  while i < gui_get(ctx, 4) {
+    if gui_sh_item(ctx, i, 7) == syllable {
+      let cp: i64 = gui_sh_item(ctx, i, 6);
+      let mut consonant: i64 = 0;
+      if cp >= 2453 { if cp <= 2472 { consonant = 1; } }
+      if cp >= 2527 { if cp <= 2529 { consonant = 1; } }
+      if consonant == 1 {
+        let mut post_base: i64 = 0;
+        if i > 0 {
+          if gui_sh_item(ctx, i - 1, 6) == 2509 {
+            if cp == 2476 { post_base = 1; }
+            if cp == 2480 { post_base = 1; }
+            if cp == 2486 { post_base = 1; }
+          }
+        }
+        if post_base == 0 { last = i; }
+      }
+    }
+    i = i + 1;
+  }
+  if pos == last { return 1; }
+  return 0;
+}
+fn gui_sh_apply_lookup_all(ctx: i64, lookup_idx: i64) -> i64 {
+  let mut pos: i64 = 0;
+  let mut guard: i64 = 0;
+  let mut total: i64 = 0;
+  while pos < gui_get(ctx, 4) {
+    if guard > 20000 { return total; }
+    guard = guard + 1;
+    let before_count: i64 = gui_get(ctx, 4);
+    let nx0: i64 = gui_set(ctx, 12, pos + 1);
+    let mut applied: i64 = 0;
+    let syl_ref: i64 = gui_set(ctx, 18, gui_sh_item(ctx, pos, 7));
+    let mut masked: i64 = 0;
+    if gui_get(ctx, 16) == 1 {
+      if gui_sh_is_base(ctx, pos) == 1 { masked = 1; }
+    }
+    if masked == 0 {
+      applied = gui_sh_apply_lookup(ctx, lookup_idx, pos);
+    }
+    if applied == 1 {
+      total = total + 1;
+      let next: i64 = gui_get(ctx, 12);
+      if next > pos { pos = next; }
+      else if gui_get(ctx, 4) < before_count { pos = next; }
+      else { pos = pos + 1; }
+      if pos < 0 { pos = 0; }
+    } else {
+      pos = pos + 1;
+    }
+  }
+  return total;
+}
+// ---- script/feature selection ----
+fn gui_sh_load_langsys(ctx: i64, table: i64) -> i64 {
+  let fc: i64 = gui_set(ctx, 15, 0);
+  let script_list_rel: i64 = gui_ot16(ctx, table + 4);
+  if script_list_rel == 0 { return 0; }
+  let script_list: i64 = table + script_list_rel;
+  let script_count: i64 = gui_ot16(ctx, script_list);
+  let mut tags: &str = "latnDFLT";
+  if gui_get(ctx, 8) == 1 { tags = "bng2bengDFLT"; }
+  let tag_count: i64 = tags.len() / 4;
+  let mut ti: i64 = 0;
+  while ti < tag_count {
+    let mut si: i64 = 0;
+    while si < script_count {
+      let rec: i64 = script_list + 2 + si * 6;
+      if gui_ot_tag_at(ctx, rec, tags, ti * 4) {
+        let script_rel: i64 = gui_ot16(ctx, rec + 4);
+        if script_rel != 0 {
+          let script: i64 = script_list + script_rel;
+          let lang_rel: i64 = gui_ot16(ctx, script);
+          if lang_rel != 0 {
+            let langsys: i64 = script + lang_rel;
+            let feat_count: i64 = gui_ot16(ctx, langsys + 4);
+            let mut n: i64 = 0;
+            let mut fi: i64 = 0;
+            while fi < feat_count {
+              if n < 128 {
+                let a: i64 = gui_set(gui_get(ctx, 14), n,
+                  gui_ot16(ctx, langsys + 6 + fi * 2));
+                n = n + 1;
+              }
+              fi = fi + 1;
+            }
+            let fc2: i64 = gui_set(ctx, 15, n);
+            return langsys;
+          }
+        }
+      }
+      si = si + 1;
+    }
+    ti = ti + 1;
+  }
+  return 0;
+}
+fn gui_sh_apply_feature_lookups(ctx: i64, table: i64,
+    feature_idx: i64) -> i64 {
+  let feat_list_rel: i64 = gui_ot16(ctx, table + 6);
+  if feat_list_rel == 0 { return 0; }
+  let feat_list: i64 = table + feat_list_rel;
+  if feature_idx >= gui_ot16(ctx, feat_list) { return 0; }
+  let rec: i64 = feat_list + 2 + feature_idx * 6;
+  let feat_rel: i64 = gui_ot16(ctx, rec + 4);
+  if feat_rel == 0 { return 0; }
+  let feature: i64 = feat_list + feat_rel;
+  let lookup_count: i64 = gui_ot16(ctx, feature + 2);
+  let mut total: i64 = 0;
+  let mut i: i64 = 0;
+  while i < lookup_count {
+    let lookup_idx: i64 = gui_ot16(ctx, feature + 4 + i * 2);
+    if lookup_idx < 512 {
+      if gui_get(gui_get(ctx, 10), lookup_idx) == 0 {
+        let a: i64 = gui_set(gui_get(ctx, 10), lookup_idx, 1);
+        total = total + gui_sh_apply_lookup_all(ctx, lookup_idx);
+      }
+    }
+    i = i + 1;
+  }
+  return total;
+}
+fn gui_sh_apply_features(ctx: i64, table: i64, kind: i64,
+    order_tags: &str) -> i64 {
+  if table <= 0 { return 0; }
+  let t: i64 = gui_set(ctx, 6, table);
+  let k: i64 = gui_set(ctx, 13, kind);
+  let langsys: i64 = gui_sh_load_langsys(ctx, table);
+  if langsys == 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < 512 {
+    let a: i64 = gui_set(gui_get(ctx, 10), i, 0);
+    i = i + 1;
+  }
+  let mut total: i64 = 0;
+  let req: i64 = gui_ot16(ctx, langsys + 2);
+  if req != 65535 {
+    total = total + gui_sh_apply_feature_lookups(ctx, table, req);
+  }
+  let feat_list_rel: i64 = gui_ot16(ctx, table + 6);
+  if feat_list_rel == 0 { return total; }
+  let feat_list: i64 = table + feat_list_rel;
+  let tag_count: i64 = order_tags.len() / 4;
+  let mut ti: i64 = 0;
+  while ti < tag_count {
+    let mut fi: i64 = 0;
+    while fi < gui_get(ctx, 15) {
+      let feature_idx: i64 = gui_get(gui_get(ctx, 14), fi);
+      let rec: i64 = feat_list + 2 + feature_idx * 6;
+      if gui_ot_tag_at(ctx, rec, order_tags, ti * 4) {
+        let mut is_half: i64 = 0;
+        unsafe {
+          if load8(str_ptr(order_tags), ti * 4) == 104 {
+            if load8(str_ptr(order_tags), ti * 4 + 1) == 97 {
+              if load8(str_ptr(order_tags), ti * 4 + 2) == 108 {
+                if load8(str_ptr(order_tags), ti * 4 + 3) == 102 {
+                  is_half = 1;
+                }
+              }
+            }
+          }
+        }
+        let mm: i64 = gui_set(ctx, 16, is_half);
+        total = total + gui_sh_apply_feature_lookups(ctx, table,
+          feature_idx);
+        let mm2: i64 = gui_set(ctx, 16, 0);
+      }
+      fi = fi + 1;
+    }
+    ti = ti + 1;
+  }
+  return total;
+}
+// ---- shaping pipeline + public API ----
+fn gui_sh_add_item(ctx: i64, face: &TtfFace, cp: i64,
+    cluster: i64, syllable: i64) -> i64 {
+  let count: i64 = gui_get(ctx, 4);
+  if count >= gui_get(ctx, 5) { return 0; }
+  let glyph: i64 = ttf_glyph_index(face, cp);
+  let a: i64 = gui_sh_set(ctx, count, 0, glyph);
+  let b: i64 = gui_sh_set(ctx, count, 1, cluster);
+  let c: i64 = gui_sh_set(ctx, count, 2,
+    gui_ttf_advance_units(face.st, glyph));
+  let d: i64 = gui_sh_set(ctx, count, 6, cp);
+  let e: i64 = gui_sh_set(ctx, count, 7, syllable);
+  let f: i64 = gui_sh_set(ctx, count, 8, 1);
+  let mut flags: i64 = 0;
+  if gui_bn_preposed(cp) { flags = 2; }
+  let g: i64 = gui_sh_set(ctx, count, 9, flags);
+  let h: i64 = gui_sh_set(ctx, count, 10, glyph);
+  let n: i64 = gui_set(ctx, 4, count + 1);
+  return 1;
+}
+fn gui_sh_reorder(ctx: i64) -> i64 {
+  let count: i64 = gui_get(ctx, 4);
+  let mut start: i64 = 0;
+  while start < count {
+    let syllable: i64 = gui_sh_item(ctx, start, 7);
+    let mut end: i64 = start + 1;
+    while end < count {
+      if gui_sh_item(ctx, end, 7) != syllable { break; }
+      end = end + 1;
+    }
+    // pre-base matra to syllable start
+    let mut i: i64 = start;
+    while i < end {
+      if gui_sh_item(ctx, i, 9) % 4 >= 2 {
+        if i > start {
+          let mv: i64 = gui_sh_move(ctx, i, start);
+        }
+        i = end;
+      } else { i = i + 1; }
+    }
+    // reph after last non-mark item of the syllable
+    i = start;
+    while i < end {
+      let is_reph: i64 = gui_sh_item(ctx, i, 9) % 2;
+      if is_reph == 1 {
+        let formed: i64 = gui_sh_item(ctx, i, 8);
+        if formed > 1 {
+          let mut last: i64 = end - 1;
+          while last > i {
+            let cp: i64 = gui_sh_item(ctx, last, 6);
+            if gui_bn_mark(cp) == false { break; }
+            last = last - 1;
+          }
+          if last > i {
+            let mv2: i64 = gui_sh_move(ctx, i, last);
+          }
+        }
+        i = end;
+      } else { i = i + 1; }
+    }
+    start = end;
+  }
+  return 1;
+}
+fn ttf_shape(face: &TtfFace, text: &str) -> TtfShapedRun {
+  let run: i64 = gui_rec(3);
+  let cap: i64 = 1024;
+  let items: i64 = gui_rec(cap * 12);
+  let r0: i64 = gui_set(run, 0, items);
+  let r2: i64 = gui_set(run, 2, cap);
+  if face.st == 0 { return TtfShapedRun { st: run }; }
+  let ctx: i64 = gui_rec(20);
+  let c0: i64 = gui_set(ctx, 0, face.st);
+  let c1: i64 = gui_set(ctx, 1, gui_get(face.st, 0));
+  let c2: i64 = gui_set(ctx, 2, gui_get(face.st, 1));
+  let c3: i64 = gui_set(ctx, 3, items);
+  let c5: i64 = gui_set(ctx, 5, cap);
+  let c7: i64 = gui_set(ctx, 7, gui_get(face.st, 15));
+  let c10: i64 = gui_set(ctx, 10, gui_rec(512));
+  let c11: i64 = gui_set(ctx, 11, gui_rec(64));
+  let c14: i64 = gui_set(ctx, 14, gui_rec(128));
+  // build items from codepoints (split matras decomposed)
+  let mut tp: i64 = 0;
+  unsafe { tp = str_ptr(text); }
+  let mut syllable: i64 = 0 - 1;
+  let mut prev_cp: i64 = 0;
+  let mut bengali: i64 = 0;
+  let mut i: i64 = 0;
+  while i < text.len() {
+    let cp: i64 = gui_utf8_cp(tp, i);
+    if cp >= 2432 { if cp < 2560 { bengali = 1; } }
+    let mut join: i64 = 0;
+    if syllable >= 0 {
+      if gui_bn_mark(cp) { join = 1; }
+      if prev_cp == 2509 { join = 1; }
+      if prev_cp == 8205 { join = 1; }
+      if cp == 8204 { join = 1; }
+      if cp == 8205 { join = 1; }
+      // Latin combining marks join the previous syllable
+      if cp >= 768 { if cp <= 879 { join = 1; } }
+    }
+    if join == 0 { syllable = syllable + 1; }
+    if cp == 2507 {
+      let a1: i64 = gui_sh_add_item(ctx, face, 2503, i, syllable);
+      let a2: i64 = gui_sh_add_item(ctx, face, 2494, i, syllable);
+    } else if cp == 2508 {
+      let a3: i64 = gui_sh_add_item(ctx, face, 2503, i, syllable);
+      let a4: i64 = gui_sh_add_item(ctx, face, 2519, i, syllable);
+    } else {
+      let a5: i64 = gui_sh_add_item(ctx, face, cp, i, syllable);
+    }
+    prev_cp = cp;
+    i = i + gui_utf8_len(tp, i);
+  }
+  if bengali == 1 {
+    let s8: i64 = gui_set(ctx, 8, 1);
+  } else {
+    let s8b: i64 = gui_set(ctx, 8, 2);
+  }
+  // mark reph candidates: syllable-initial র + virama + consonant
+  let count: i64 = gui_get(ctx, 4);
+  let mut j: i64 = 0;
+  while j < count {
+    if gui_sh_item(ctx, j, 6) == 2480 {
+      let mut at_start: i64 = 1;
+      if j > 0 {
+        if gui_sh_item(ctx, j - 1, 7) == gui_sh_item(ctx, j, 7) {
+          at_start = 0;
+        }
+      }
+      if at_start == 1 {
+        if j + 2 < count {
+          if gui_sh_item(ctx, j + 1, 6) == 2509 {
+            if gui_sh_item(ctx, j + 2, 7) == gui_sh_item(ctx, j, 7) {
+              if gui_bn_mark(gui_sh_item(ctx, j + 2, 6)) == false {
+                let fl: i64 = gui_sh_set(ctx, j, 9,
+                  gui_sh_item(ctx, j, 9) + 1);
+              }
+            }
+          }
+        }
+      }
+    }
+    j = j + 1;
+  }
+  // GSUB on logical order
+  let gsub: i64 = gui_get(face.st, 13);
+  if gsub > 0 {
+    if bengali == 1 {
+      let sm: i64 = gui_set(ctx, 17, 1);
+      let t1: i64 = gui_sh_apply_features(ctx, gsub, 0,
+        "nuktakhnrphfblwfhalfpstfvatucjctinitpresabvsblwspsts");
+    } else {
+      let t2: i64 = gui_sh_apply_features(ctx, gsub, 0,
+        "ccmploclligaclig");
+    }
+  }
+  let sm2: i64 = gui_set(ctx, 17, 0);
+  // visual reordering, then drop ZWJ/ZWNJ
+  let ro: i64 = gui_sh_reorder(ctx);
+  let mut k: i64 = 0;
+  while k < gui_get(ctx, 4) {
+    let cp2: i64 = gui_sh_item(ctx, k, 6);
+    if cp2 == 8204 { let d1: i64 = gui_sh_delete(ctx, k); }
+    else if cp2 == 8205 { let d2: i64 = gui_sh_delete(ctx, k); }
+    else { k = k + 1; }
+  }
+  // cluster = syllable start byte (monotone graphemes)
+  let count2: i64 = gui_get(ctx, 4);
+  let mut start: i64 = 0;
+  while start < count2 {
+    let syl: i64 = gui_sh_item(ctx, start, 7);
+    let mut end: i64 = start + 1;
+    let mut min_cluster: i64 = gui_sh_item(ctx, start, 1);
+    while end < count2 {
+      if gui_sh_item(ctx, end, 7) != syl { break; }
+      if gui_sh_item(ctx, end, 1) < min_cluster {
+        min_cluster = gui_sh_item(ctx, end, 1);
+      }
+      end = end + 1;
+    }
+    let mut m: i64 = start;
+    while m < end {
+      let sc: i64 = gui_sh_set(ctx, m, 1, min_cluster);
+      m = m + 1;
+    }
+    start = end;
+  }
+  // GPOS on visual order
+  let gpos: i64 = gui_get(face.st, 14);
+  if gpos > 0 {
+    let t3: i64 = gui_sh_apply_features(ctx, gpos, 1,
+      "kerndistabvmblwmmarkmkmk");
+  }
+  let rc: i64 = gui_set(run, 1, gui_get(ctx, 4));
+  let f1: i64 = std_free(gui_get(ctx, 10));
+  let f2: i64 = std_free(gui_get(ctx, 11));
+  let f3: i64 = std_free(gui_get(ctx, 14));
+  let f4: i64 = std_free(ctx);
+  return TtfShapedRun { st: run };
+}
+fn ttf_shaped_free(run: &mut TtfShapedRun) -> i64 {
+  if run.st == 0 { return 0; }
+  let f1: i64 = std_free(gui_get(run.st, 0));
+  let f2: i64 = std_free(run.st);
+  run.st = 0;
+  return 1;
+}
+fn ttf_shaped_count(run: &TtfShapedRun) -> i64 {
+  if run.st == 0 { return 0; }
+  return gui_get(run.st, 1);
+}
+fn gui_sh_run_item(run: &TtfShapedRun, i: i64, slot: i64) -> i64 {
+  if run.st == 0 { return 0; }
+  if i < 0 { return 0; }
+  if i >= gui_get(run.st, 1) { return 0; }
+  return gui_get(gui_get(run.st, 0), i * 12 + slot);
+}
+fn ttf_shaped_glyph_at(run: &TtfShapedRun, i: i64) -> i64 {
+  return gui_sh_run_item(run, i, 0);
+}
+fn ttf_shaped_cluster_at(run: &TtfShapedRun, i: i64) -> i64 {
+  return gui_sh_run_item(run, i, 1);
+}
+fn ttf_shaped_advance_at(run: &TtfShapedRun, i: i64) -> i64 {
+  return gui_sh_run_item(run, i, 2);
+}
+fn ttf_shaped_x_offset_at(run: &TtfShapedRun, i: i64) -> i64 {
+  return gui_sh_run_item(run, i, 4);
+}
+fn ttf_shaped_y_offset_at(run: &TtfShapedRun, i: i64) -> i64 {
+  return gui_sh_run_item(run, i, 5);
+}
+fn ttf_shaped_width_units(run: &TtfShapedRun) -> i64 {
+  if run.st == 0 { return 0; }
+  let mut total: i64 = 0;
+  let mut i: i64 = 0;
+  while i < gui_get(run.st, 1) {
+    total = total + gui_sh_run_item(run, i, 2);
+    i = i + 1;
+  }
+  return total;
+}
+fn ttf_text_width_shaped(face: &TtfFace, size: i64,
+    text: &str) -> i64 {
+  if face.st == 0 { return 0; }
+  let mut run: TtfShapedRun = ttf_shape(face, text);
+  let units: i64 = ttf_shaped_width_units(&run);
+  let fr: i64 = ttf_shaped_free(&mut run);
+  return units * size / gui_get(face.st, 3);
+}
+// geom: x = pen x, y = baseline y, w = size px (h unused)
+fn ttf_draw_text_shaped(cv: &Canvas, face: &TtfFace,
+    geom_in: &Rect, text: &str, color: i64) -> i64 {
+  if face.st == 0 { return 0; }
+  let size: i64 = geom_in.w;
+  let upem: i64 = gui_get(face.st, 3);
+  let mut run: TtfShapedRun = ttf_shape(face, text);
+  let mut pen_units: i64 = 0;
+  let mut i: i64 = 0;
+  while i < ttf_shaped_count(&run) {
+    let geom: i64 = gui_rec(4);
+    let gx: i64 = geom_in.x
+      + (pen_units + ttf_shaped_x_offset_at(&run, i)) * size / upem;
+    let gy: i64 = geom_in.y
+      - ttf_shaped_y_offset_at(&run, i) * size / upem;
+    let g0: i64 = gui_set(geom, 0, gx);
+    let g1: i64 = gui_set(geom, 1, gy);
+    let g2: i64 = gui_set(geom, 2, size);
+    let g3: i64 = gui_set(geom, 3, upem);
+    let cov: i64 = gui_ttf_raster(face.st,
+      ttf_shaped_glyph_at(&run, i), geom, cv, color);
+    let fr: i64 = std_free(geom);
+    pen_units = pen_units + ttf_shaped_advance_at(&run, i);
+    i = i + 1;
+  }
+  let fr2: i64 = ttf_shaped_free(&mut run);
+  return pen_units * size / upem;
+}
+
 // ---- depth3: GPU vertex batch (renderer front-end) ----
 // The lib stays static/no-FFI: it builds an interleaved
 // float32 vertex buffer (x,y,r,g,b,a per vertex, pixel
@@ -8251,6 +9723,7 @@ fn gpu_batch_vertex_value(batch: &GpuBatch, vertex: i64, component: i64) -> i64 
 কাঠামো থিম { bg: সংখ্যা, panel: সংখ্যা, fg: সংখ্যা, muted: সংখ্যা, accent: সংখ্যা, up: সংখ্যা, down: সংখ্যা, border: সংখ্যা }
 কাঠামো মোমবাতি { o: সংখ্যা, h: সংখ্যা, l: সংখ্যা, c: সংখ্যা }
 কাঠামো টিটিএফ_মুখ { গোপন st: সংখ্যা }
+কাঠামো টিটিএফ_গঠিত_সারি { গোপন st: সংখ্যা }
 কাঠামো জিপিইউ_গুচ্ছ { গোপন st: সংখ্যা }
 কাজ gui_bn_copy_string(src: &String, out: &বদলানো নিজলেখা) -> বুল {
   ধরো বদলানো i: সংখ্যা = ০;
@@ -8549,6 +10022,7 @@ kathamo ghotona { kind: songkhya, x: songkhya, y: songkhya, key: songkhya, butto
 kathamo thim { bg: songkhya, panel: songkhya, fg: songkhya, muted: songkhya, accent: songkhya, up: songkhya, down: songkhya, border: songkhya }
 kathamo mombati { o: songkhya, h: songkhya, l: songkhya, c: songkhya }
 kathamo ttf_mukh { gopon st: songkhya }
+kathamo ttf_gothito_sari { gopon st: songkhya }
 kathamo gpu_guchchho { gopon st: songkhya }
 kaj gui_bl_copy_string(src: &String, out: &bodlano nijlekha) -> bul {
   dhoro bodlano i: songkhya = 0;
@@ -11037,6 +12511,78 @@ kaj janala_clipboard_seba(win: &bodlano janala) -> songkhya {
   ভুলে_যাও(tmp_face);
   ফেরত r;
 }
+কাজ টিটিএফ_গঠন_করো(face: &টিটিএফ_মুখ, text: &লেখা) -> টিটিএফ_গঠিত_সারি {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো বদলানো tmp_r: TtfShapedRun = ttf_shape(&tmp_face, text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_face);
+  ভুলে_যাও(tmp_r);
+  ফেরত টিটিএফ_গঠিত_সারি { st: st_r };
+}
+কাজ টিটিএফ_গঠিত_মুক্ত(run: &বদলানো টিটিএফ_গঠিত_সারি) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_free(&বদলানো tmp_run);
+  run.st = tmp_run.st;
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_গঠিত_সংখ্যা(run: &টিটিএফ_গঠিত_সারি) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_count(&tmp_run);
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_গঠিত_চিহ্ন_এ(run: &টিটিএফ_গঠিত_সারি, i: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_glyph_at(&tmp_run, i);
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_গঠিত_খণ্ড_এ(run: &টিটিএফ_গঠিত_সারি, i: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_cluster_at(&tmp_run, i);
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_গঠিত_এগোনো_এ(run: &টিটিএফ_গঠিত_সারি, i: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_advance_at(&tmp_run, i);
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_গঠিত_ডান_সরণ_এ(run: &টিটিএফ_গঠিত_সারি, i: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_x_offset_at(&tmp_run, i);
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_গঠিত_উপর_সরণ_এ(run: &টিটিএফ_গঠিত_সারি, i: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_y_offset_at(&tmp_run, i);
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_গঠিত_চওড়া_একক(run: &টিটিএফ_গঠিত_সারি) -> সংখ্যা {
+  ধরো বদলানো tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  ধরো r: সংখ্যা = ttf_shaped_width_units(&tmp_run);
+  ভুলে_যাও(tmp_run);
+  ফেরত r;
+}
+কাজ টিটিএফ_লেখা_চওড়া_গঠিত(face: &টিটিএফ_মুখ, size: সংখ্যা, text: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_text_width_shaped(&tmp_face, size, text);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_লেখা_আঁকো_গঠিত(cv: &ক্যানভাস, face: &টিটিএফ_মুখ, geom: &আয়তক্ষেত্র, text: &লেখা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো tmp_geom: Rect = Rect { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
+  ধরো r: সংখ্যা = ttf_draw_text_shaped(&tmp_cv, &tmp_face, &tmp_geom, text, color);
+  ভুলে_যাও(tmp_cv);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
 কাজ জিপিইউ_গুচ্ছ_নতুন(cap: সংখ্যা) -> জিপিইউ_গুচ্ছ {
   ধরো বদলানো tmp_r: GpuBatch = gpu_batch_new(cap);
   ধরো st_r: সংখ্যা = tmp_r.st;
@@ -11161,6 +12707,78 @@ kaj ttf_lekha_anko(cv: &kyanbhas, face: &ttf_mukh, geom: &ayotokhetro, text: &le
 kaj ttf_chinho_dhaka(face: &ttf_mukh, cp: songkhya, size: songkhya) -> songkhya {
   dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
   dhoro r: songkhya = ttf_glyph_coverage(&tmp_face, cp, size);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_gothon_koro(face: &ttf_mukh, text: &lekha) -> ttf_gothito_sari {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro bodlano tmp_r: TtfShapedRun = ttf_shape(&tmp_face, text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_face);
+  bhule_jao(tmp_r);
+  ferot ttf_gothito_sari { st: st_r };
+}
+kaj ttf_gothito_mukto(run: &bodlano ttf_gothito_sari) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_free(&bodlano tmp_run);
+  run.st = tmp_run.st;
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_gothito_songkhya(run: &ttf_gothito_sari) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_count(&tmp_run);
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_gothito_chinho_e(run: &ttf_gothito_sari, i: songkhya) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_glyph_at(&tmp_run, i);
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_gothito_khondo_e(run: &ttf_gothito_sari, i: songkhya) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_cluster_at(&tmp_run, i);
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_gothito_egono_e(run: &ttf_gothito_sari, i: songkhya) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_advance_at(&tmp_run, i);
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_gothito_dan_soron_e(run: &ttf_gothito_sari, i: songkhya) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_x_offset_at(&tmp_run, i);
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_gothito_upor_soron_e(run: &ttf_gothito_sari, i: songkhya) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_y_offset_at(&tmp_run, i);
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_gothito_chaora_ekok(run: &ttf_gothito_sari) -> songkhya {
+  dhoro bodlano tmp_run: TtfShapedRun = TtfShapedRun { st: run.st };
+  dhoro r: songkhya = ttf_shaped_width_units(&tmp_run);
+  bhule_jao(tmp_run);
+  ferot r;
+}
+kaj ttf_lekha_chaora_gothito(face: &ttf_mukh, size: songkhya, text: &lekha) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_text_width_shaped(&tmp_face, size, text);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_lekha_anko_gothito(cv: &kyanbhas, face: &ttf_mukh, geom: &ayotokhetro, text: &lekha, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro tmp_geom: Rect = Rect { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
+  dhoro r: songkhya = ttf_draw_text_shaped(&tmp_cv, &tmp_face, &tmp_geom, text, color);
+  bhule_jao(tmp_cv);
   bhule_jao(tmp_face);
   ferot r;
 }
