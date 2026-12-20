@@ -16,7 +16,7 @@ check() { # name expected_exit cmd...
 build_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null && "$PIRBABA" build >/dev/null)
 }
-for pkg in examples/dashboard examples/hello tests/bn tests/banglish; do
+for pkg in examples/dashboard examples/hello examples/rune_switch tests/bn tests/banglish tests/view; do
   if build_pkg "$pkg"; then pass=$((pass+1)); echo "ok build $pkg"
   else fail=$((fail+1)); echo "FAIL build $pkg"; fi
 done
@@ -28,12 +28,21 @@ if [ "$size" = 1728015 ]; then pass=$((pass+1)); echo "ok ppm size $size"
 else fail=$((fail+1)); echo "FAIL ppm size $size want 1728015"; fi
 check "bangla api parity" 42 tests/bn/gui_test_bn
 check "banglish api parity" 42 tests/banglish/gui_test_banglish
+check "declarative view (layout/spring/tree/script/png)" 42 tests/view/gui_test_view
+check "rune_switch headless check" 42 examples/rune_switch/rune_switch --check
+check "rune_switch tree" 0 examples/rune_switch/rune_switch --tree
+check "rune_switch snap" 0 examples/rune_switch/rune_switch --snap "$TMP/switch.png"
+png_size=$(wc -c < "$TMP/switch.png")
+if [ "$png_size" -gt 1000 ]; then pass=$((pass+1)); echo "ok png size $png_size"
+else fail=$((fail+1)); echo "FAIL png size $png_size"; fi
+check "rune_switch script" 0 examples/rune_switch/rune_switch --script "click 160 124;wait 500"
 if command -v Xvfb >/dev/null 2>&1; then
   Xvfb :97 -screen 0 1280x800x24 >"$TMP/xvfb.log" 2>&1 &
   XVFB_PID=$!
   sleep 1
   check "hello X11 window (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/hello/hello --frames 20
   check "dashboard X11 window (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/dashboard/dashboard --frames 20
+  check "rune_switch X11 window (Xvfb)" 42 env DISPLAY=:97 timeout 15 examples/rune_switch/rune_switch --frames 20
   kill $XVFB_PID 2>/dev/null || true
 else
   echo "skip X11 window tests (no Xvfb)"

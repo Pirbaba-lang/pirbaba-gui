@@ -30,5 +30,30 @@ kaj mul() -> songkhya {
   jodi r2.x != 54 { ferot 5; }
   dhoro g: songkhya = kyanbhas_ppm_rakho(&k, "banglish_test.ppm");
   jodi g != 1 { ferot 6; }
+  dhoro bodlano chalok: drishyo_chalok = chalok_notun();
+  dhoro mul_drishyo: upadan = drishyo_kolam();
+  dhoro v1: songkhya = upadan_puro(&mul_drishyo);
+  dhoro v2: songkhya = upadan_majhe(&mul_drishyo);
+  dhoro v3: songkhya = upadan_phak(&mul_drishyo, 16);
+  dhoro lebel: upadan = upadan_lekha("Alo");
+  dhoro v4: songkhya = upadan_horof_map(&lebel, 2);
+  dhoro suich: upadan = upadan_suich();
+  dhoro v5: songkhya = upadan_chabi(&suich, "switch");
+  dhoro v6: songkhya = upadan_chaple(&suich, 7);
+  dhoro v7: songkhya = upadan_sontan(&mul_drishyo, &lebel);
+  dhoro v8: songkhya = upadan_sontan(&mul_drishyo, &suich);
+  dhoro v9: songkhya = chalok_frame(&bodlano chalok, &mul_drishyo, 320, 200, 16);
+  jodi v9 != 3 { ferot 7; }
+  dhoro bodlano gachh: nijlekha = nijlekha_notun();
+  dhoro v10: songkhya = nijlekha_shuru(&bodlano gachh);
+  dhoro v11: songkhya = drishyo_gachh(&mul_drishyo, &bodlano gachh);
+  jodi nijlekha_doirgho(&gachh) < 50 { ferot 8; }
+  dhoro v12: songkhya = chalok_script(&bodlano chalok, &mul_drishyo, "click 160 124\n");
+  jodi v12 != 7 { ferot 9; }
+  dhoro v13: songkhya = kyanbhas_png_rakho(&k, "banglish_view.png");
+  jodi v13 != 1 { ferot 10; }
+  dhoro bodlano sp: spring = spring_notun(0);
+  dhoro v14: songkhya = spring_dhap(&bodlano sp, 100, 16, goti_jhotpot);
+  jodi v14 <= 0 { ferot 11; }
   ferot 42;
 }

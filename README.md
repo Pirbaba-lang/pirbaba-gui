@@ -78,15 +78,17 @@ sqlite `:memory:`) and `examples/hello`, tests in `tests/`
   (`canvas_text` / `ক্যানভাস_লেখা` / `kyanbhas_lekha`, …).
   Bangla and Banglish parity programs in `tests/bn`,
   `tests/banglish` exit 42.
-- **Packaging**: `pirbaba.toml` (`gui` 0.1.0, entry
+- **Packaging**: `pirbaba.toml` (`gui` 0.2.0, entry
   `src/lib.prr`); path-dependency consumption proven by the
-  examples, and source publish to a local registry + consumer
-  `add gui@^0.1.0` + build + run proven. **Prebuilt `.prlib`
-  not yet**: `publish --prebuilt` fails with "module not found /
-  ineligible surface" because the library does `use std;` and the
-  prebuilt builder does not resolve it in this environment;
-  consumers fall back to source (reason 7). Fixing that is a
-  compiler/packaging question, recorded here, not hidden.
+  examples. Prebuilt `.prlib` proven 2026-12-20: the library
+  now imports only `std::env` + `std::fs` (not all of `use
+  std;`), `publish --prebuilt` produces the native artifact,
+  and a consumer with deliberately broken vendor source still
+  builds and runs from the prebuilt (no-rebuild proof). This
+  needed compiler fixes in pirbaba-lang `compiler/prebuilt.prr`
+  (512-fn table, comment/string-aware item scan, Bangla symbol
+  thunks, globals buffer overflow). Non-native targets are
+  subset-ineligible and skipped with a note.
 
 ### API summary (English names; Bangla/Banglish mirror 1:1:1)
 
@@ -124,7 +126,38 @@ sh tests/run.sh              # from repo root; PIRBABA=... to override
   text-input (no table/tabs/slider/checkbox yet), chart has no
   indicators/crosshair yet.
 - Text input is ASCII keysyms only; Bangla typing needs IME work.
-- `.prlib` prebuilt publish blocked as recorded above.
 - Next: real-PC X11 verdict, then shaping research slice or
   Wayland, per user gate. R23-R25 compiler fixes are queued
   separately in pirbaba-lang and were not touched here.
+
+## Declarative view (2026-12-20): Rune architecture copy
+
+User order: copy https://github.com/anomalyco/rune (MIT) for
+the GUI. Architecture copied, not Rune's Rust code and not
+whole-framework parity — see `docs/RUNE_PARITY.md` for the
+matrix and honest limits.
+
+- `view(state) -> El` rebuilt per commit; `runtime_frame`
+  commits, lays out (row/col/stack, gap, padding, grow,
+  center, absolute), springs retained rects + switch knob by
+  element key between commits, `runtime_paint` paints.
+- Builders: `el_box/el_text/el_button/el_switch/view_row/
+  view_col/view_stack` + setters (`el_key/el_size/el_fill/
+  el_radius/el_gap/el_grow/el_center/el_full/el_absolute/
+  el_on_press(action_id)/el_checked/el_focusable/el_motion/
+  el_child/...`). No stored closures: `on_press` is an integer
+  action id the app matches, state stays app-owned.
+- Springs: `MOTION_SNAPPY/GENTLE/BOUNCY`, fixed-point analytic
+  spring, `spring_new/step/value/velocity/settled`.
+- Headless agent modes like Rune: `canvas_save_png` (valid
+  PNG, stored-DEFLATE), `view_tree` element dump,
+  `runtime_script` (`click/move/key/wait`).
+- Example `examples/rune_switch`: `--check` (exit 42),
+  `--tree`, `--snap out.png`, `--script "click 160 124;wait
+  500"`, X11 window with click/space toggle.
+- Trilingual 1:1:1 for every new public name
+  (`উপাদান_সুইচ` / `upadan_suich`, `চালক_ফ্রেম` /
+  `chalok_frame`, ...), parity programs extended.
+- Tests: `sh tests/run.sh` — 20/20 local (builds, dashboard
+  pixels, bn/banglish parity, declarative view, rune_switch
+  headless, X11 under Xvfb).

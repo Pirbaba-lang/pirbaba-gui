@@ -1,4 +1,5 @@
-use std;
+use std::env;
+use std::fs;
 const GUI_EV_NONE: i64 = 0;
 const GUI_EV_EXPOSE: i64 = 1;
 const GUI_EV_CLOSE: i64 = 2;
@@ -7,6 +8,28 @@ const GUI_EV_MOUSE_DOWN: i64 = 4;
 const GUI_EV_MOUSE_UP: i64 = 5;
 const GUI_EV_MOUSE_MOVE: i64 = 6;
 const GUI_EV_RESIZE: i64 = 7;
+const EL_BOX: i64 = 0;
+const EL_TEXT: i64 = 1;
+const EL_BUTTON: i64 = 2;
+const EL_SWITCH: i64 = 3;
+const EL_ROW: i64 = 4;
+const EL_COL: i64 = 5;
+const EL_STACK: i64 = 6;
+const MOTION_NONE: i64 = 0;
+const MOTION_SNAPPY: i64 = 1;
+const MOTION_GENTLE: i64 = 2;
+const MOTION_BOUNCY: i64 = 3;
+স্থির ধরন_বাক্স: সংখ্যা = ০;
+স্থির ধরন_লেখা: সংখ্যা = ১;
+স্থির ধরন_বোতাম: সংখ্যা = ২;
+স্থির ধরন_সুইচ: সংখ্যা = ৩;
+স্থির ধরন_সারি: সংখ্যা = ৪;
+স্থির ধরন_কলাম: সংখ্যা = ৫;
+স্থির ধরন_স্তূপ: সংখ্যা = ৬;
+স্থির গতি_নেই: সংখ্যা = ০;
+স্থির গতি_ঝটপট: সংখ্যা = ১;
+স্থির গতি_ধীর: সংখ্যা = ২;
+স্থির গতি_লাফানো: সংখ্যা = ৩;
 স্থির ঘটনা_নেই: সংখ্যা = ০;
 স্থির ঘটনা_দেখা: সংখ্যা = ১;
 স্থির ঘটনা_বন্ধ: সংখ্যা = ২;
@@ -15,6 +38,17 @@ const GUI_EV_RESIZE: i64 = 7;
 স্থির ঘটনা_মাউস_উপরে: সংখ্যা = ৫;
 স্থির ঘটনা_মাউস_নড়া: সংখ্যা = ৬;
 স্থির ঘটনা_মাপ_বদল: সংখ্যা = ৭;
+sthir dhoron_baksho: songkhya = 0;
+sthir dhoron_lekha: songkhya = 1;
+sthir dhoron_botam: songkhya = 2;
+sthir dhoron_suich: songkhya = 3;
+sthir dhoron_sari: songkhya = 4;
+sthir dhoron_kolam: songkhya = 5;
+sthir dhoron_stup: songkhya = 6;
+sthir goti_nei: songkhya = 0;
+sthir goti_jhotpot: songkhya = 1;
+sthir goti_dhir: songkhya = 2;
+sthir goti_laphano: songkhya = 3;
 sthir GHOTONA_NEI: songkhya = 0;
 sthir GHOTONA_DEKHA: songkhya = 1;
 sthir GHOTONA_BONDHO: songkhya = 2;
@@ -1214,6 +1248,1092 @@ fn window_close(win: &mut Window) -> i64 {
   return 1;
 }
 
+
+// ---------- PNG + rounded rect (headless snap) ----------
+fn gui_crc32(ptr: i64, n: i64) -> i64 {
+  let mut crc: i64 = 4294967295;
+  let mut i: i64 = 0;
+  while i < n {
+    let mut b: i64 = 0;
+    unsafe { b = load8(ptr, i); }
+    crc = crc ^ b;
+    let mut k: i64 = 0;
+    while k < 8 {
+      let bit: i64 = crc & 1;
+      crc = crc >> 1;
+      if bit == 1 { crc = crc ^ 3988292384; }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  return crc ^ 4294967295;
+}
+fn gui_put_be32(buf: i64, off: i64, v: i64) -> i64 {
+  unsafe {
+    store8(buf, off, (v >> 24) & 255);
+    store8(buf, off + 1, (v >> 16) & 255);
+    store8(buf, off + 2, (v >> 8) & 255);
+    store8(buf, off + 3, v & 255);
+  }
+  return off + 4;
+}
+fn gui_png_chunk(fd: i64, name: &str, data: i64, n: i64) -> i64 {
+  let hdr: i64 = std_alloc(n + 32);
+  let mut o: i64 = gui_put_be32(hdr, 0, n);
+  let mut i: i64 = 0;
+  while i < 4 {
+    unsafe { store8(hdr, o + i, load8(str_ptr(name), i)); }
+    i = i + 1;
+  }
+  o = o + 4;
+  i = 0;
+  while i < n {
+    unsafe { store8(hdr, o + i, load8(data, i)); }
+    i = i + 1;
+  }
+  let crc: i64 = gui_crc32(hdr + 4, 4 + n);
+  o = gui_put_be32(hdr, o + n, crc);
+  let wr: i64 = gui_write_all(fd, hdr, o);
+  let fr: i64 = std_free(hdr);
+  return wr;
+}
+// PNG with stored (uncompressed) DEFLATE blocks: valid PNG any
+// decoder reads, no compression library needed. Larger than a
+// compressed PNG; honest trade for zero dependencies.
+fn gui_canvas_save_png_pathbuf(cv: &Canvas, pathbuf: i64) -> i64 {
+  if cv.st == 0 { return 0; }
+  let w: i64 = gui_get(cv.st, 1);
+  let h: i64 = gui_get(cv.st, 2);
+  if w <= 0 { return 0; }
+  if h <= 0 { return 0; }
+  let raw_n: i64 = h * (1 + w * 3);
+  let raw: i64 = std_alloc(raw_n + 8);
+  let mut o: i64 = 0;
+  let mut y: i64 = 0;
+  while y < h {
+    unsafe { store8(raw, o, 0); }
+    o = o + 1;
+    let mut x: i64 = 0;
+    while x < w {
+      let px: i64 = canvas_pixel(cv, x, y);
+      unsafe {
+        store8(raw, o, (px >> 16) & 255);
+        store8(raw, o + 1, (px >> 8) & 255);
+        store8(raw, o + 2, px & 255);
+      }
+      o = o + 3;
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  let mut adler_a: i64 = 1;
+  let mut adler_b: i64 = 0;
+  let mut i: i64 = 0;
+  while i < raw_n {
+    let mut bb: i64 = 0;
+    unsafe { bb = load8(raw, i); }
+    adler_a = (adler_a + bb) % 65521;
+    adler_b = (adler_b + adler_a) % 65521;
+    i = i + 1;
+  }
+  let blocks: i64 = (raw_n + 65534) / 65535;
+  let z_n: i64 = 2 + raw_n + blocks * 5 + 4;
+  let z: i64 = std_alloc(z_n + 8);
+  unsafe { store8(z, 0, 120); store8(z, 1, 1); }
+  let mut zo: i64 = 2;
+  let mut ro: i64 = 0;
+  while ro < raw_n {
+    let mut take: i64 = raw_n - ro;
+    if take > 65535 { take = 65535; }
+    let mut last: i64 = 0;
+    if ro + take >= raw_n { last = 1; }
+    unsafe {
+      store8(z, zo, last);
+      store8(z, zo + 1, take & 255);
+      store8(z, zo + 2, (take >> 8) & 255);
+      store8(z, zo + 3, (65535 - take) & 255);
+      store8(z, zo + 4, ((65535 - take) >> 8) & 255);
+    }
+    zo = zo + 5;
+    let mut j: i64 = 0;
+    while j < take {
+      unsafe { store8(z, zo + j, load8(raw, ro + j)); }
+      j = j + 1;
+    }
+    zo = zo + take;
+    ro = ro + take;
+  }
+  let zo2: i64 = gui_put_be32(z, zo, adler_b * 65536 + adler_a);
+  let mut fd: i64 = 0;
+  unsafe { fd = syscall(2, pathbuf, 577, 420); }
+  if fd < 0 { return 0; }
+  let sig: i64 = std_alloc(8);
+  unsafe {
+    store8(sig, 0, 137); store8(sig, 1, 80); store8(sig, 2, 78);
+    store8(sig, 3, 71); store8(sig, 4, 13); store8(sig, 5, 10);
+    store8(sig, 6, 26); store8(sig, 7, 10);
+  }
+  let sw: i64 = gui_write_all(fd, sig, 8);
+  let ihdr: i64 = std_alloc(16);
+  let i1: i64 = gui_put_be32(ihdr, 0, w);
+  let i2: i64 = gui_put_be32(ihdr, 4, h);
+  unsafe {
+    store8(ihdr, 8, 8); store8(ihdr, 9, 2); store8(ihdr, 10, 0);
+    store8(ihdr, 11, 0); store8(ihdr, 12, 0);
+  }
+  let c1: i64 = gui_png_chunk(fd, "IHDR", ihdr, 13);
+  let c2: i64 = gui_png_chunk(fd, "IDAT", z, zo2);
+  let c3: i64 = gui_png_chunk(fd, "IEND", ihdr, 0);
+  let mut cl: i64 = 0;
+  unsafe { cl = syscall(3, fd, 0, 0); }
+  let f1: i64 = std_free(raw);
+  let f2: i64 = std_free(z);
+  let f4: i64 = std_free(sig);
+  let f5: i64 = std_free(ihdr);
+  return 1;
+}
+fn canvas_save_png(cv: &Canvas, path: &str) -> i64 {
+  let pathbuf0: i64 = gui_cstr(path);
+  let r: i64 = gui_canvas_save_png_pathbuf(cv, pathbuf0);
+  let fr0: i64 = std_free(pathbuf0);
+  return r;
+}
+fn canvas_save_png_string(cv: &Canvas, path: &String) -> i64 {
+  let buf: i64 = std_alloc(string_len(path) + 8);
+  let mut i: i64 = 0;
+  while i < string_len(path) {
+    unsafe { store8(buf, i, string_byte_at(path, i)); }
+    i = i + 1;
+  }
+  unsafe { store8(buf, string_len(path), 0); }
+  let r: i64 = gui_canvas_save_png_pathbuf(cv, buf);
+  let fr: i64 = std_free(buf);
+  return r;
+}
+
+
+// ---------- declarative view (Rune-style El tree) ----------
+// Architecture copied from anomalyco/rune (MIT, see
+// docs/RUNE_PARITY.md): the app is a pure view function
+// view(state) -> El rebuilt on every commit; the runtime retains
+// identity by key, lays the tree out (row/col/stack, gap, padding,
+// grow, center, absolute), animates rects with analytic springs
+// between commits without re-running the view, paints to the
+// software canvas, and can run fully headless: PNG snap, element
+// tree dump, scripted input. Pirbaba has no stored closures in
+// this slice, so on_press carries an integer action id the app
+// matches on -- state stays owned by the app, like Rune.
+// El rec slots: 0 kind 1 key ptr 2 key len 3 text ptr 4 text len
+// 5 role ptr 6 role len 7 w 8 h 9 fill 10 fg 11 radius 12 gap
+// 13 pad 14 grow 15 center 16 absolute 17 abs x 18 abs y
+// 19 action 20 checked 21 focusable 22 motion 23 font scale
+// 24 border 26 child count 27 child cap 28 children ptr
+// 29 tx 30 ty 31 tw 32 th 33 sx256 34 sy256 35 sw256 36 sh256
+// 41 spring init 44 identity hash 47 knob256 48 full 49 knob init
+struct El { priv st: i64 }
+struct ViewRuntime { priv st: i64 }
+struct Spring { priv st: i64 }
+
+fn gui_el_new_rec(kind: i64) -> i64 {
+  let rec: i64 = gui_rec(56);
+  let a: i64 = gui_set(rec, 0, kind);
+  let b: i64 = gui_set(rec, 7, 0 - 1);
+  let c: i64 = gui_set(rec, 8, 0 - 1);
+  let d: i64 = gui_set(rec, 9, 0 - 1);
+  let e: i64 = gui_set(rec, 10, 0 - 1);
+  let f: i64 = gui_set(rec, 22, MOTION_SNAPPY);
+  let g: i64 = gui_set(rec, 23, 1);
+  let h: i64 = gui_set(rec, 24, 0 - 1);
+  return rec;
+}
+fn gui_el_set_text_slot(rec: i64, slot: i64, text: &str) -> i64 {
+  let p: i64 = gui_copy_text(text);
+  let a: i64 = gui_set(rec, slot, p);
+  let b: i64 = gui_set(rec, slot + 1, text.len());
+  return 1;
+}
+fn el_key(e: &El, key: &str) -> i64 { return gui_el_set_text_slot(e.st, 1, key); }
+fn el_text_set(e: &El, text: &str) -> i64 { return gui_el_set_text_slot(e.st, 3, text); }
+fn el_role(e: &El, role: &str) -> i64 { return gui_el_set_text_slot(e.st, 5, role); }
+fn el_label(e: &El, label: &str) -> i64 { return gui_el_set_text_slot(e.st, 5, label); }
+fn el_size(e: &El, w: i64, h: i64) -> i64 {
+  let a: i64 = gui_set(e.st, 7, w);
+  let b: i64 = gui_set(e.st, 8, h);
+  return 1;
+}
+fn el_width(e: &El, w: i64) -> i64 { return gui_set(e.st, 7, w); }
+fn el_height(e: &El, h: i64) -> i64 { return gui_set(e.st, 8, h); }
+fn el_fill(e: &El, color: i64) -> i64 { return gui_set(e.st, 9, color); }
+fn el_color(e: &El, color: i64) -> i64 { return gui_set(e.st, 10, color); }
+fn el_radius(e: &El, radius: i64) -> i64 { return gui_set(e.st, 11, radius); }
+fn el_gap(e: &El, gap: i64) -> i64 { return gui_set(e.st, 12, gap); }
+fn el_padding(e: &El, pad: i64) -> i64 { return gui_set(e.st, 13, pad); }
+fn el_grow(e: &El, grow: i64) -> i64 { return gui_set(e.st, 14, grow); }
+fn el_center(e: &El) -> i64 { return gui_set(e.st, 15, 1); }
+fn el_full(e: &El) -> i64 {
+  let a: i64 = gui_set(e.st, 14, 1);
+  let b: i64 = gui_set(e.st, 48, 1);
+  return 1;
+}
+fn el_absolute(e: &El, x: i64, y: i64) -> i64 {
+  let a: i64 = gui_set(e.st, 16, 1);
+  let b: i64 = gui_set(e.st, 17, x);
+  let c: i64 = gui_set(e.st, 18, y);
+  return 1;
+}
+fn el_on_press(e: &El, action: i64) -> i64 { return gui_set(e.st, 19, action); }
+fn el_checked(e: &El, checked: i64) -> i64 { return gui_set(e.st, 20, checked); }
+fn el_focusable(e: &El, focusable: i64) -> i64 { return gui_set(e.st, 21, focusable); }
+fn el_motion(e: &El, motion: i64) -> i64 { return gui_set(e.st, 22, motion); }
+fn el_font_scale(e: &El, scale: i64) -> i64 { return gui_set(e.st, 23, scale); }
+fn el_border(e: &El, color: i64) -> i64 { return gui_set(e.st, 24, color); }
+fn el_child(parent: &El, child: &El) -> i64 {
+  let n: i64 = gui_get(parent.st, 26);
+  let cap: i64 = gui_get(parent.st, 27);
+  if n >= cap {
+    let mut ncap: i64 = cap * 2;
+    if ncap < 4 { ncap = 4; }
+    let np: i64 = std_alloc(ncap * 8);
+    let mut i: i64 = 0;
+    while i < n {
+      unsafe { store64(np, i, load64(gui_get(parent.st, 28), i)); }
+      i = i + 1;
+    }
+    let a: i64 = gui_set(parent.st, 28, np);
+    let b: i64 = gui_set(parent.st, 27, ncap);
+  }
+  unsafe { store64(gui_get(parent.st, 28), n, child.st); }
+  let c: i64 = gui_set(parent.st, 26, n + 1);
+  return n + 1;
+}
+fn el_new(kind: i64) -> El { return El { st: gui_el_new_rec(kind) }; }
+fn el_box() -> El { return el_new(EL_BOX); }
+fn el_text(text: &str) -> El {
+  let e: El = el_new(EL_TEXT);
+  let s: i64 = el_text_set(&e, text);
+  return e;
+}
+fn el_button(text: &str) -> El {
+  let e: El = el_new(EL_BUTTON);
+  let s: i64 = el_text_set(&e, text);
+  let f: i64 = el_focusable(&e, 1);
+  return e;
+}
+fn el_switch() -> El {
+  let e: El = el_new(EL_SWITCH);
+  let s: i64 = el_size(&e, 38, 22);
+  let r: i64 = el_radius(&e, 11);
+  let f: i64 = el_focusable(&e, 1);
+  let ro: i64 = el_role(&e, "switch");
+  return e;
+}
+fn view_row() -> El { return el_new(EL_ROW); }
+fn view_col() -> El { return el_new(EL_COL); }
+fn view_stack() -> El { return el_new(EL_STACK); }
+fn el_kind(e: &El) -> i64 { return gui_get(e.st, 0); }
+fn el_child_count(e: &El) -> i64 { return gui_get(e.st, 26); }
+fn el_rect_x(e: &El) -> i64 {
+  if gui_get(e.st, 41) == 1 { return gui_get(e.st, 33) / 256; }
+  return gui_get(e.st, 29);
+}
+fn el_rect_y(e: &El) -> i64 {
+  if gui_get(e.st, 41) == 1 { return gui_get(e.st, 34) / 256; }
+  return gui_get(e.st, 30);
+}
+fn el_rect_w(e: &El) -> i64 {
+  if gui_get(e.st, 41) == 1 { return gui_get(e.st, 35) / 256; }
+  return gui_get(e.st, 31);
+}
+fn el_rect_h(e: &El) -> i64 {
+  if gui_get(e.st, 41) == 1 { return gui_get(e.st, 36) / 256; }
+  return gui_get(e.st, 32);
+}
+fn gui_el_child_rec(rec: i64, i: i64) -> i64 {
+  unsafe { return load64(gui_get(rec, 28), i); }
+}
+fn gui_el_measure_w(rec: i64) -> i64 {
+  if gui_get(rec, 7) >= 0 { return gui_get(rec, 7); }
+  let kind: i64 = gui_get(rec, 0);
+  let pad: i64 = gui_get(rec, 13);
+  if kind == EL_TEXT {
+    return gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
+      gui_get(rec, 23)) + pad * 2;
+  }
+  if kind == EL_BUTTON {
+    return gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
+      gui_get(rec, 23)) + 24 + pad * 2;
+  }
+  if kind == EL_SWITCH { return 38; }
+  let n: i64 = gui_get(rec, 26);
+  let mut best: i64 = 0;
+  let mut sum: i64 = 0;
+  let mut flow: i64 = 0;
+  let mut i: i64 = 0;
+  while i < n {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    if gui_get(ch, 16) == 0 {
+      let cw: i64 = gui_el_measure_w(ch);
+      if cw > best { best = cw; }
+      sum = sum + cw;
+      flow = flow + 1;
+    }
+    i = i + 1;
+  }
+  if kind == EL_ROW {
+    let mut gaps: i64 = 0;
+    if flow > 1 { gaps = gui_get(rec, 12) * (flow - 1); }
+    return sum + gaps + pad * 2;
+  }
+  return best + pad * 2;
+}
+fn gui_el_measure_h(rec: i64) -> i64 {
+  if gui_get(rec, 8) >= 0 { return gui_get(rec, 8); }
+  let kind: i64 = gui_get(rec, 0);
+  let pad: i64 = gui_get(rec, 13);
+  if kind == EL_TEXT { return 16 * gui_get(rec, 23) + pad * 2; }
+  if kind == EL_BUTTON { return 36 + pad * 2; }
+  if kind == EL_SWITCH { return 22; }
+  let n: i64 = gui_get(rec, 26);
+  let mut best: i64 = 0;
+  let mut sum: i64 = 0;
+  let mut flow: i64 = 0;
+  let mut i: i64 = 0;
+  while i < n {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    if gui_get(ch, 16) == 0 {
+      let chh: i64 = gui_el_measure_h(ch);
+      if chh > best { best = chh; }
+      sum = sum + chh;
+      flow = flow + 1;
+    }
+    i = i + 1;
+  }
+  if kind == EL_COL {
+    let mut gaps: i64 = 0;
+    if flow > 1 { gaps = gui_get(rec, 12) * (flow - 1); }
+    return sum + gaps + pad * 2;
+  }
+  return best + pad * 2;
+}
+fn gui_el_hash(rec: i64, seed: i64) -> i64 {
+  let mut h: i64 = seed;
+  if gui_get(rec, 2) > 0 {
+    h = 5381;
+    let mut i: i64 = 0;
+    while i < gui_get(rec, 2) {
+      let mut b: i64 = 0;
+      unsafe { b = load8(gui_get(rec, 1), i); }
+      h = h * 33 + b;
+      i = i + 1;
+    }
+    return h;
+  }
+  return seed * 31 + gui_get(rec, 0) + 7;
+}
+fn gui_el_layout(rec: i64, x: i64, y: i64, w: i64, h: i64, seed: i64) -> i64 {
+  let a: i64 = gui_set(rec, 29, x);
+  let b: i64 = gui_set(rec, 30, y);
+  let c: i64 = gui_set(rec, 31, w);
+  let d: i64 = gui_set(rec, 32, h);
+  let hash: i64 = gui_el_hash(rec, seed);
+  let e: i64 = gui_set(rec, 44, hash);
+  let kind: i64 = gui_get(rec, 0);
+  let n: i64 = gui_get(rec, 26);
+  let pad: i64 = gui_get(rec, 13);
+  let gap: i64 = gui_get(rec, 12);
+  let cx: i64 = x + pad;
+  let cy: i64 = y + pad;
+  let cw: i64 = gui_max(0, w - pad * 2);
+  let chh: i64 = gui_max(0, h - pad * 2);
+  let mut count: i64 = 1;
+  let mut i: i64 = 0;
+  while i < n {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    if gui_get(ch, 16) == 1 {
+      let aw: i64 = gui_el_measure_w(ch);
+      let ah: i64 = gui_el_measure_h(ch);
+      count = count + gui_el_layout(ch, x + gui_get(ch, 17),
+        y + gui_get(ch, 18), aw, ah, hash + i + 1);
+    }
+    i = i + 1;
+  }
+  if kind == EL_STACK {
+    i = 0;
+    while i < n {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      if gui_get(ch, 16) == 0 {
+        let mut sw: i64 = gui_el_measure_w(ch);
+        let mut sh: i64 = gui_el_measure_h(ch);
+        if gui_get(ch, 48) == 1 { sw = cw; sh = chh; }
+        let mut sx: i64 = cx;
+        let mut sy: i64 = cy;
+        if gui_get(rec, 15) == 1 {
+          sx = cx + (cw - sw) / 2;
+          sy = cy + (chh - sh) / 2;
+        }
+        count = count + gui_el_layout(ch, sx, sy, sw, sh, hash + i + 1);
+      }
+      i = i + 1;
+    }
+    return count;
+  }
+  if kind == EL_ROW {
+    let mut fixed: i64 = 0;
+    let mut grow_total: i64 = 0;
+    let mut flow: i64 = 0;
+    i = 0;
+    while i < n {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      if gui_get(ch, 16) == 0 {
+        flow = flow + 1;
+        if gui_get(ch, 14) > 0 { grow_total = grow_total + gui_get(ch, 14); }
+        if gui_get(ch, 14) == 0 { fixed = fixed + gui_el_measure_w(ch); }
+      }
+      i = i + 1;
+    }
+    let mut gaps: i64 = 0;
+    if flow > 1 { gaps = gap * (flow - 1); }
+    let remaining: i64 = gui_max(0, cw - fixed - gaps);
+    let mut cursor: i64 = cx;
+    if gui_get(rec, 15) == 1 {
+      if grow_total == 0 { cursor = cx + (cw - fixed - gaps) / 2; }
+    }
+    let mut grow_left: i64 = remaining;
+    let mut grow_seen: i64 = 0;
+    i = 0;
+    while i < n {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      if gui_get(ch, 16) == 0 {
+        let mut sw: i64 = gui_el_measure_w(ch);
+        if gui_get(ch, 14) > 0 {
+          grow_seen = grow_seen + gui_get(ch, 14);
+          if grow_seen >= grow_total { sw = grow_left; }
+          if grow_seen < grow_total {
+            sw = remaining * gui_get(ch, 14) / grow_total;
+            grow_left = grow_left - sw;
+          }
+        }
+        let mut sh: i64 = gui_el_measure_h(ch);
+        if gui_get(ch, 48) == 1 { sh = chh; }
+        let mut sy: i64 = cy;
+        if gui_get(rec, 15) == 1 { sy = cy + (chh - sh) / 2; }
+        count = count + gui_el_layout(ch, cursor, sy, sw, sh, hash + i + 1);
+        cursor = cursor + sw + gap;
+      }
+      i = i + 1;
+    }
+    return count;
+  }
+  if kind == EL_COL {
+    let mut fixed: i64 = 0;
+    let mut grow_total: i64 = 0;
+    let mut flow: i64 = 0;
+    i = 0;
+    while i < n {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      if gui_get(ch, 16) == 0 {
+        flow = flow + 1;
+        if gui_get(ch, 14) > 0 { grow_total = grow_total + gui_get(ch, 14); }
+        if gui_get(ch, 14) == 0 { fixed = fixed + gui_el_measure_h(ch); }
+      }
+      i = i + 1;
+    }
+    let mut gaps: i64 = 0;
+    if flow > 1 { gaps = gap * (flow - 1); }
+    let remaining: i64 = gui_max(0, chh - fixed - gaps);
+    let mut cursor: i64 = cy;
+    if gui_get(rec, 15) == 1 {
+      if grow_total == 0 { cursor = cy + (chh - fixed - gaps) / 2; }
+    }
+    let mut grow_left: i64 = remaining;
+    let mut grow_seen: i64 = 0;
+    i = 0;
+    while i < n {
+      let ch: i64 = gui_el_child_rec(rec, i);
+      if gui_get(ch, 16) == 0 {
+        let mut sh: i64 = gui_el_measure_h(ch);
+        if gui_get(ch, 14) > 0 {
+          grow_seen = grow_seen + gui_get(ch, 14);
+          if grow_seen >= grow_total { sh = grow_left; }
+          if grow_seen < grow_total {
+            sh = remaining * gui_get(ch, 14) / grow_total;
+            grow_left = grow_left - sh;
+          }
+        }
+        let mut sw: i64 = gui_el_measure_w(ch);
+        if gui_get(ch, 48) == 1 { sw = cw; }
+        let mut sx: i64 = cx;
+        if gui_get(rec, 15) == 1 { sx = cx + (cw - sw) / 2; }
+        count = count + gui_el_layout(ch, sx, cursor, sw, sh, hash + i + 1);
+        cursor = cursor + sh + gap;
+      }
+      i = i + 1;
+    }
+    return count;
+  }
+  return count;
+}
+fn view_layout(root: &El, w: i64, h: i64) -> i64 {
+  return gui_el_layout(root.st, 0, 0, w, h, 17);
+}
+struct RoundedRect { x: i64, y: i64, w: i64, h: i64, radius: i64, color: i64 }
+fn gui_rounded_fill(cv: &Canvas, rr: &RoundedRect) -> i64 {
+  let x: i64 = rr.x;
+  let y: i64 = rr.y;
+  let w: i64 = rr.w;
+  let h: i64 = rr.h;
+  let radius: i64 = rr.radius;
+  let color: i64 = rr.color;
+  if w <= 0 { return 0; }
+  if h <= 0 { return 0; }
+  let mut r: i64 = radius;
+  if r > w / 2 { r = w / 2; }
+  if r > h / 2 { r = h / 2; }
+  if r <= 0 { return canvas_rect(cv, x, y, w, h, color); }
+  let a: i64 = canvas_rect(cv, x + r, y, w - r * 2, h, color);
+  let b: i64 = canvas_rect(cv, x, y + r, w, h - r * 2, color);
+  let c1: i64 = canvas_circle(cv, x + r, y + r, r, color);
+  let c2: i64 = canvas_circle(cv, x + w - r - 1, y + r, r, color);
+  let c3: i64 = canvas_circle(cv, x + r, y + h - r - 1, r, color);
+  let c4: i64 = canvas_circle(cv, x + w - r - 1, y + h - r - 1, r, color);
+  return 1;
+}
+fn canvas_rounded_rect(cv: &Canvas, rr: &RoundedRect) -> i64 {
+  return gui_rounded_fill(cv, rr);
+}
+fn gui_el_paint(rec: i64, cv: &Canvas, rt: i64) -> i64 {
+  let mut x: i64 = gui_get(rec, 29);
+  let mut y: i64 = gui_get(rec, 30);
+  let mut w: i64 = gui_get(rec, 31);
+  let mut h: i64 = gui_get(rec, 32);
+  if gui_get(rec, 41) == 1 {
+    x = gui_get(rec, 33) / 256;
+    y = gui_get(rec, 34) / 256;
+    w = gui_get(rec, 35) / 256;
+    h = gui_get(rec, 36) / 256;
+  }
+  let kind: i64 = gui_get(rec, 0);
+  let fill: i64 = gui_get(rec, 9);
+  if fill >= 0 {
+    let rr: RoundedRect = RoundedRect { x: x, y: y, w: w, h: h, radius: gui_get(rec, 11), color: fill };
+    let f: i64 = gui_rounded_fill(cv, &rr);
+  }
+  if gui_get(rec, 24) >= 0 {
+    let bo: i64 = canvas_rect_outline(cv, x, y, w, h, gui_get(rec, 24));
+  }
+  if rt != 0 {
+    if gui_get(rec, 21) == 1 {
+      if gui_get(rt, 4) == gui_get(rec, 44) {
+        if gui_get(rt, 4) != 0 {
+          let fo: i64 = canvas_rect_outline(cv, x - 2, y - 2, w + 4, h + 4,
+            color_rgb(64, 156, 255));
+        }
+      }
+    }
+  }
+  let mut fg: i64 = gui_get(rec, 10);
+  if fg < 0 { fg = color_rgb(230, 236, 245); }
+  if kind == EL_TEXT {
+    let old_scale: i64 = gui_get(cv.st, 3);
+    let ss: i64 = gui_set(cv.st, 3, gui_get(rec, 23));
+    let t: i64 = gui_text_bytes(cv, x + gui_get(rec, 13),
+      y + gui_get(rec, 13), gui_get(rec, 3), gui_get(rec, 4), fg);
+    let rs: i64 = gui_set(cv.st, 3, old_scale);
+  }
+  if kind == EL_BUTTON {
+    let tw: i64 = gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
+      gui_get(rec, 23));
+    let old_scale: i64 = gui_get(cv.st, 3);
+    let ss: i64 = gui_set(cv.st, 3, gui_get(rec, 23));
+    let t: i64 = gui_text_bytes(cv, x + (w - tw) / 2,
+      y + (h - 16 * gui_get(rec, 23)) / 2,
+      gui_get(rec, 3), gui_get(rec, 4), fg);
+    let rs: i64 = gui_set(cv.st, 3, old_scale);
+  }
+  if kind == EL_SWITCH {
+    let mut knob_x: i64 = x + 2;
+    if gui_get(rec, 20) == 1 { knob_x = x + w - 20; }
+    if gui_get(rec, 49) == 1 { knob_x = x + gui_get(rec, 47) / 256; }
+    let krr: RoundedRect = RoundedRect { x: knob_x, y: y + 2, w: 18, h: h - 4, radius: 9, color: fg };
+    let knob: i64 = gui_rounded_fill(cv, &krr);
+  }
+  let n: i64 = gui_get(rec, 26);
+  let mut i: i64 = 0;
+  while i < n {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    let p: i64 = gui_el_paint(ch, cv, rt);
+    i = i + 1;
+  }
+  return 1;
+}
+fn view_paint(root: &El, cv: &Canvas) -> i64 {
+  return gui_el_paint(root.st, cv, 0);
+}
+// Springs: fixed point x256, velocity px/s x256.
+// accel = k*(target-x) - c*v; presets like Rune motion tokens.
+fn gui_spring_params(preset: i64, out: i64) -> i64 {
+  if preset == MOTION_GENTLE {
+    let a: i64 = gui_set(out, 0, 100);
+    let b: i64 = gui_set(out, 1, 20);
+    return 1;
+  }
+  if preset == MOTION_BOUNCY {
+    let a: i64 = gui_set(out, 0, 196);
+    let b: i64 = gui_set(out, 1, 15);
+    return 1;
+  }
+  let a: i64 = gui_set(out, 0, 256);
+  let b: i64 = gui_set(out, 1, 30);
+  return 1;
+}
+fn gui_spring_step_val(x256: i64, v256: i64, target: i64, dt_ms: i64, preset: i64, out: i64) -> i64 {
+  if preset == MOTION_NONE {
+    let a: i64 = gui_set(out, 0, target * 256);
+    let b: i64 = gui_set(out, 1, 0);
+    return 1;
+  }
+  let params: i64 = gui_rec(2);
+  let pp: i64 = gui_spring_params(preset, params);
+  let k: i64 = gui_get(params, 0);
+  let c: i64 = gui_get(params, 1);
+  let mut dt: i64 = dt_ms;
+  if dt < 1 { dt = 1; }
+  if dt > 100 { dt = 100; }
+  let mut x: i64 = x256;
+  let mut v: i64 = v256;
+  let mut done: i64 = 0;
+  while done < dt {
+    let mut step: i64 = dt - done;
+    if step > 8 { step = 8; }
+    let accel: i64 = k * (target * 256 - x) / 256 - c * v / 256;
+    v = v + accel * step * 256 / 1000;
+    x = x + v * step / 1000;
+    done = done + step;
+  }
+  let dx: i64 = target * 256 - x;
+  if gui_abs(dx) < 128 {
+    if gui_abs(v) < 4096 { x = target * 256; v = 0; }
+  }
+  let a: i64 = gui_set(out, 0, x);
+  let b: i64 = gui_set(out, 1, v);
+  return 1;
+}
+fn spring_new(value: i64) -> Spring {
+  let rec: i64 = gui_rec(2);
+  let a: i64 = gui_set(rec, 0, value * 256);
+  return Spring { st: rec };
+}
+fn spring_step(s: &mut Spring, target: i64, dt_ms: i64, preset: i64) -> i64 {
+  let out: i64 = gui_rec(2);
+  let r: i64 = gui_spring_step_val(gui_get(s.st, 0), gui_get(s.st, 1),
+    target, dt_ms, preset, out);
+  let a: i64 = gui_set(s.st, 0, gui_get(out, 0));
+  let b: i64 = gui_set(s.st, 1, gui_get(out, 1));
+  return gui_get(out, 0) / 256;
+}
+fn spring_value(s: &Spring) -> i64 { return gui_get(s.st, 0) / 256; }
+fn spring_velocity(s: &Spring) -> i64 { return gui_get(s.st, 1) / 256; }
+fn spring_settled(s: &Spring, target: i64) -> i64 {
+  if gui_get(s.st, 0) == target * 256 {
+    if gui_get(s.st, 1) == 0 { return 1; }
+  }
+  return 0;
+}
+// Runtime rec: 0 root 1 w 2 h 3 last action 4 focus hash
+// 5 hover rec 6 pressed rec 7 time ms 8 entries ptr 9 entry n 10 dt
+// Entry (16 slots): 0 hash 1 x256 2 y256 3 w256 4 h256
+// 5 vx 6 vy 7 vw 8 vh 9 knob256 10 knob v 11 init
+fn runtime_new() -> ViewRuntime {
+  let rec: i64 = gui_rec(16);
+  let entries: i64 = gui_rec(512 * 16);
+  let a: i64 = gui_set(rec, 8, entries);
+  return ViewRuntime { st: rec };
+}
+fn gui_rt_entry(rt: i64, hash: i64) -> i64 {
+  let n: i64 = gui_get(rt, 9);
+  let base: i64 = gui_get(rt, 8);
+  let mut i: i64 = 0;
+  while i < n {
+    if gui_get(base + i * 128, 0) == hash { return base + i * 128; }
+    i = i + 1;
+  }
+  if n >= 512 { return 0; }
+  let e: i64 = base + n * 128;
+  let a: i64 = gui_set(e, 0, hash);
+  let b: i64 = gui_set(rt, 9, n + 1);
+  return e;
+}
+fn gui_rt_apply(rt: i64, rec: i64, dt_ms: i64) -> i64 {
+  let entry: i64 = gui_rt_entry(rt, gui_get(rec, 44));
+  if entry != 0 {
+    let preset: i64 = gui_get(rec, 22);
+    if gui_get(entry, 11) == 0 {
+      let a1: i64 = gui_set(entry, 1, gui_get(rec, 29) * 256);
+      let a2: i64 = gui_set(entry, 2, gui_get(rec, 30) * 256);
+      let a3: i64 = gui_set(entry, 3, gui_get(rec, 31) * 256);
+      let a4: i64 = gui_set(entry, 4, gui_get(rec, 32) * 256);
+      let mut knob_target: i64 = 2;
+      if gui_get(rec, 20) == 1 { knob_target = gui_get(rec, 31) - 20; }
+      let a5: i64 = gui_set(entry, 9, knob_target * 256);
+      let a6: i64 = gui_set(entry, 11, 1);
+    }
+    let out: i64 = gui_rec(2);
+    let s1: i64 = gui_spring_step_val(gui_get(entry, 1), gui_get(entry, 5),
+      gui_get(rec, 29), dt_ms, preset, out);
+    let b1: i64 = gui_set(entry, 1, gui_get(out, 0));
+    let b2: i64 = gui_set(entry, 5, gui_get(out, 1));
+    let s2: i64 = gui_spring_step_val(gui_get(entry, 2), gui_get(entry, 6),
+      gui_get(rec, 30), dt_ms, preset, out);
+    let b3: i64 = gui_set(entry, 2, gui_get(out, 0));
+    let b4: i64 = gui_set(entry, 6, gui_get(out, 1));
+    let s3: i64 = gui_spring_step_val(gui_get(entry, 3), gui_get(entry, 7),
+      gui_get(rec, 31), dt_ms, preset, out);
+    let b5: i64 = gui_set(entry, 3, gui_get(out, 0));
+    let b6: i64 = gui_set(entry, 7, gui_get(out, 1));
+    let s4: i64 = gui_spring_step_val(gui_get(entry, 4), gui_get(entry, 8),
+      gui_get(rec, 32), dt_ms, preset, out);
+    let b7: i64 = gui_set(entry, 4, gui_get(out, 0));
+    let b8: i64 = gui_set(entry, 8, gui_get(out, 1));
+    let mut knob_target2: i64 = 2;
+    if gui_get(rec, 20) == 1 { knob_target2 = gui_get(rec, 31) - 20; }
+    let s5: i64 = gui_spring_step_val(gui_get(entry, 9), gui_get(entry, 10),
+      knob_target2, dt_ms, preset, out);
+    let b9: i64 = gui_set(entry, 9, gui_get(out, 0));
+    let b10: i64 = gui_set(entry, 10, gui_get(out, 1));
+    let c1: i64 = gui_set(rec, 33, gui_get(entry, 1));
+    let c2: i64 = gui_set(rec, 34, gui_get(entry, 2));
+    let c3: i64 = gui_set(rec, 35, gui_get(entry, 3));
+    let c4: i64 = gui_set(rec, 36, gui_get(entry, 4));
+    let c5: i64 = gui_set(rec, 41, 1);
+    let c6: i64 = gui_set(rec, 47, gui_get(entry, 9));
+    let c7: i64 = gui_set(rec, 49, 1);
+  }
+  let n: i64 = gui_get(rec, 26);
+  let mut i: i64 = 0;
+  while i < n {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    let r: i64 = gui_rt_apply(rt, ch, dt_ms);
+    i = i + 1;
+  }
+  return 1;
+}
+// One commit + motion step. Rebuild the view, call this, paint.
+fn runtime_frame(rt: &mut ViewRuntime, root: &El, w: i64, h: i64, dt_ms: i64) -> i64 {
+  let a: i64 = gui_set(rt.st, 0, root.st);
+  let b: i64 = gui_set(rt.st, 1, w);
+  let c: i64 = gui_set(rt.st, 2, h);
+  let d: i64 = gui_set(rt.st, 10, dt_ms);
+  let t: i64 = gui_set(rt.st, 7, gui_get(rt.st, 7) + dt_ms);
+  let count: i64 = view_layout(root, w, h);
+  let applied: i64 = gui_rt_apply(rt.st, root.st, dt_ms);
+  return count;
+}
+fn runtime_paint(rt: &ViewRuntime, root: &El, cv: &Canvas) -> i64 {
+  return gui_el_paint(root.st, cv, rt.st);
+}
+fn runtime_last_action(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 3); }
+fn gui_el_hit(rt: i64, rec: i64, x: i64, y: i64) -> i64 {
+  let n: i64 = gui_get(rec, 26);
+  let mut i: i64 = n - 1;
+  while i >= 0 {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    let hit: i64 = gui_el_hit(rt, ch, x, y);
+    if hit != 0 { return hit; }
+    i = i - 1;
+  }
+  let mut ex: i64 = gui_get(rec, 29);
+  let mut ey: i64 = gui_get(rec, 30);
+  let mut ew: i64 = gui_get(rec, 31);
+  let mut eh: i64 = gui_get(rec, 32);
+  if gui_get(rec, 41) == 1 {
+    ex = gui_get(rec, 33) / 256;
+    ey = gui_get(rec, 34) / 256;
+    ew = gui_get(rec, 35) / 256;
+    eh = gui_get(rec, 36) / 256;
+  }
+  if gui_inside(x, y, ex, ey, ew, eh) {
+    if gui_get(rec, 21) == 1 {
+      let f: i64 = gui_set(rt, 4, gui_get(rec, 44));
+    }
+    if gui_get(rec, 19) != 0 { return gui_get(rec, 19); }
+  }
+  return 0;
+}
+fn runtime_click(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64 {
+  let action: i64 = gui_el_hit(rt.st, root.st, x, y);
+  let s: i64 = gui_set(rt.st, 3, action);
+  return action;
+}
+fn runtime_move(rt: &mut ViewRuntime, root: &El, x: i64, y: i64) -> i64 {
+  let action: i64 = gui_el_hit(rt.st, root.st, x, y);
+  return action;
+}
+fn gui_collect_focusable(rec: i64, out: i64, count: i64) -> i64 {
+  let mut n: i64 = count;
+  if gui_get(rec, 21) == 1 {
+    if n < 256 {
+      let a: i64 = gui_set(out, n * 2, gui_get(rec, 44));
+      let b: i64 = gui_set(out, n * 2 + 1, gui_get(rec, 19));
+      n = n + 1;
+    }
+  }
+  let cn: i64 = gui_get(rec, 26);
+  let mut i: i64 = 0;
+  while i < cn {
+    let ch: i64 = gui_el_child_rec(rec, i);
+    n = gui_collect_focusable(ch, out, n);
+    i = i + 1;
+  }
+  return n;
+}
+fn runtime_key(rt: &mut ViewRuntime, root: &El, key: i64) -> i64 {
+  let out: i64 = gui_rec(512);
+  let n: i64 = gui_collect_focusable(root.st, out, 0);
+  if n == 0 { return 0; }
+  if key == 9 {
+    let cur: i64 = gui_get(rt.st, 4);
+    let mut idx: i64 = 0 - 1;
+    let mut i: i64 = 0;
+    while i < n {
+      if gui_get(out, i * 2) == cur { idx = i; }
+      i = i + 1;
+    }
+    let next: i64 = (idx + 1) % n;
+    let f: i64 = gui_set(rt.st, 4, gui_get(out, next * 2));
+    return 0;
+  }
+  if key == 32 {
+    let cur2: i64 = gui_get(rt.st, 4);
+    let mut i2: i64 = 0;
+    while i2 < n {
+      if gui_get(out, i2 * 2) == cur2 {
+        let action: i64 = gui_get(out, i2 * 2 + 1);
+        let s: i64 = gui_set(rt.st, 3, action);
+        return action;
+      }
+      i2 = i2 + 1;
+    }
+  }
+  if key == 13 {
+    let cur3: i64 = gui_get(rt.st, 4);
+    let mut i3: i64 = 0;
+    while i3 < n {
+      if gui_get(out, i3 * 2) == cur3 {
+        let action2: i64 = gui_get(out, i3 * 2 + 1);
+        let s2: i64 = gui_set(rt.st, 3, action2);
+        return action2;
+      }
+      i3 = i3 + 1;
+    }
+  }
+  return 0;
+}
+fn gui_push_bytes(s: &mut String, ptr: i64, n: i64) -> bool {
+  let mut i: i64 = 0;
+  while i < n {
+    let mut b: i64 = 0;
+    unsafe { b = load8(ptr, i); }
+    let p: bool = string_push_byte(s, b);
+    i = i + 1;
+  }
+  return true;
+}
+fn gui_push_signed(s: &mut String, v: i64) -> bool {
+  if v < 0 {
+    let m: bool = string_push_str(s, "-");
+    return gui_push_i64(s, 0 - v);
+  }
+  return gui_push_i64(s, v);
+}
+fn gui_kind_name(kind: i64) -> &str {
+  if kind == EL_TEXT { return "text"; }
+  if kind == EL_BUTTON { return "button"; }
+  if kind == EL_SWITCH { return "switch"; }
+  if kind == EL_ROW { return "row"; }
+  if kind == EL_COL { return "col"; }
+  if kind == EL_STACK { return "stack"; }
+  return "box";
+}
+fn gui_tree_rec(rec: i64, depth: i64, out: &mut String) -> i64 {
+  let mut i: i64 = 0;
+  while i < depth {
+    let sp: bool = string_push_str(out, "  ");
+    i = i + 1;
+  }
+  let kn: bool = string_push_str(out, gui_kind_name(gui_get(rec, 0)));
+  if gui_get(rec, 2) > 0 {
+    let h1: bool = string_push_str(out, " key=");
+    let h2: bool = gui_push_bytes(out, gui_get(rec, 1), gui_get(rec, 2));
+  }
+  if gui_get(rec, 6) > 0 {
+    let r1: bool = string_push_str(out, " role=");
+    let r2: bool = gui_push_bytes(out, gui_get(rec, 5), gui_get(rec, 6));
+  }
+  if gui_get(rec, 4) > 0 {
+    let t1: bool = string_push_str(out, " text=\"");
+    let t2: bool = gui_push_bytes(out, gui_get(rec, 3), gui_get(rec, 4));
+    let t3: bool = string_push_str(out, "\"");
+  }
+  let a1: bool = string_push_str(out, " rect=");
+  let a2: bool = gui_push_signed(out, gui_get(rec, 29));
+  let a3: bool = string_push_str(out, ",");
+  let a4: bool = gui_push_signed(out, gui_get(rec, 30));
+  let a5: bool = string_push_str(out, " ");
+  let a6: bool = gui_push_signed(out, gui_get(rec, 31));
+  let a7: bool = string_push_str(out, "x");
+  let a8: bool = gui_push_signed(out, gui_get(rec, 32));
+  if gui_get(rec, 0) == EL_SWITCH {
+    let c1: bool = string_push_str(out, " checked=");
+    let c2: bool = gui_push_signed(out, gui_get(rec, 20));
+  }
+  if gui_get(rec, 19) != 0 {
+    let p1: bool = string_push_str(out, " action=");
+    let p2: bool = gui_push_signed(out, gui_get(rec, 19));
+  }
+  if gui_get(rec, 21) == 1 {
+    let f1: bool = string_push_str(out, " focusable");
+  }
+  let nl: bool = string_push_str(out, "\n");
+  let n: i64 = gui_get(rec, 26);
+  let mut j: i64 = 0;
+  let mut count: i64 = 1;
+  while j < n {
+    let ch: i64 = gui_el_child_rec(rec, j);
+    count = count + gui_tree_rec(ch, depth + 1, out);
+    j = j + 1;
+  }
+  return count;
+}
+fn view_tree(root: &El, out: &mut String) -> i64 {
+  return gui_tree_rec(root.st, 0, out);
+}
+fn view_tree_save(root: &El, path: &str) -> i64 {
+  let mut out: String = string_new();
+  let init: i64 = string_init(&mut out);
+  let count: i64 = view_tree(root, &mut out);
+  let pathbuf: i64 = gui_cstr(path);
+  let mut fd: i64 = 0;
+  unsafe { fd = syscall(2, pathbuf, 577, 420); }
+  if fd < 0 { return 0; }
+  let mut ptr: i64 = 0;
+  unsafe { ptr = string_data_ptr(&out); }
+  let wr: i64 = gui_write_all(fd, ptr, string_len(&out));
+  let mut cl: i64 = 0;
+  unsafe { cl = syscall(3, fd, 0, 0); }
+  let fr: i64 = std_free(pathbuf);
+  return count;
+}
+// Scripted input, Rune --script style. Lines:
+//   click X Y | move X Y | key CODE | wait MS
+// wait advances springs on the same tree in 16ms steps.
+fn gui_script_int(ptr: i64, len: i64, pos: i64, out: i64) -> i64 {
+  let mut i: i64 = pos;
+  while i < len {
+    let mut b: i64 = 0;
+    unsafe { b = load8(ptr, i); }
+    if b != 32 { if b != 9 { break; } }
+    i = i + 1;
+  }
+  let mut sign: i64 = 1;
+  if i < len {
+    let mut b2: i64 = 0;
+    unsafe { b2 = load8(ptr, i); }
+    if b2 == 45 { sign = 0 - 1; i = i + 1; }
+  }
+  let mut v: i64 = 0;
+  let mut any: i64 = 0;
+  while i < len {
+    let mut b3: i64 = 0;
+    unsafe { b3 = load8(ptr, i); }
+    if b3 < 48 { break; }
+    if b3 > 57 { break; }
+    v = v * 10 + (b3 - 48);
+    any = 1;
+    i = i + 1;
+  }
+  let s1: i64 = gui_set(out, 0, v * sign);
+  let s2: i64 = gui_set(out, 1, i);
+  let s3: i64 = gui_set(out, 2, any);
+  return any;
+}
+fn gui_word_eq(ptr: i64, start: i64, n: i64, word: &str) -> bool {
+  if n != word.len() { return false; }
+  let mut i: i64 = 0;
+  while i < n {
+    let mut a: i64 = 0;
+    let mut b: i64 = 0;
+    unsafe { a = load8(ptr, start + i); b = load8(str_ptr(word), i); }
+    if a != b { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+fn gui_runtime_script_ptr(rt: &mut ViewRuntime, root: &El, ptr: i64, len: i64) -> i64 {
+  let mut pos: i64 = 0;
+  let mut last: i64 = 0;
+  while pos < len {
+    let mut line_end: i64 = pos;
+    while line_end < len {
+      let mut b: i64 = 0;
+      unsafe { b = load8(ptr, line_end); }
+      if b == 10 { break; }
+      if b == 59 { break; }
+      line_end = line_end + 1;
+    }
+    let mut wend: i64 = pos;
+    while wend < line_end {
+      let mut b2: i64 = 0;
+      unsafe { b2 = load8(ptr, wend); }
+      if b2 == 32 { break; }
+      wend = wend + 1;
+    }
+    let wlen: i64 = wend - pos;
+    let out: i64 = gui_rec(3);
+    if gui_word_eq(ptr, pos, wlen, "click") {
+      let r1: i64 = gui_script_int(ptr, line_end, wend, out);
+      let x: i64 = gui_get(out, 0);
+      let r2: i64 = gui_script_int(ptr, line_end, gui_get(out, 1), out);
+      let y: i64 = gui_get(out, 0);
+      last = runtime_click(rt, root, x, y);
+    }
+    if gui_word_eq(ptr, pos, wlen, "move") {
+      let r1: i64 = gui_script_int(ptr, line_end, wend, out);
+      let x: i64 = gui_get(out, 0);
+      let r2: i64 = gui_script_int(ptr, line_end, gui_get(out, 1), out);
+      let y: i64 = gui_get(out, 0);
+      let mv: i64 = runtime_move(rt, root, x, y);
+    }
+    if gui_word_eq(ptr, pos, wlen, "key") {
+      let r1: i64 = gui_script_int(ptr, line_end, wend, out);
+      last = runtime_key(rt, root, gui_get(out, 0));
+    }
+    if gui_word_eq(ptr, pos, wlen, "wait") {
+      let r1: i64 = gui_script_int(ptr, line_end, wend, out);
+      let mut ms: i64 = gui_get(out, 0);
+      while ms > 0 {
+        let mut step: i64 = ms;
+        if step > 16 { step = 16; }
+        let fr: i64 = runtime_frame(rt, root, gui_get(rt.st, 1),
+          gui_get(rt.st, 2), step);
+        ms = ms - step;
+      }
+    }
+    pos = line_end + 1;
+  }
+  return last;
+}
+fn runtime_script(rt: &mut ViewRuntime, root: &El, script: &str) -> i64 {
+  let mut ptr: i64 = 0;
+  unsafe { ptr = str_ptr(script); }
+  return gui_runtime_script_ptr(rt, root, ptr, script.len());
+}
+fn runtime_script_string(rt: &mut ViewRuntime, root: &El, script: &String) -> i64 {
+  let mut ptr: i64 = 0;
+  unsafe { ptr = string_data_ptr(script); }
+  return gui_runtime_script_ptr(rt, root, ptr, string_len(script));
+}
+
+
 // ---- Bangla API (১:১:১ wrappers over the EN core) ----
 কাঠামো ক্যানভাস { গোপন st: সংখ্যা }
 কাঠামো জানালা { গোপন st: সংখ্যা }
@@ -1803,5 +2923,787 @@ kaj janala_bondho(win: &bodlano janala) -> songkhya {
   dhoro r: songkhya = window_close(&bodlano tmp_win);
   win.st = tmp_win.st;
   bhule_jao(tmp_win);
+  ferot r;
+}
+
+// ---- declarative view Bangla API (1:1:1) ----
+কাঠামো উপাদান { গোপন st: সংখ্যা }
+কাঠামো দৃশ্য_চালক { গোপন st: সংখ্যা }
+কাঠামো স্প্রিং { গোপন st: সংখ্যা }
+কাঠামো গোল_আয়তক্ষেত্র { x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা, radius: সংখ্যা, color: সংখ্যা }
+কাজ ক্যানভাস_পিএনজি_রাখো(cv: &ক্যানভাস, path: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_save_png(&tmp_cv, path);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_গোল_চৌকো(cv: &ক্যানভাস, rr: &গোল_আয়তক্ষেত্র) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_rr: RoundedRect = RoundedRect { x: rr.x, y: rr.y, w: rr.w, h: rr.h, radius: rr.radius, color: rr.color };
+  ধরো r: সংখ্যা = canvas_rounded_rect(&tmp_cv, &tmp_rr);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ উপাদান_নতুন(kind: সংখ্যা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_new(kind);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_বাক্স() -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_box();
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_লেখা(text: &লেখা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_text(text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_বোতাম(text: &লেখা) -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_button(text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_সুইচ() -> উপাদান {
+  ধরো বদলানো tmp_r: El = el_switch();
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ দৃশ্য_সারি() -> উপাদান {
+  ধরো বদলানো tmp_r: El = view_row();
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ দৃশ্য_কলাম() -> উপাদান {
+  ধরো বদলানো tmp_r: El = view_col();
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ দৃশ্য_স্তূপ() -> উপাদান {
+  ধরো বদলানো tmp_r: El = view_stack();
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত উপাদান { st: st_r };
+}
+কাজ উপাদান_চাবি(e: &উপাদান, s: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_key(&tmp_e, s);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_লেখা_বসাও(e: &উপাদান, s: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_text_set(&tmp_e, s);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_ভূমিকা(e: &উপাদান, s: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_role(&tmp_e, s);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_নাম(e: &উপাদান, s: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_label(&tmp_e, s);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_মাপ(e: &উপাদান, a: সংখ্যা, b: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_size(&tmp_e, a, b);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_চওড়া(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_width(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_উঁচু(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_height(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_ভরাট(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_fill(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_রং(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_color(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_গোলাই(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_radius(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_ফাঁক(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_gap(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_ভেতর_ফাঁক(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_padding(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_বাড়ো(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_grow(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_মাঝে(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_center(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_পুরো(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_full(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_নিরপেক্ষ(e: &উপাদান, a: সংখ্যা, b: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_absolute(&tmp_e, a, b);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_চাপলে(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_on_press(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_চালু(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_checked(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_মনোযোগযোগ্য(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_focusable(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_গতি(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_motion(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_হরফ_মাপ(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_font_scale(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_ধার(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_border(&tmp_e, v);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_সন্তান(parent: &উপাদান, child: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_p: El = El { st: parent.st };
+  ধরো বদলানো tmp_c: El = El { st: child.st };
+  ধরো r: সংখ্যা = el_child(&tmp_p, &tmp_c);
+  ভুলে_যাও(tmp_p);
+  ভুলে_যাও(tmp_c);
+  ফেরত r;
+}
+কাজ উপাদান_ধরন(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_kind(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_সন্তান_সংখ্যা(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_child_count(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_আয়ত_x(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_rect_x(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_আয়ত_y(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_rect_y(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_আয়ত_w(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_rect_w(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_আয়ত_h(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_rect_h(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ দৃশ্য_সাজাও(root: &উপাদান, w: সংখ্যা, h: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো r: সংখ্যা = view_layout(&tmp_r, w, h);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+কাজ দৃশ্য_আঁকো(root: &উপাদান, cv: &ক্যানভাস) -> সংখ্যা {
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = view_paint(&tmp_r, &tmp_cv);
+  ভুলে_যাও(tmp_r);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ দৃশ্য_গাছ(root: &উপাদান, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = view_tree(&tmp_r, &বদলানো tmp_out);
+  ভুলে_যাও(tmp_r);
+  ধরো cp: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ দৃশ্য_গাছ_রাখো(root: &উপাদান, path: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো r: সংখ্যা = view_tree_save(&tmp_r, path);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+কাজ স্প্রিং_নতুন(value: সংখ্যা) -> স্প্রিং {
+  ধরো বদলানো tmp_r: Spring = spring_new(value);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত স্প্রিং { st: st_r };
+}
+কাজ স্প্রিং_ধাপ(s: &বদলানো স্প্রিং, target: সংখ্যা, dt_ms: সংখ্যা, preset: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_s: Spring = Spring { st: s.st };
+  ধরো r: সংখ্যা = spring_step(&বদলানো tmp_s, target, dt_ms, preset);
+  s.st = tmp_s.st;
+  ভুলে_যাও(tmp_s);
+  ফেরত r;
+}
+কাজ স্প্রিং_মান(s: &স্প্রিং) -> সংখ্যা {
+  ধরো বদলানো tmp_s: Spring = Spring { st: s.st };
+  ধরো r: সংখ্যা = spring_value(&tmp_s);
+  ভুলে_যাও(tmp_s);
+  ফেরত r;
+}
+কাজ স্প্রিং_বেগ(s: &স্প্রিং) -> সংখ্যা {
+  ধরো বদলানো tmp_s: Spring = Spring { st: s.st };
+  ধরো r: সংখ্যা = spring_velocity(&tmp_s);
+  ভুলে_যাও(tmp_s);
+  ফেরত r;
+}
+কাজ স্প্রিং_থিতু(s: &স্প্রিং, target: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_s: Spring = Spring { st: s.st };
+  ধরো r: সংখ্যা = spring_settled(&tmp_s, target);
+  ভুলে_যাও(tmp_s);
+  ফেরত r;
+}
+কাজ চালক_নতুন() -> দৃশ্য_চালক {
+  ধরো বদলানো tmp_r: ViewRuntime = runtime_new();
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত দৃশ্য_চালক { st: st_r };
+}
+কাজ চালক_ফ্রেম(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, w: সংখ্যা, h: সংখ্যা, dt_ms: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_frame(&বদলানো tmp_rt, &tmp_r, w, h, dt_ms);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+কাজ চালক_আঁকো(rt: &দৃশ্য_চালক, root: &উপাদান, cv: &ক্যানভাস) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = runtime_paint(&tmp_rt, &tmp_r, &tmp_cv);
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_r);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ চালক_শেষ_কাজ(rt: &দৃশ্য_চালক) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো r: সংখ্যা = runtime_last_action(&tmp_rt);
+  ভুলে_যাও(tmp_rt);
+  ফেরত r;
+}
+কাজ চালক_ক্লিক(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, x: সংখ্যা, y: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_click(&বদলানো tmp_rt, &tmp_r, x, y);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+কাজ চালক_নড়া(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, x: সংখ্যা, y: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_move(&বদলানো tmp_rt, &tmp_r, x, y);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+কাজ চালক_চাবি(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, key: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_key(&বদলানো tmp_rt, &tmp_r, key);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+কাজ চালক_স্ক্রিপ্ট(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, script: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো r: সংখ্যা = runtime_script(&বদলানো tmp_rt, &tmp_r, script);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+
+// ---- declarative view Banglish API (1:1:1) ----
+kathamo upadan { gopon st: songkhya }
+kathamo drishyo_chalok { gopon st: songkhya }
+kathamo spring { gopon st: songkhya }
+kathamo gol_ayotokhetro { x: songkhya, y: songkhya, w: songkhya, h: songkhya, radius: songkhya, color: songkhya }
+kaj kyanbhas_png_rakho(cv: &kyanbhas, path: &lekha) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_save_png(&tmp_cv, path);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_gol_chouko(cv: &kyanbhas, rr: &gol_ayotokhetro) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_rr: RoundedRect = RoundedRect { x: rr.x, y: rr.y, w: rr.w, h: rr.h, radius: rr.radius, color: rr.color };
+  dhoro r: songkhya = canvas_rounded_rect(&tmp_cv, &tmp_rr);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj upadan_notun(kind: songkhya) -> upadan {
+  dhoro bodlano tmp_r: El = el_new(kind);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_baksho() -> upadan {
+  dhoro bodlano tmp_r: El = el_box();
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_lekha(text: &lekha) -> upadan {
+  dhoro bodlano tmp_r: El = el_text(text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_botam(text: &lekha) -> upadan {
+  dhoro bodlano tmp_r: El = el_button(text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_suich() -> upadan {
+  dhoro bodlano tmp_r: El = el_switch();
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj drishyo_sari() -> upadan {
+  dhoro bodlano tmp_r: El = view_row();
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj drishyo_kolam() -> upadan {
+  dhoro bodlano tmp_r: El = view_col();
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj drishyo_stup() -> upadan {
+  dhoro bodlano tmp_r: El = view_stack();
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot upadan { st: st_r };
+}
+kaj upadan_chabi(e: &upadan, s: &lekha) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_key(&tmp_e, s);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_lekha_bosao(e: &upadan, s: &lekha) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_text_set(&tmp_e, s);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_bhumika(e: &upadan, s: &lekha) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_role(&tmp_e, s);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_nam(e: &upadan, s: &lekha) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_label(&tmp_e, s);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_map(e: &upadan, a: songkhya, b: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_size(&tmp_e, a, b);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_chowra(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_width(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_unchu(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_height(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_bhorat(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_fill(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_rong(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_color(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_golai(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_radius(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_phak(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_gap(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_bhetor_phak(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_padding(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_baro(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_grow(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_majhe(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_center(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_puro(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_full(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_niropekkho(e: &upadan, a: songkhya, b: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_absolute(&tmp_e, a, b);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_chaple(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_on_press(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_chalu(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_checked(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_monojogjoggo(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_focusable(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_goti(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_motion(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_horof_map(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_font_scale(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_dhar(e: &upadan, v: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_border(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_sontan(parent: &upadan, child: &upadan) -> songkhya {
+  dhoro bodlano tmp_p: El = El { st: parent.st };
+  dhoro bodlano tmp_c: El = El { st: child.st };
+  dhoro r: songkhya = el_child(&tmp_p, &tmp_c);
+  bhule_jao(tmp_p);
+  bhule_jao(tmp_c);
+  ferot r;
+}
+kaj upadan_dhoron(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_kind(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_sontan_songkhya(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_child_count(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_ayot_x(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_rect_x(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_ayot_y(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_rect_y(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_ayot_w(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_rect_w(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_ayot_h(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_rect_h(&tmp_e);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj drishyo_sajao(root: &upadan, w: songkhya, h: songkhya) -> songkhya {
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro r: songkhya = view_layout(&tmp_r, w, h);
+  bhule_jao(tmp_r);
+  ferot r;
+}
+kaj drishyo_anko(root: &upadan, cv: &kyanbhas) -> songkhya {
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = view_paint(&tmp_r, &tmp_cv);
+  bhule_jao(tmp_r);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj drishyo_gachh(root: &upadan, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = view_tree(&tmp_r, &bodlano tmp_out);
+  bhule_jao(tmp_r);
+  dhoro cp: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj drishyo_gachh_rakho(root: &upadan, path: &lekha) -> songkhya {
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro r: songkhya = view_tree_save(&tmp_r, path);
+  bhule_jao(tmp_r);
+  ferot r;
+}
+kaj spring_notun(value: songkhya) -> spring {
+  dhoro bodlano tmp_r: Spring = spring_new(value);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot spring { st: st_r };
+}
+kaj spring_dhap(s: &bodlano spring, target: songkhya, dt_ms: songkhya, preset: songkhya) -> songkhya {
+  dhoro bodlano tmp_s: Spring = Spring { st: s.st };
+  dhoro r: songkhya = spring_step(&bodlano tmp_s, target, dt_ms, preset);
+  s.st = tmp_s.st;
+  bhule_jao(tmp_s);
+  ferot r;
+}
+kaj spring_man(s: &spring) -> songkhya {
+  dhoro bodlano tmp_s: Spring = Spring { st: s.st };
+  dhoro r: songkhya = spring_value(&tmp_s);
+  bhule_jao(tmp_s);
+  ferot r;
+}
+kaj spring_beg(s: &spring) -> songkhya {
+  dhoro bodlano tmp_s: Spring = Spring { st: s.st };
+  dhoro r: songkhya = spring_velocity(&tmp_s);
+  bhule_jao(tmp_s);
+  ferot r;
+}
+kaj spring_thitu(s: &spring, target: songkhya) -> songkhya {
+  dhoro bodlano tmp_s: Spring = Spring { st: s.st };
+  dhoro r: songkhya = spring_settled(&tmp_s, target);
+  bhule_jao(tmp_s);
+  ferot r;
+}
+kaj chalok_notun() -> drishyo_chalok {
+  dhoro bodlano tmp_r: ViewRuntime = runtime_new();
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot drishyo_chalok { st: st_r };
+}
+kaj chalok_frame(rt: &bodlano drishyo_chalok, root: &upadan, w: songkhya, h: songkhya, dt_ms: songkhya) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro r: songkhya = runtime_frame(&bodlano tmp_rt, &tmp_r, w, h, dt_ms);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_r);
+  ferot r;
+}
+kaj chalok_anko(rt: &drishyo_chalok, root: &upadan, cv: &kyanbhas) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = runtime_paint(&tmp_rt, &tmp_r, &tmp_cv);
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_r);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj chalok_shesh_kaj(rt: &drishyo_chalok) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro r: songkhya = runtime_last_action(&tmp_rt);
+  bhule_jao(tmp_rt);
+  ferot r;
+}
+kaj chalok_click(rt: &bodlano drishyo_chalok, root: &upadan, x: songkhya, y: songkhya) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro r: songkhya = runtime_click(&bodlano tmp_rt, &tmp_r, x, y);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_r);
+  ferot r;
+}
+kaj chalok_nora(rt: &bodlano drishyo_chalok, root: &upadan, x: songkhya, y: songkhya) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro r: songkhya = runtime_move(&bodlano tmp_rt, &tmp_r, x, y);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_r);
+  ferot r;
+}
+kaj chalok_chabi(rt: &bodlano drishyo_chalok, root: &upadan, key: songkhya) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro r: songkhya = runtime_key(&bodlano tmp_rt, &tmp_r, key);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_r);
+  ferot r;
+}
+kaj chalok_script(rt: &bodlano drishyo_chalok, root: &upadan, script: &lekha) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro r: songkhya = runtime_script(&bodlano tmp_rt, &tmp_r, script);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_r);
+  ferot r;
+}
+কাজ ক্যানভাস_পিএনজি_রাখো_লেখা(cv: &ক্যানভাস, path: &নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_path: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_path);
+  ধরো cp: বুল = gui_bn_copy_local(path, &বদলানো tmp_path);
+  ধরো r: সংখ্যা = canvas_save_png_string(&tmp_cv, &tmp_path);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ চালক_স্ক্রিপ্ট_লেখা(rt: &বদলানো দৃশ্য_চালক, root: &উপাদান, script: &নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  ধরো বদলানো tmp_r: El = El { st: root.st };
+  ধরো বদলানো tmp_script: String = string_new();
+  ধরো ti: সংখ্যা = string_init(&বদলানো tmp_script);
+  ধরো cp: বুল = gui_bn_copy_local(script, &বদলানো tmp_script);
+  ধরো r: সংখ্যা = runtime_script_string(&বদলানো tmp_rt, &tmp_r, &tmp_script);
+  rt.st = tmp_rt.st;
+  ভুলে_যাও(tmp_rt);
+  ভুলে_যাও(tmp_r);
+  ফেরত r;
+}
+kaj kyanbhas_png_rakho_lekha(cv: &kyanbhas, path: &nijlekha) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_path: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_path);
+  dhoro cp: bul = gui_bl_copy_local(path, &bodlano tmp_path);
+  dhoro r: songkhya = canvas_save_png_string(&tmp_cv, &tmp_path);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj chalok_script_lekha(rt: &bodlano drishyo_chalok, root: &upadan, script: &nijlekha) -> songkhya {
+  dhoro bodlano tmp_rt: ViewRuntime = ViewRuntime { st: rt.st };
+  dhoro bodlano tmp_r: El = El { st: root.st };
+  dhoro bodlano tmp_script: String = string_new();
+  dhoro ti: songkhya = string_init(&bodlano tmp_script);
+  dhoro cp: bul = gui_bl_copy_local(script, &bodlano tmp_script);
+  dhoro r: songkhya = runtime_script_string(&bodlano tmp_rt, &tmp_r, &tmp_script);
+  rt.st = tmp_rt.st;
+  bhule_jao(tmp_rt);
+  bhule_jao(tmp_r);
   ferot r;
 }

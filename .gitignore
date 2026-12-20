@@ -1,9 +1,12 @@
 vendor/
 pirbaba.lock
 *.ppm
+*.png
 examples/dashboard/dashboard
 examples/hello/hello
 tests/bn/gui_test_bn
 tests/banglish/gui_test_banglish
 .pirbaba-cache/
 .pirbaba-prebuilt-objs
+examples/rune_switch/rune_switch
+tests/view/gui_test_view

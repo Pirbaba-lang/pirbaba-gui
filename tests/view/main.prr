@@ -1,0 +1,101 @@
+use std;
+use gui;
+// Declarative view test: layout, springs, headless tree/PNG/script.
+fn switch_view(on: i64) -> El {
+  let th: Theme = theme_dark();
+  let label: El = el_text("Lights");
+  let a: i64 = el_key(&label, "label");
+  let b: i64 = el_font_scale(&label, 2);
+  let c: i64 = el_color(&label, th.fg);
+  let sw: El = el_switch();
+  let d: i64 = el_key(&sw, "switch");
+  let e: i64 = el_checked(&sw, on);
+  let f: i64 = el_on_press(&sw, 7);
+  let mut fill: i64 = th.border;
+  if on == 1 { fill = th.accent; }
+  let g: i64 = el_fill(&sw, fill);
+  let h: i64 = el_color(&sw, th.fg);
+  let root: El = view_col();
+  let i: i64 = el_full(&root);
+  let j: i64 = el_center(&root);
+  let k: i64 = el_gap(&root, 16);
+  let l: i64 = el_fill(&root, th.bg);
+  let m: i64 = el_child(&root, &label);
+  let n: i64 = el_child(&root, &sw);
+  return root;
+}
+fn main() -> i64 {
+  // spring unit: snappy settles, bouncy overshoots
+  let mut sp: Spring = spring_new(0);
+  let mut steps: i64 = 0;
+  while steps < 200 {
+    let v: i64 = spring_step(&mut sp, 100, 16, MOTION_SNAPPY);
+    steps = steps + 1;
+  }
+  if spring_settled(&sp, 100) != 1 { return 1; }
+  let mut bp: Spring = spring_new(0);
+  let mut peak: i64 = 0;
+  steps = 0;
+  while steps < 60 {
+    let v2: i64 = spring_step(&mut bp, 100, 16, MOTION_BOUNCY);
+    if v2 > peak { peak = v2; }
+    steps = steps + 1;
+  }
+  if peak <= 100 { return 2; }
+  // row grow layout: fixed 50 + grow + fixed 50 in 300 -> grow 200
+  let row: El = view_row();
+  let left: El = el_box();
+  let a1: i64 = el_size(&left, 50, 20);
+  let mid: El = el_box();
+  let a2: i64 = el_grow(&mid, 1);
+  let a3: i64 = el_height(&mid, 20);
+  let right: El = el_box();
+  let a4: i64 = el_size(&right, 50, 20);
+  let c1: i64 = el_child(&row, &left);
+  let c2: i64 = el_child(&row, &mid);
+  let c3: i64 = el_child(&row, &right);
+  let laid: i64 = view_layout(&row, 300, 40);
+  if laid != 4 { return 3; }
+  if el_rect_w(&mid) != 200 { return 4; }
+  if el_rect_x(&right) != 250 { return 5; }
+  // absolute child (Rune knob shape)
+  let track: El = el_box();
+  let t1: i64 = el_key(&track, "track");
+  let knob: El = el_box();
+  let t2: i64 = el_key(&knob, "knob");
+  let t3: i64 = el_size(&knob, 18, 18);
+  let t4: i64 = el_absolute(&knob, 2, 2);
+  let t5: i64 = el_child(&track, &knob);
+  let mut rt: ViewRuntime = runtime_new();
+  let fr: i64 = runtime_frame(&mut rt, &track, 38, 22, 16);
+  if el_rect_x(&knob) != 2 { return 6; }
+  // declarative switch: tree, script click, spring knob, PNG
+  let root: El = switch_view(0);
+  let fr2: i64 = runtime_frame(&mut rt, &root, 320, 200, 16);
+  let mut tree: String = string_new();
+  let ti: i64 = string_init(&mut tree);
+  let tc: i64 = view_tree(&root, &mut tree);
+  if tc != 3 { return 7; }
+  if string_len(&tree) < 80 { return 8; }
+  let pr: i64 = print_string(&tree);
+  let action: i64 = runtime_script(&mut rt, &root, "click 160 124\n");
+  if action != 7 { return 9; }
+  if runtime_last_action(&rt) != 7 { return 10; }
+  let root2: El = switch_view(1);
+  let fr3: i64 = runtime_frame(&mut rt, &root2, 320, 200, 16);
+  let mut cv: Canvas = canvas_new(320, 200);
+  let pa: i64 = runtime_paint(&rt, &root2, &cv);
+  let wait: i64 = runtime_script(&mut rt, &root2, "wait 600\n");
+  let pa2: i64 = runtime_paint(&rt, &root2, &cv);
+  let th: Theme = theme_dark();
+  if canvas_pixel(&cv, 168, 124) != th.fg { return 11; }
+  let png: i64 = canvas_save_png(&cv, "view_test.png");
+  if png != 1 { return 12; }
+  // keyboard: tab focuses switch, space presses it
+  let mut rt2: ViewRuntime = runtime_new();
+  let root3: El = switch_view(0);
+  let fr4: i64 = runtime_frame(&mut rt2, &root3, 320, 200, 16);
+  let kaction: i64 = runtime_script(&mut rt2, &root3, "key 9\nkey 32\n");
+  if kaction != 7 { return 13; }
+  return 42;
+}

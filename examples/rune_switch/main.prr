@@ -1,0 +1,165 @@
+use std;
+use gui;
+// Rune-style declarative switch (architecture copied from
+// anomalyco/rune, MIT -- see docs/RUNE_PARITY.md). The app owns
+// state; view(state) returns a fresh El tree on every commit;
+// the runtime retains the switch by key and springs the knob
+// between commits without re-running the view.
+//
+// Headless (agent) modes, like Rune:
+//   rune_switch --check          snap+tree+script proof, exit 42
+//   rune_switch --snap out.png   render PNG headless
+//   rune_switch --tree           dump element tree
+//   rune_switch --script "click 160 124"   scripted input
+//   rune_switch [--frames N]     X11 window, click toggles
+fn view(on: i64) -> El {
+  let th: Theme = theme_dark();
+  let mut label_text: &str = "Lights off";
+  if on == 1 { label_text = "Lights on"; }
+  let label: El = el_text(label_text);
+  let a: i64 = el_key(&label, "label");
+  let b: i64 = el_font_scale(&label, 2);
+  let c: i64 = el_color(&label, th.fg);
+  let sw: El = el_switch();
+  let d: i64 = el_key(&sw, "switch");
+  let e: i64 = el_label(&sw, "Lights");
+  let f: i64 = el_checked(&sw, on);
+  let g: i64 = el_on_press(&sw, 1);
+  let h: i64 = el_motion(&sw, MOTION_SNAPPY);
+  let mut fill: i64 = th.border;
+  if on == 1 { fill = th.accent; }
+  let i: i64 = el_fill(&sw, fill);
+  let j: i64 = el_color(&sw, th.fg);
+  let root: El = view_col();
+  let k: i64 = el_key(&root, "root");
+  let l: i64 = el_full(&root);
+  let m: i64 = el_center(&root);
+  let n: i64 = el_gap(&root, 16);
+  let o: i64 = el_fill(&root, th.bg);
+  let p: i64 = el_child(&root, &label);
+  let q: i64 = el_child(&root, &sw);
+  return root;
+}
+fn arg_string(idx: i64, out: &mut String) -> i64 {
+  let ok: bool = arg_copy(idx, out);
+  return string_len(out);
+}
+fn main() -> i64 {
+  let mut rt: ViewRuntime = runtime_new();
+  let mut on: i64 = 0;
+  if args_count() > 1 {
+    if arg_eq(1, "--tree") {
+      let root: El = view(on);
+      let fr: i64 = runtime_frame(&mut rt, &root, 320, 200, 16);
+      let mut tree: String = string_new();
+      let ti: i64 = string_init(&mut tree);
+      let tc: i64 = view_tree(&root, &mut tree);
+      let pr: i64 = print_string(&tree);
+      return 0;
+    }
+    if arg_eq(1, "--snap") {
+      let root: El = view(1);
+      let fr: i64 = runtime_frame(&mut rt, &root, 320, 200, 16);
+      let mut cv: Canvas = canvas_new(320, 200);
+      let pa: i64 = runtime_paint(&rt, &root, &cv);
+      let mut path: String = string_new();
+      let pi: i64 = string_init(&mut path);
+      let pl: i64 = arg_string(2, &mut path);
+      let mut saved: i64 = 0;
+      if pl > 0 { saved = canvas_save_png_string(&cv, &path); }
+      if pl == 0 { saved = canvas_save_png(&cv, "rune_switch.png"); }
+      println("snap saved");
+      return 1 - saved;
+    }
+    if arg_eq(1, "--script") {
+      let root: El = view(on);
+      let fr: i64 = runtime_frame(&mut rt, &root, 320, 200, 16);
+      let mut script: String = string_new();
+      let si: i64 = string_init(&mut script);
+      let sl: i64 = arg_string(2, &mut script);
+      let mut action: i64 = runtime_script_string(&mut rt, &root, &script);
+      print("action="); println_i64(action);
+      if action == 1 { on = 1; }
+      let root2: El = view(on);
+      let fr2: i64 = runtime_frame(&mut rt, &root2, 320, 200, 16);
+      let wait: i64 = runtime_script(&mut rt, &root2, "wait 500\n");
+      let mut tree: String = string_new();
+      let ti: i64 = string_init(&mut tree);
+      let tc: i64 = view_tree(&root2, &mut tree);
+      let pr2: i64 = print_string(&tree);
+      return 0;
+    }
+    if arg_eq(1, "--check") {
+      let root: El = view(0);
+      let fr: i64 = runtime_frame(&mut rt, &root, 320, 200, 16);
+      let mut tree: String = string_new();
+      let ti: i64 = string_init(&mut tree);
+      let tc: i64 = view_tree(&root, &mut tree);
+      let pr: i64 = print_string(&tree);
+      if tc != 3 { return 1; }
+      let action: i64 = runtime_script(&mut rt, &root, "click 160 124\n");
+      if action != 1 { return 2; }
+      let root2: El = view(1);
+      let fr2: i64 = runtime_frame(&mut rt, &root2, 320, 200, 16);
+      let mut cv: Canvas = canvas_new(320, 200);
+      let pa: i64 = runtime_paint(&rt, &root2, &cv);
+      let wait: i64 = runtime_script(&mut rt, &root2, "wait 600\n");
+      let pa2: i64 = runtime_paint(&rt, &root2, &cv);
+      let png: i64 = canvas_save_png(&cv, "rune_switch.png");
+      if png != 1 { return 3; }
+      // knob settled at right end: fg pixel inside knob area
+      let th: Theme = theme_dark();
+      let px: i64 = canvas_pixel(&cv, 168, 124);
+      if px != th.fg { return 4; }
+      println("rune_switch check ok");
+      return 42;
+    }
+  }
+  let mut frames: i64 = 0 - 1;
+  if args_count() > 2 {
+    if arg_eq(1, "--frames") {
+      let mut fs: String = string_new();
+      let fi: i64 = string_init(&mut fs);
+      let fl: i64 = arg_string(2, &mut fs);
+      let mut i: i64 = 0;
+      frames = 0;
+      while i < string_len(&fs) {
+        let b: i64 = string_byte_at(&fs, i);
+        if b >= 48 { if b <= 57 { frames = frames * 10 + (b - 48); } }
+        i = i + 1;
+      }
+    }
+  }
+  let mut win: Window = window_open("Rune Switch Pirbaba", 320, 200);
+  if window_is_open(&win) == false {
+    eprintln("no X11 display");
+    return 4;
+  }
+  let mut cv: Canvas = canvas_new(320, 200);
+  let mut polls: i64 = 0;
+  let mut running: i64 = 1;
+  while running == 1 {
+    let root: El = view(on);
+    let fr: i64 = runtime_frame(&mut rt, &root, 320, 200, 16);
+    let pa: i64 = runtime_paint(&rt, &root, &cv);
+    let pres: i64 = window_present(&win, &cv);
+    let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+    let got: i64 = window_poll(&mut win, 16, &mut ev);
+    polls = polls + 1;
+    if got == 1 {
+      if ev.kind == GUI_EV_CLOSE { running = 0; }
+      if ev.kind == GUI_EV_MOUSE_DOWN {
+        let action: i64 = runtime_click(&mut rt, &root, ev.x, ev.y);
+        if action == 1 { on = 1 - on; }
+      }
+      if ev.kind == GUI_EV_KEY {
+        let action2: i64 = runtime_key(&mut rt, &root, ev.key);
+        if action2 == 1 { on = 1 - on; }
+      }
+    }
+    if frames >= 0 { if polls >= frames { running = 0; } }
+  }
+  let closed: i64 = window_close(&mut win);
+  if frames >= 0 { return 42; }
+  return 0;
+}
