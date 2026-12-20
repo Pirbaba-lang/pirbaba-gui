@@ -795,3 +795,60 @@ patch).
   +no-splice assert). Real
   Windows/macOS runs still owed; Cocoa struct/double IMP
   blocker unchanged.
+
+## Depth12 slice (2026-12-21): Win32/Cocoa menus + drag-and-drop
+
+User gate: "Backend menus DnD Win32 Cocoa" (go-ahead given
+twice after execution-risk flags; proof compiler built from
+the pirbaba seed into `/tmp` because the shared
+`~/workspace/pirba/pirbaba` binary was 4096-byte truncated
+by parallel compiler work — compiler tree untouched).
+Package version 0.14.0. Same builder/getter API both
+platforms, trilingual 1:1:1 (46 public fns per language),
+event kind 17 `GUI_EV_MENU` added trilingual to the Linux
+library consts too.
+
+- **Menus**: `window_menu_begin/item(id,label_utf8)/
+  separator/submenu_begin(label)/submenu_end/end/
+  check(id,on)/enable(id,on)`; choice arrives as kind 17,
+  `key` = item id. Win32 native `CreateMenu`/
+  `AppendMenuW`/`SetMenu`/`DrawMenuBar`, `WM_COMMAND`,
+  `CheckMenuItem`/`EnableMenuItem` (unknown id → 0).
+  Cocoa `NSMenu`/`NSMenuItem`, automatic app submenu
+  ("Pirbaba" + Quit), target/action IMP with tag = id,
+  registry for check/enable. Bangla labels exact in stub.
+- **Drop target**: kinds 13 enter / 14 motion / 15 leave /
+  16 drop, fb coords, copy only, payload captured before
+  kind 16, both text and files kept when offered.
+  `window_drop_text/mime/files_count/file_at` getters
+  (mime `text/plain;charset=utf-8` or `text/uri-list`).
+  Win32 OLE `IDropTarget` vtable in a static buffer,
+  `IDataObject` `CF_UNICODETEXT` + `CF_HDROP` via
+  `DragQueryFileW`, `WM_DROPFILES` fallback when OLE
+  registration fails. Cocoa `registerForDraggedTypes:`
+  (utf8 text + file-url) + `NSDraggingDestination` IMPs,
+  location through the `NSInvocation` bridge, pasteboard
+  string + file URLs.
+- **Drag source**: `window_drag_start(text_utf8)` +
+  `window_drag_state()` 0/1/2/3. Win32 `IDataObject` +
+  `IDropSource` + blocking `DoDragDrop` (offers
+  `CF_UNICODETEXT`/`CF_TEXT`, `EnumFormatEtc` =
+  `E_NOTIMPL`); Cocoa `NSDraggingItem` +
+  `beginDraggingSessionWithItems:event:source:` (needs a
+  current mouse event; session ends async, state via
+  `draggingSession:endedAtPoint:operation:`).
+- **Compiler problems found** (docs/BACKENDS.md 5+6):
+  PE subset caps static extern declarations at 64
+  (65th = generic subset error) — ole32/shell32 resolved
+  dynamically, package exactly at 64; subset per-fn
+  locals cap ~60 same-scope — Cocoa `window_open` split
+  into helpers. Both with minimal repros for pirbaba-lang.
+- **Proof**: `examples/platform_menu_dnd/{win32,cocoa}.prr`
+  host-stub scripted (menu labels/WM_COMMAND or NSMenu
+  titles/action IMP, OLE DragEnter/Over/Drop or dragging
+  IMPs with Bangla text + 2 files exact, outgoing payload
+  read back exact, exit 42). Host-stub only — real
+  Windows/macOS runs still owed, Cocoa struct/double IMP
+  blocker unchanged.
+  Tests **88/88 local** (was 83; +fetch, +2 builds,
+  +2 host-stub runs).

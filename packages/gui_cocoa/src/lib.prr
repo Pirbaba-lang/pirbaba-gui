@@ -23,7 +23,7 @@
 // Present is a CALayer contents CGImage (CGBitmapContext
 // over the framebuffer).
 //
-// Same API as gui_win32 (one window, singleton, 32 public
+// Same API as gui_win32 (one window, singleton, 46 public
 // fns per language EN=Bangla=Banglish 1:1:1):
 // window_open(title_utf8_ptr,w,h), window_is_open/backend(4)/
 // width/height/pixels/fill/rect/set_pixel/pixel/present,
@@ -36,6 +36,20 @@
 // window_text_get, window_ime_caret_set (stored),
 // window_text_enable. window_ctl(op,a,b) is the DEPRECATED
 // depth8 multiplexed form (ops 1..8 in that order).
+// Depth12 menus + DnD, same builder/getter API as Win32:
+// window_menu_begin/item(id,label)/separator/
+// submenu_begin(label)/submenu_end/end/check(id,on)/
+// enable(id,on); choice = kind 17 (GUI_EV_MENU), key = id.
+// macOS main menu gets an automatic app submenu first
+// ("Pirbaba" + Quit -> terminate:); builder top level
+// should be submenus. Drag kinds 13-16, copy only, both
+// text + file payloads captured before kind 16.
+// window_drop_text/mime/files_count/file_at getters;
+// window_drag_start(text) begins an NSDraggingSession
+// (needs a current mouse event: call from mouse-down
+// handling; returns 1 when the session started, state
+// 1 active -> 2 dropped / 3 cancelled via
+// draggingSession:endedAtPoint:operation:).
 // KEY: button 1 down (key = keyCode), 0 up, 2 char (key =
 // codepoint, UTF-8 decoded). WHEEL: key = delta in Win32
 // units (120/notch). Mouse y flipped to top-left; fb is a
@@ -101,8 +115,12 @@ extern "/usr/lib/libSystem.B.dylib" {
 // 40 sel acceptsFirst 41 sel hasMarked 42 sel selectedRange
 // 43 sel markedRange 44 sel firstRect 45 sel charIndex
 // 46 sel doCommand 47 sel validAttrs 48 sel attributedSub
-// 49 caret x 50 caret y
-static cocoa_state: [u8; 512];
+// 49 caret x 50 caret y 51 sel cache count
+// 52 drag x 53 drag y 54 drop text len 55 drop files count
+// 56 drop mime kind (1 text 8 files) 57 drag state
+// 58 menu main 59 menu depth 60 menu registry count
+// 61 menu building main
+static cocoa_state: [u8; 1024];
 static cocoa_evring: [u8; 3584];
 static cocoa_argbuf: [u8; 256];
 static cocoa_retbuf: [u8; 256];
@@ -110,6 +128,13 @@ static cocoa_preedit: [u8; 768];
 static cocoa_commit: [u8; 768];
 static cocoa_ts: [u8; 16];
 static cocoa_selcache: [u8; 2560];
+static cocoa_menu_stack: [u8; 64];
+static cocoa_menu_registry: [u8; 1024];
+static cocoa_drop_text: [u8; 4096];
+static cocoa_drop_files: [u8; 8192];
+static cocoa_drop_file_off: [u8; 512];
+static cocoa_drag_text: [u8; 4096];
+static cocoa_ptr_array: [u8; 64];
 
 
 // Depth11 selector cache: 160 (name ptr, SEL) pairs, keyed
@@ -223,6 +248,12 @@ fn cocoa_invoke(obj: i64, sel: i64, kind: i64, a: i64, b: i64, c: i64) -> i64 {
     let st: i64 = store64_byte(cocoa_argbuf, 160, bits);
     let s2: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), cocoa_argbuf + 160, 2, 0, 0);
   }
+  if kind == 3 {
+    // rect(a) + object(b): setDraggingFrame:contents:
+    let s2: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), a, 2, 0, 0);
+    let st: i64 = store64_byte(cocoa_argbuf, 168, b);
+    let s3: i64 = objc_msgSend(inv, cocoa_sel("setArgument:atIndex:"), cocoa_argbuf + 168, 3, 0, 0);
+  }
   let run: i64 = objc_msgSend(inv, cocoa_sel("invoke"), 0, 0, 0, 0);
   if kind == 2 { return 1; }
   let gr: i64 = objc_msgSend(inv, cocoa_sel("getReturnValue:"), cocoa_retbuf, 0, 0, 0);
@@ -291,6 +322,52 @@ fn cocoa_imp(self_id: i64, sel: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
     let p: i64 = cocoa_push_ev(9, 0, 0, 0, 0);
     return 0;
   }
+  if sel == cocoa_sel("pirbabaMenuAction:") {
+    let tag: i64 = objc_msgSend(a, cocoa_sel("tag"), 0, 0, 0, 0);
+    let p: i64 = cocoa_push_ev(17, 0, 0, tag, 0);
+    return 0;
+  }
+  if sel == cocoa_sel("draggingEntered:") {
+    let xy: i64 = cocoa_drag_xy(a);
+    let mask: i64 = cocoa_drag_mask(a);
+    let p: i64 = cocoa_push_ev(13, load64(cocoa_state, 52), load64(cocoa_state, 53), mask, load64(cocoa_state, 56));
+    if load64(cocoa_state, 56) != 0 { return 1; }
+    return 0;
+  }
+  if sel == cocoa_sel("draggingUpdated:") {
+    let xy: i64 = cocoa_drag_xy(a);
+    let p: i64 = cocoa_push_ev(14, load64(cocoa_state, 52), load64(cocoa_state, 53), load64(cocoa_state, 56), load64(cocoa_state, 56));
+    if load64(cocoa_state, 56) != 0 { return 1; }
+    return 0;
+  }
+  if sel == cocoa_sel("draggingExited:") {
+    let p: i64 = cocoa_push_ev(15, load64(cocoa_state, 52), load64(cocoa_state, 53), 0, 0);
+    let a0: i64 = store64(cocoa_state, 56, 0);
+    return 0;
+  }
+  if sel == cocoa_sel("prepareForDragOperation:") { return 1; }
+  if sel == cocoa_sel("performDragOperation:") {
+    let xy: i64 = cocoa_drag_xy(a);
+    let mask: i64 = cocoa_drag_mask(a);
+    let rd: i64 = cocoa_drop_read(a);
+    let p: i64 = cocoa_push_ev(16, load64(cocoa_state, 52), load64(cocoa_state, 53), mask, load64(cocoa_state, 56));
+    if load64(cocoa_state, 56) != 0 { return 1; }
+    return 0;
+  }
+  if sel == cocoa_sel("concludeDragOperation:") { return 0; }
+  if sel == cocoa_sel("draggingSession:sourceOperationMaskForDraggingContext:") {
+    return 1;
+  }
+  if sel == cocoa_sel("draggingSession:endedAtPoint:operation:") {
+    // NSPoint arg travels in xmm0/1, so the operation
+    // (NSDragOperation) is the second GPR argument (b).
+    if b & 1 == 1 {
+      let a0: i64 = store64(cocoa_state, 57, 2);
+    } else {
+      let a1: i64 = store64(cocoa_state, 57, 3);
+    }
+    return 0;
+  }
   return 0;
 }
 fn cocoa_copy_text(obj: i64, out: i64) -> i64 {
@@ -312,6 +389,88 @@ fn cocoa_copy_text(obj: i64, out: i64) -> i64 {
   if n > 767 { n = 767; }
   let z: i64 = store8(out, n, 0);
   return n;
+}
+// Delegate + view subclass creation, split out of
+// window_open: the subset caps locals per function
+// (61 same-scope lets = generic subset error, measured
+// depth12; compiler problem for creator).
+fn cocoa_make_delegate_view(win: i64) -> i64 {
+  let mut dcls: i64 = objc_getClass("PirbabaGuiDelegate");
+  if dcls == 0 {
+    dcls = objc_allocateClassPair(objc_getClass("NSObject"), "PirbabaGuiDelegate", 0);
+    if dcls != 0 {
+      let dm0: i64 = class_addMethod(dcls, cocoa_sel("windowShouldClose:"), cocoa_imp, "c@:@");
+      let dm1: i64 = class_addMethod(dcls, cocoa_sel("windowWillClose:"), cocoa_imp, "v@:@");
+      let dm2: i64 = class_addMethod(dcls, cocoa_sel("windowDidResize:"), cocoa_imp, "v@:@");
+      let dm3: i64 = class_addMethod(dcls, cocoa_sel("windowDidBecomeKey:"), cocoa_imp, "v@:@");
+      let dm4: i64 = class_addMethod(dcls, cocoa_sel("windowDidResignKey:"), cocoa_imp, "v@:@");
+      let dm5: i64 = class_addMethod(dcls, cocoa_sel("pirbabaMenuAction:"), cocoa_imp, "v@:@");
+      let dr: i64 = objc_registerClassPair(dcls);
+    }
+  }
+  if dcls != 0 {
+    let delegate: i64 = objc_msgSend(objc_msgSend(dcls, cocoa_sel("alloc"), 0, 0, 0, 0), cocoa_sel("init"), 0, 0, 0, 0);
+    let a26: i64 = store64(cocoa_state, 20, delegate);
+    let sd: i64 = objc_msgSend(win, cocoa_sel("setDelegate:"), delegate, 0, 0, 0);
+  }
+  let mut vcls: i64 = objc_getClass("PirbabaGuiView");
+  if vcls == 0 {
+    vcls = objc_allocateClassPair(objc_getClass("NSView"), "PirbabaGuiView", 0);
+    if vcls != 0 {
+      let vm0: i64 = class_addMethod(vcls, cocoa_sel("insertText:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}");
+      let vm1: i64 = class_addMethod(vcls, cocoa_sel("setMarkedText:selectedRange:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}{NSRange=QQ}");
+      let vm2: i64 = class_addMethod(vcls, cocoa_sel("unmarkText"), cocoa_imp, "v@:");
+      let vm3: i64 = class_addMethod(vcls, cocoa_sel("keyDown:"), cocoa_imp, "v@:@");
+      let vm4: i64 = class_addMethod(vcls, cocoa_sel("acceptsFirstResponder"), cocoa_imp, "c@:");
+      let vm5: i64 = class_addMethod(vcls, cocoa_sel("hasMarkedText"), cocoa_imp, "c@:");
+      let vm6: i64 = class_addMethod(vcls, cocoa_sel("selectedRange"), cocoa_imp, "{NSRange=QQ}@:");
+      let vm7: i64 = class_addMethod(vcls, cocoa_sel("markedRange"), cocoa_imp, "{NSRange=QQ}@:");
+      let vm8: i64 = class_addMethod(vcls, cocoa_sel("firstRectForCharacterRange:actualRange:"), cocoa_imp, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{NSRange=QQ}^{NSRange=QQ}");
+      let vm9: i64 = class_addMethod(vcls, cocoa_sel("characterIndexForPoint:"), cocoa_imp, "Q@:{CGPoint=dd}");
+      let vm10: i64 = class_addMethod(vcls, cocoa_sel("doCommandBySelector:"), cocoa_imp, "v@::");
+      let vm11: i64 = class_addMethod(vcls, cocoa_sel("validAttributesForMarkedText"), cocoa_imp, "@@:");
+      let vm12: i64 = class_addMethod(vcls, cocoa_sel("attributedSubstringForProposedRange:actualRange:"), cocoa_imp, "@@:{NSRange=QQ}^{NSRange=QQ}");
+      let vm13: i64 = class_addMethod(vcls, cocoa_sel("draggingEntered:"), cocoa_imp, "Q@:@");
+      let vm14: i64 = class_addMethod(vcls, cocoa_sel("draggingUpdated:"), cocoa_imp, "Q@:@");
+      let vm15: i64 = class_addMethod(vcls, cocoa_sel("draggingExited:"), cocoa_imp, "v@:@");
+      let vm16: i64 = class_addMethod(vcls, cocoa_sel("prepareForDragOperation:"), cocoa_imp, "c@:@");
+      let vm17: i64 = class_addMethod(vcls, cocoa_sel("performDragOperation:"), cocoa_imp, "c@:@");
+      let vm18: i64 = class_addMethod(vcls, cocoa_sel("concludeDragOperation:"), cocoa_imp, "v@:@");
+      let vm19: i64 = class_addMethod(vcls, cocoa_sel("draggingSession:sourceOperationMaskForDraggingContext:"), cocoa_imp, "Q@:@q");
+      let vm20: i64 = class_addMethod(vcls, cocoa_sel("draggingSession:endedAtPoint:operation:"), cocoa_imp, "v@:@{CGPoint=dd}Q");
+      let proto: i64 = objc_getProtocol("NSTextInputClient");
+      if proto != 0 {
+        let ap: i64 = class_addProtocol(vcls, proto);
+      }
+      let proto2: i64 = objc_getProtocol("NSDraggingDestination");
+      if proto2 != 0 {
+        let ap2: i64 = class_addProtocol(vcls, proto2);
+      }
+      let proto3: i64 = objc_getProtocol("NSDraggingSource");
+      if proto3 != 0 {
+        let ap3: i64 = class_addProtocol(vcls, proto3);
+      }
+      let vr: i64 = objc_registerClassPair(vcls);
+    }
+  }
+  let mut view: i64 = objc_msgSend(win, cocoa_sel("contentView"), 0, 0, 0, 0);
+  if vcls != 0 {
+    view = objc_msgSend(objc_msgSend(vcls, cocoa_sel("alloc"), 0, 0, 0, 0), cocoa_sel("init"), 0, 0, 0, 0);
+    let scv: i64 = objc_msgSend(win, cocoa_sel("setContentView:"), view, 0, 0, 0);
+    let arm: i64 = objc_msgSend(view, cocoa_sel("setAutoresizingMask:"), 18, 0, 0, 0);
+  }
+  return view;
+}
+fn cocoa_reset_depth12_state() -> i64 {
+  let a0: i64 = store64(cocoa_state, 54, 0);
+  let a1: i64 = store64(cocoa_state, 55, 0);
+  let a2: i64 = store64(cocoa_state, 56, 0);
+  let a3: i64 = store64(cocoa_state, 57, 0);
+  let a4: i64 = store64(cocoa_state, 58, 0);
+  let a5: i64 = store64(cocoa_state, 59, 0);
+  let a6: i64 = store64(cocoa_state, 60, 0);
+  let a7: i64 = store64(cocoa_state, 61, 0);
+  return 1;
 }
 fn window_open(title: i64, w: i64, h: i64) -> i64 {
   if load64(cocoa_state, 0) != 0 { return 0; }
@@ -356,54 +515,10 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
   let t0: i64 = objc_msgSend(win, cocoa_sel("setTitle:"), title_str, 0, 0, 0);
   let t1: i64 = objc_msgSend(win, cocoa_sel("setReleasedWhenClosed:"), 0, 0, 0, 0);
   let t2: i64 = objc_msgSend(win, cocoa_sel("setAcceptsMouseMovedEvents:"), 1, 0, 0, 0);
-  let mut dcls: i64 = objc_getClass("PirbabaGuiDelegate");
-  if dcls == 0 {
-    dcls = objc_allocateClassPair(objc_getClass("NSObject"), "PirbabaGuiDelegate", 0);
-    if dcls != 0 {
-      let dm0: i64 = class_addMethod(dcls, cocoa_sel("windowShouldClose:"), cocoa_imp, "c@:@");
-      let dm1: i64 = class_addMethod(dcls, cocoa_sel("windowWillClose:"), cocoa_imp, "v@:@");
-      let dm2: i64 = class_addMethod(dcls, cocoa_sel("windowDidResize:"), cocoa_imp, "v@:@");
-      let dm3: i64 = class_addMethod(dcls, cocoa_sel("windowDidBecomeKey:"), cocoa_imp, "v@:@");
-      let dm4: i64 = class_addMethod(dcls, cocoa_sel("windowDidResignKey:"), cocoa_imp, "v@:@");
-      let dr: i64 = objc_registerClassPair(dcls);
-    }
-  }
-  if dcls != 0 {
-    let delegate: i64 = objc_msgSend(objc_msgSend(dcls, cocoa_sel("alloc"), 0, 0, 0, 0), cocoa_sel("init"), 0, 0, 0, 0);
-    let a26: i64 = store64(cocoa_state, 20, delegate);
-    let sd: i64 = objc_msgSend(win, cocoa_sel("setDelegate:"), delegate, 0, 0, 0);
-  }
-  let mut vcls: i64 = objc_getClass("PirbabaGuiView");
-  if vcls == 0 {
-    vcls = objc_allocateClassPair(objc_getClass("NSView"), "PirbabaGuiView", 0);
-    if vcls != 0 {
-      let vm0: i64 = class_addMethod(vcls, cocoa_sel("insertText:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}");
-      let vm1: i64 = class_addMethod(vcls, cocoa_sel("setMarkedText:selectedRange:replacementRange:"), cocoa_imp, "v@:@{NSRange=QQ}{NSRange=QQ}");
-      let vm2: i64 = class_addMethod(vcls, cocoa_sel("unmarkText"), cocoa_imp, "v@:");
-      let vm3: i64 = class_addMethod(vcls, cocoa_sel("keyDown:"), cocoa_imp, "v@:@");
-      let vm4: i64 = class_addMethod(vcls, cocoa_sel("acceptsFirstResponder"), cocoa_imp, "c@:");
-      let vm5: i64 = class_addMethod(vcls, cocoa_sel("hasMarkedText"), cocoa_imp, "c@:");
-      let vm6: i64 = class_addMethod(vcls, cocoa_sel("selectedRange"), cocoa_imp, "{NSRange=QQ}@:");
-      let vm7: i64 = class_addMethod(vcls, cocoa_sel("markedRange"), cocoa_imp, "{NSRange=QQ}@:");
-      let vm8: i64 = class_addMethod(vcls, cocoa_sel("firstRectForCharacterRange:actualRange:"), cocoa_imp, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{NSRange=QQ}^{NSRange=QQ}");
-      let vm9: i64 = class_addMethod(vcls, cocoa_sel("characterIndexForPoint:"), cocoa_imp, "Q@:{CGPoint=dd}");
-      let vm10: i64 = class_addMethod(vcls, cocoa_sel("doCommandBySelector:"), cocoa_imp, "v@::");
-      let vm11: i64 = class_addMethod(vcls, cocoa_sel("validAttributesForMarkedText"), cocoa_imp, "@@:");
-      let vm12: i64 = class_addMethod(vcls, cocoa_sel("attributedSubstringForProposedRange:actualRange:"), cocoa_imp, "@@:{NSRange=QQ}^{NSRange=QQ}");
-      let proto: i64 = objc_getProtocol("NSTextInputClient");
-      if proto != 0 {
-        let ap: i64 = class_addProtocol(vcls, proto);
-      }
-      let vr: i64 = objc_registerClassPair(vcls);
-    }
-  }
-  let mut view: i64 = objc_msgSend(win, cocoa_sel("contentView"), 0, 0, 0, 0);
-  if vcls != 0 {
-    view = objc_msgSend(objc_msgSend(vcls, cocoa_sel("alloc"), 0, 0, 0, 0), cocoa_sel("init"), 0, 0, 0, 0);
-    let scv: i64 = objc_msgSend(win, cocoa_sel("setContentView:"), view, 0, 0, 0);
-    let arm: i64 = objc_msgSend(view, cocoa_sel("setAutoresizingMask:"), 18, 0, 0, 0);
-  }
+  let view: i64 = cocoa_make_delegate_view(win);
   let a27: i64 = store64(cocoa_state, 38, view);
+  let rst: i64 = cocoa_reset_depth12_state();
+  let reg_types: i64 = cocoa_register_drag_types(view);
   let t3: i64 = objc_msgSend(view, cocoa_sel("setWantsLayer:"), 1, 0, 0, 0);
   let t3b: i64 = objc_msgSend(view, cocoa_sel("setLayerContentsRedrawPolicy:"), 0, 0, 0, 0);
   let layer: i64 = objc_msgSend(view, cocoa_sel("layer"), 0, 0, 0, 0);
@@ -664,6 +779,9 @@ fn window_event(field: i64) -> i64 {
 }
 fn window_close() -> i64 {
   let win: i64 = load64(cocoa_state, 0);
+  if load64(cocoa_state, 38) != 0 {
+    let un: i64 = objc_msgSend(load64(cocoa_state, 38), cocoa_sel("unregisterDraggedTypes"), 0, 0, 0, 0);
+  }
   if win != 0 {
     let a0: i64 = store64(cocoa_state, 0, 0);
     let c: i64 = objc_msgSend(win, cocoa_sel("close"), 0, 0, 0, 0);
@@ -820,6 +938,290 @@ fn window_event_button() -> i64 { return window_event(3); }
 fn window_event_w() -> i64 { return window_event(4); }
 fn window_event_h() -> i64 { return window_event(5); }
 
+// ---- depth12 menus + DnD ----
+fn cocoa_nsstring(utf8: i64) -> i64 {
+  return objc_msgSend(NSClassFromString("NSString"), cocoa_sel("stringWithUTF8String:"), utf8, 0, 0, 0);
+}
+fn cocoa_array_of(a: i64, b: i64, count: i64) -> i64 {
+  let s0: i64 = store64_byte(cocoa_ptr_array, 0, a);
+  let s1: i64 = store64_byte(cocoa_ptr_array, 8, b);
+  return objc_msgSend(NSClassFromString("NSArray"), cocoa_sel("arrayWithObjects:count:"), cocoa_ptr_array, count, 0, 0);
+}
+fn cocoa_register_drag_types(view: i64) -> i64 {
+  let types: i64 = cocoa_array_of(cocoa_nsstring("public.utf8-plain-text"), cocoa_nsstring("public.file-url"), 2);
+  return objc_msgSend(view, cocoa_sel("registerForDraggedTypes:"), types, 0, 0, 0);
+}
+fn cocoa_copy_out(src: i64, len: i64, out: i64, cap: i64) -> i64 {
+  if cap < 1 { return 0; }
+  let mut n: i64 = len;
+  if n > cap - 1 { n = cap - 1; }
+  let mut i: i64 = 0;
+  while i < n {
+    let c: i64 = store8(out, i, load8(src, i));
+    i = i + 1;
+  }
+  let z: i64 = store8(out, n, 0);
+  return n;
+}
+fn cocoa_copy_nsstring(str: i64, out: i64, cap: i64) -> i64 {
+  if str == 0 { return 0; }
+  let utf8: i64 = objc_msgSend(str, cocoa_sel("UTF8String"), 0, 0, 0, 0);
+  if utf8 == 0 { return 0; }
+  let mut n: i64 = 0;
+  while load8(utf8, n) != 0 {
+    if n < cap - 1 {
+      let a: i64 = store8(out, n, load8(utf8, n));
+    }
+    n = n + 1;
+  }
+  if n > cap - 1 { n = cap - 1; }
+  let z: i64 = store8(out, n, 0);
+  return n;
+}
+fn cocoa_menu_cur() -> i64 {
+  return load64(cocoa_menu_stack, load64(cocoa_state, 59));
+}
+fn cocoa_menu_item_new(label: i64, action: i64) -> i64 {
+  let raw: i64 = objc_msgSend(NSClassFromString("NSMenuItem"), cocoa_sel("alloc"), 0, 0, 0, 0);
+  return objc_msgSend(raw, cocoa_sel("initWithTitle:action:keyEquivalent:"), cocoa_nsstring(label), action, cocoa_nsstring(""), 0);
+}
+fn window_menu_begin() -> i64 {
+  if load64(cocoa_state, 0) == 0 { return 0; }
+  let main_menu: i64 = objc_msgSend(objc_msgSend(NSClassFromString("NSMenu"), cocoa_sel("alloc"), 0, 0, 0, 0), cocoa_sel("init"), 0, 0, 0, 0);
+  if main_menu == 0 { return 0; }
+  let app_item: i64 = cocoa_menu_item_new("Pirbaba", 0);
+  let app_menu_raw: i64 = objc_msgSend(NSClassFromString("NSMenu"), cocoa_sel("alloc"), 0, 0, 0, 0);
+  let app_menu: i64 = objc_msgSend(app_menu_raw, cocoa_sel("initWithTitle:"), cocoa_nsstring("Pirbaba"), 0, 0, 0);
+  let quit_raw: i64 = objc_msgSend(NSClassFromString("NSMenuItem"), cocoa_sel("alloc"), 0, 0, 0, 0);
+  let quit_item: i64 = objc_msgSend(quit_raw, cocoa_sel("initWithTitle:action:keyEquivalent:"), cocoa_nsstring("Quit Pirbaba"), cocoa_sel("terminate:"), cocoa_nsstring("q"), 0);
+  let qt: i64 = objc_msgSend(quit_item, cocoa_sel("setTarget:"), load64(cocoa_state, 1), 0, 0, 0);
+  let qa: i64 = objc_msgSend(app_menu, cocoa_sel("addItem:"), quit_item, 0, 0, 0);
+  let ss: i64 = objc_msgSend(app_item, cocoa_sel("setSubmenu:"), app_menu, 0, 0, 0);
+  let ai: i64 = objc_msgSend(main_menu, cocoa_sel("addItem:"), app_item, 0, 0, 0);
+  let a0: i64 = store64(cocoa_state, 61, main_menu);
+  let a1: i64 = store64(cocoa_state, 59, 0);
+  let a2: i64 = store64(cocoa_state, 60, 0);
+  let a3: i64 = store64(cocoa_menu_stack, 0, main_menu);
+  return 1;
+}
+fn window_menu_item(id: i64, label: i64) -> i64 {
+  if load64(cocoa_state, 61) == 0 { return 0; }
+  let item: i64 = cocoa_menu_item_new(label, cocoa_sel("pirbabaMenuAction:"));
+  if item == 0 { return 0; }
+  let st: i64 = objc_msgSend(item, cocoa_sel("setTag:"), id, 0, 0, 0);
+  let tg: i64 = objc_msgSend(item, cocoa_sel("setTarget:"), load64(cocoa_state, 20), 0, 0, 0);
+  let ad: i64 = objc_msgSend(cocoa_menu_cur(), cocoa_sel("addItem:"), item, 0, 0, 0);
+  let count: i64 = load64(cocoa_state, 60);
+  if count < 64 {
+    let r0: i64 = store64(cocoa_menu_registry, count * 2, id);
+    let r1: i64 = store64(cocoa_menu_registry, count * 2 + 1, item);
+    let r2: i64 = store64(cocoa_state, 60, count + 1);
+  }
+  return 1;
+}
+fn window_menu_separator() -> i64 {
+  if load64(cocoa_state, 61) == 0 { return 0; }
+  let sep: i64 = objc_msgSend(NSClassFromString("NSMenuItem"), cocoa_sel("separatorItem"), 0, 0, 0, 0);
+  let ad: i64 = objc_msgSend(cocoa_menu_cur(), cocoa_sel("addItem:"), sep, 0, 0, 0);
+  return 1;
+}
+fn window_menu_submenu_begin(label: i64) -> i64 {
+  if load64(cocoa_state, 61) == 0 { return 0; }
+  if load64(cocoa_state, 59) >= 4 { return 0; }
+  let item: i64 = cocoa_menu_item_new(label, 0);
+  let menu_raw: i64 = objc_msgSend(NSClassFromString("NSMenu"), cocoa_sel("alloc"), 0, 0, 0, 0);
+  let menu: i64 = objc_msgSend(menu_raw, cocoa_sel("initWithTitle:"), cocoa_nsstring(label), 0, 0, 0);
+  if menu == 0 { return 0; }
+  let ss: i64 = objc_msgSend(item, cocoa_sel("setSubmenu:"), menu, 0, 0, 0);
+  let ad: i64 = objc_msgSend(cocoa_menu_cur(), cocoa_sel("addItem:"), item, 0, 0, 0);
+  let d: i64 = load64(cocoa_state, 59) + 1;
+  let a0: i64 = store64(cocoa_state, 59, d);
+  let a1: i64 = store64(cocoa_menu_stack, d, menu);
+  return 1;
+}
+fn window_menu_submenu_end() -> i64 {
+  if load64(cocoa_state, 61) == 0 { return 0; }
+  if load64(cocoa_state, 59) < 1 { return 0; }
+  let a0: i64 = store64(cocoa_state, 59, load64(cocoa_state, 59) - 1);
+  return 1;
+}
+fn window_menu_end() -> i64 {
+  let main_menu: i64 = load64(cocoa_state, 61);
+  if main_menu == 0 { return 0; }
+  if load64(cocoa_state, 59) != 0 { return 0; }
+  let sm: i64 = objc_msgSend(load64(cocoa_state, 1), cocoa_sel("setMainMenu:"), main_menu, 0, 0, 0);
+  let a0: i64 = store64(cocoa_state, 58, main_menu);
+  let a1: i64 = store64(cocoa_state, 61, 0);
+  return 1;
+}
+fn cocoa_menu_find(id: i64) -> i64 {
+  let count: i64 = load64(cocoa_state, 60);
+  let mut i: i64 = 0;
+  while i < count {
+    if load64(cocoa_menu_registry, i * 2) == id {
+      return load64(cocoa_menu_registry, i * 2 + 1);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn window_menu_check(id: i64, on: i64) -> i64 {
+  let item: i64 = cocoa_menu_find(id);
+  if item == 0 { return 0; }
+  let mut state: i64 = 0;
+  if on != 0 { state = 1; }
+  let s: i64 = objc_msgSend(item, cocoa_sel("setState:"), state, 0, 0, 0);
+  return 1;
+}
+fn window_menu_enable(id: i64, on: i64) -> i64 {
+  let item: i64 = cocoa_menu_find(id);
+  if item == 0 { return 0; }
+  let mut en: i64 = 0;
+  if on != 0 { en = 1; }
+  let s: i64 = objc_msgSend(item, cocoa_sel("setEnabled:"), en, 0, 0, 0);
+  return 1;
+}
+fn cocoa_drag_xy(sender: i64) -> i64 {
+  let ok: i64 = cocoa_invoke(sender, cocoa_sel("draggingLocation"), 0, 0, 0, 0);
+  let cx: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 0), 0) / 1000;
+  let yb: i64 = cocoa_milli(load64_byte(cocoa_retbuf, 8), 0) / 1000;
+  let cy: i64 = load64(cocoa_state, 6) - yb;
+  let fw: i64 = load64(cocoa_state, 3);
+  let fh: i64 = load64(cocoa_state, 4);
+  let cw: i64 = load64(cocoa_state, 5);
+  let ch: i64 = load64(cocoa_state, 6);
+  let mut sc: i64 = cw * 1000 / fw;
+  let sc2: i64 = ch * 1000 / fh;
+  if sc2 < sc { sc = sc2; }
+  let mut dw: i64 = fw * sc / 1000;
+  let mut dh: i64 = fh * sc / 1000;
+  if dw < 1 { dw = 1; }
+  if dh < 1 { dh = 1; }
+  let mut x: i64 = (cx - (cw - dw) / 2) * fw / dw;
+  let mut y: i64 = (cy - (ch - dh) / 2) * fh / dh;
+  if x < 0 { x = 0; }
+  if y < 0 { y = 0; }
+  if x >= fw { x = fw - 1; }
+  if y >= fh { y = fh - 1; }
+  let a0: i64 = store64(cocoa_state, 52, x);
+  let a1: i64 = store64(cocoa_state, 53, y);
+  return 1;
+}
+fn cocoa_drop_urls(pb: i64) -> i64 {
+  let classes: i64 = cocoa_array_of(NSClassFromString("NSURL"), 0, 1);
+  return objc_msgSend(pb, cocoa_sel("readObjectsForClasses:options:"), classes, 0, 0, 0);
+}
+fn cocoa_drag_mask(sender: i64) -> i64 {
+  let pb: i64 = objc_msgSend(sender, cocoa_sel("draggingPasteboard"), 0, 0, 0, 0);
+  let mut mask: i64 = 0;
+  let str: i64 = objc_msgSend(pb, cocoa_sel("stringForType:"), cocoa_nsstring("public.utf8-plain-text"), 0, 0, 0);
+  if str != 0 { mask = mask + 1; }
+  let urls: i64 = cocoa_drop_urls(pb);
+  if urls != 0 {
+    let count: i64 = objc_msgSend(urls, cocoa_sel("count"), 0, 0, 0, 0);
+    if count > 0 { mask = mask + 8; }
+  }
+  let mut kind: i64 = 0;
+  if mask & 1 == 1 { kind = 1; }
+  if kind == 0 {
+    if mask & 8 == 8 { kind = 8; }
+  }
+  let a0: i64 = store64(cocoa_state, 56, kind);
+  return mask;
+}
+fn cocoa_drop_read(sender: i64) -> i64 {
+  let pb: i64 = objc_msgSend(sender, cocoa_sel("draggingPasteboard"), 0, 0, 0, 0);
+  let a0: i64 = store64(cocoa_state, 54, 0);
+  let a1: i64 = store64(cocoa_state, 55, 0);
+  let str: i64 = objc_msgSend(pb, cocoa_sel("stringForType:"), cocoa_nsstring("public.utf8-plain-text"), 0, 0, 0);
+  let mut has_text: i64 = 0;
+  if str != 0 {
+    let len: i64 = cocoa_copy_nsstring(str, cocoa_drop_text, 4096);
+    let a2: i64 = store64(cocoa_state, 54, len);
+    if len > 0 { has_text = 1; }
+  }
+  let urls: i64 = cocoa_drop_urls(pb);
+  let mut stored: i64 = 0;
+  let mut off: i64 = 0;
+  if urls != 0 {
+    let count: i64 = objc_msgSend(urls, cocoa_sel("count"), 0, 0, 0, 0);
+    let mut i: i64 = 0;
+    while i < count {
+      if stored < 32 {
+        let url: i64 = objc_msgSend(urls, cocoa_sel("objectAtIndex:"), i, 0, 0, 0);
+        let path: i64 = objc_msgSend(url, cocoa_sel("path"), 0, 0, 0, 0);
+        let len2: i64 = cocoa_copy_nsstring(path, cocoa_drop_files + off, 8192 - off);
+        if len2 > 0 {
+          let o: i64 = store64(cocoa_drop_file_off, stored, off);
+          off = off + len2 + 1;
+          stored = stored + 1;
+        }
+      }
+      i = i + 1;
+    }
+  }
+  let a3: i64 = store64(cocoa_state, 55, stored);
+  let mut kind: i64 = 0;
+  if has_text == 1 { kind = 1; }
+  if kind == 0 {
+    if stored > 0 { kind = 8; }
+  }
+  let a4: i64 = store64(cocoa_state, 56, kind);
+  return kind;
+}
+fn window_drop_text(out: i64, cap: i64) -> i64 {
+  return cocoa_copy_out(cocoa_drop_text, load64(cocoa_state, 54), out, cap);
+}
+fn window_drop_mime(out: i64, cap: i64) -> i64 {
+  if load64(cocoa_state, 56) == 1 {
+    return cocoa_copy_out("text/plain;charset=utf-8", 24, out, cap);
+  }
+  if load64(cocoa_state, 56) == 8 {
+    return cocoa_copy_out("text/uri-list", 13, out, cap);
+  }
+  return cocoa_copy_out("", 0, out, cap);
+}
+fn window_drop_files_count() -> i64 {
+  return load64(cocoa_state, 55);
+}
+fn window_drop_file_at(idx: i64, out: i64, cap: i64) -> i64 {
+  if idx < 0 { return 0; }
+  if idx >= load64(cocoa_state, 55) { return 0; }
+  let off: i64 = load64(cocoa_drop_file_off, idx);
+  let mut len: i64 = 0;
+  while load8(cocoa_drop_files, off + len) != 0 { len = len + 1; }
+  return cocoa_copy_out(cocoa_drop_files + off, len, out, cap);
+}
+fn window_drag_start(text: i64) -> i64 {
+  let view: i64 = load64(cocoa_state, 38);
+  if view == 0 { return 0; }
+  let event: i64 = objc_msgSend(load64(cocoa_state, 1), cocoa_sel("currentEvent"), 0, 0, 0, 0);
+  if event == 0 {
+    let a0: i64 = store64(cocoa_state, 57, 3);
+    return 0;
+  }
+  let writer: i64 = cocoa_nsstring(text);
+  let raw: i64 = objc_msgSend(NSClassFromString("NSDraggingItem"), cocoa_sel("alloc"), 0, 0, 0, 0);
+  let item: i64 = objc_msgSend(raw, cocoa_sel("initWithPasteboardWriter:"), writer, 0, 0, 0);
+  if item == 0 { return 0; }
+  let r0: i64 = store64_byte(cocoa_argbuf, 0, cocoa_milli(0, 1));
+  let r1: i64 = store64_byte(cocoa_argbuf, 8, cocoa_milli(0, 1));
+  let r2: i64 = store64_byte(cocoa_argbuf, 16, cocoa_milli(100000, 1));
+  let r3: i64 = store64_byte(cocoa_argbuf, 24, cocoa_milli(20000, 1));
+  let fr: i64 = cocoa_invoke(item, cocoa_sel("setDraggingFrame:contents:"), 3, cocoa_argbuf, 0, 0);
+  let items: i64 = cocoa_array_of(item, 0, 1);
+  let a1: i64 = store64(cocoa_state, 57, 1);
+  let session: i64 = objc_msgSend(view, cocoa_sel("beginDraggingSessionWithItems:event:source:"), items, event, view, 0);
+  if session == 0 {
+    let a2: i64 = store64(cocoa_state, 57, 3);
+    return 0;
+  }
+  return 1;
+}
+fn window_drag_state() -> i64 {
+  return load64(cocoa_state, 57);
+}
+
 // ---- Bangla surface (1:1:1) ----
 কাজ জানালা_খোলো(title: সংখ্যা, w: সংখ্যা, h: সংখ্যা) -> সংখ্যা { ফেরত window_open(title, w, h); }
 কাজ জানালা_খোলা_আছে() -> সংখ্যা { ফেরত window_is_open(); }
@@ -853,6 +1255,20 @@ fn window_event_h() -> i64 { return window_event(5); }
 কাজ জানালা_ঘটনা_বোতাম() -> সংখ্যা { ফেরত window_event_button(); }
 কাজ জানালা_ঘটনা_প্রস্থ() -> সংখ্যা { ফেরত window_event_w(); }
 কাজ জানালা_ঘটনা_উচ্চতা() -> সংখ্যা { ফেরত window_event_h(); }
+কাজ জানালা_মেনু_শুরু() -> সংখ্যা { ফেরত window_menu_begin(); }
+কাজ জানালা_মেনু_পদ(id: সংখ্যা, label: সংখ্যা) -> সংখ্যা { ফেরত window_menu_item(id, label); }
+কাজ জানালা_মেনু_বিভাজক() -> সংখ্যা { ফেরত window_menu_separator(); }
+কাজ জানালা_উপমেনু_শুরু(label: সংখ্যা) -> সংখ্যা { ফেরত window_menu_submenu_begin(label); }
+কাজ জানালা_উপমেনু_শেষ() -> সংখ্যা { ফেরত window_menu_submenu_end(); }
+কাজ জানালা_মেনু_শেষ() -> সংখ্যা { ফেরত window_menu_end(); }
+কাজ জানালা_মেনু_টিক(id: সংখ্যা, on: সংখ্যা) -> সংখ্যা { ফেরত window_menu_check(id, on); }
+কাজ জানালা_মেনু_সক্রিয়(id: সংখ্যা, on: সংখ্যা) -> সংখ্যা { ফেরত window_menu_enable(id, on); }
+কাজ জানালা_ফেলা_লেখা(out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_drop_text(out, cap); }
+কাজ জানালা_ফেলা_ধরন(out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_drop_mime(out, cap); }
+কাজ জানালা_ফেলা_ফাইল_সংখ্যা() -> সংখ্যা { ফেরত window_drop_files_count(); }
+কাজ জানালা_ফেলা_ফাইল_এ(idx: সংখ্যা, out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_drop_file_at(idx, out, cap); }
+কাজ জানালা_টানা_শুরু(text: সংখ্যা) -> সংখ্যা { ফেরত window_drag_start(text); }
+কাজ জানালা_টানা_অবস্থা() -> সংখ্যা { ফেরত window_drag_state(); }
 
 // ---- Banglish surface (1:1:1) ----
 kaj janala_kholo(title: songkhya, w: songkhya, h: songkhya) -> songkhya { ferot window_open(title, w, h); }
@@ -887,3 +1303,17 @@ kaj janala_ghotona_chabi() -> songkhya { ferot window_event_key(); }
 kaj janala_ghotona_botam() -> songkhya { ferot window_event_button(); }
 kaj janala_ghotona_prostho() -> songkhya { ferot window_event_w(); }
 kaj janala_ghotona_uchchota() -> songkhya { ferot window_event_h(); }
+kaj janala_menu_shuru() -> songkhya { ferot window_menu_begin(); }
+kaj janala_menu_pod(id: songkhya, label: songkhya) -> songkhya { ferot window_menu_item(id, label); }
+kaj janala_menu_bibhajok() -> songkhya { ferot window_menu_separator(); }
+kaj janala_upomenu_shuru(label: songkhya) -> songkhya { ferot window_menu_submenu_begin(label); }
+kaj janala_upomenu_shesh() -> songkhya { ferot window_menu_submenu_end(); }
+kaj janala_menu_shesh() -> songkhya { ferot window_menu_end(); }
+kaj janala_menu_tik(id: songkhya, on: songkhya) -> songkhya { ferot window_menu_check(id, on); }
+kaj janala_menu_sokriyo(id: songkhya, on: songkhya) -> songkhya { ferot window_menu_enable(id, on); }
+kaj janala_phela_lekha(out: songkhya, cap: songkhya) -> songkhya { ferot window_drop_text(out, cap); }
+kaj janala_phela_dhoron(out: songkhya, cap: songkhya) -> songkhya { ferot window_drop_mime(out, cap); }
+kaj janala_phela_file_songkhya() -> songkhya { ferot window_drop_files_count(); }
+kaj janala_phela_file_e(idx: songkhya, out: songkhya, cap: songkhya) -> songkhya { ferot window_drop_file_at(idx, out, cap); }
+kaj janala_tana_shuru(text: songkhya) -> songkhya { ferot window_drag_start(text); }
+kaj janala_tana_obostha() -> songkhya { ferot window_drag_state(); }

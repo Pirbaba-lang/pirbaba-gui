@@ -3,7 +3,7 @@
 //
 // NOT imported by the Linux library (src/lib.prr in the gui
 // package is Linux-syscall code and cannot compile for the
-// PE subset). Depend on this package and import it:
+// PE subset). Depend on self_id package and import it:
 //
 //   [dependencies]
 //   gui_win32 = { path = "packages/gui_win32" }  // or registry
@@ -17,7 +17,7 @@
 // has no struct/static-mut).
 //
 // API (English; Bangla + Banglish mirrors 1:1:1 at the
-// bottom, 32 public fns per language):
+// bottom, 46 public fns per language):
 //   window_open(title_utf8_ptr, w, h) -> 1 ok / 0 fail
 //   window_is_open() / window_backend() -> 3 / window_width()
 //   window_height() -- client size, tracks WM_SIZE
@@ -55,6 +55,33 @@
 //   window_ctl(op,a,b) DEPRECATED depth8 multiplexed form of
 //     the eight named control fns above (ops 1..8 in that
 //     order); kept for compatibility, prefer named API.
+// Depth12 menus + DnD (46 public fns per language):
+//   window_menu_begin() start menu-bar build (window open)
+//   window_menu_item(id,label_utf8) / window_menu_separator()
+//   window_menu_submenu_begin(label) / _submenu_end()
+//     (nesting depth <= 4; top-level entries are submenus
+//     on macOS, clickable items allowed here)
+//   window_menu_end() SetMenu + DrawMenuBar (depth must
+//     be back to 0); rebuild replaces + destroys old menu
+//   window_menu_check(id,on) / window_menu_enable(id,on)
+//     -> 1 ok / 0 unknown id; choice arrives as kind 17
+//     (GUI_EV_MENU), key = item id
+//   Drag kinds 13 enter / 14 motion / 15 leave / 16 drop,
+//     x/y framebuffer coords, copy action only. Payload is
+//     captured before kind 16 is queued; both text and
+//     files are kept when offered (Linux keeps accepted
+//     mime only). OLE IDropTarget is the primary path;
+//     WM_DROPFILES (DragAcceptFiles) is the fallback when
+//     OLE registration fails.
+//   window_drop_text(out,cap) / window_drop_mime(out,cap)
+//     mime = text/plain;charset=utf-8 or text/uri-list
+//   window_drop_files_count() / window_drop_file_at(i,out,cap)
+//   window_drag_start(text_utf8) -> 1 dropped-copy / 0
+//     cancelled; BLOCKING DoDragDrop modal loop, call from
+//     mouse-down handling. Offers CF_UNICODETEXT + CF_TEXT.
+//     EnumFormatEtc is E_NOTIMPL (targets must use
+//     QueryGetData/GetData -- most do).
+//   window_drag_state() 0 none 1 active 2 dropped 3 cancelled
 //
 // Proof status: host-stub executed (tests/platform_verify.py
 // in the gui repo records every import call, injects
@@ -63,6 +90,7 @@
 //
 extern "kernel32.dll" {
   fn GetModuleHandleW(name: i64) -> i64;
+  fn LoadLibraryW(name: i64) -> i64;
   fn GetProcAddress(lib: i64, name: i64) -> i64;
   fn VirtualAlloc(addr: i64, size: i64, kind: i64, protect: i64) -> i64;
   fn VirtualFree(addr: i64, size: i64, kind: i64) -> i64;
@@ -104,6 +132,14 @@ extern "user32.dll" {
   fn KillTimer(hwnd: i64, id: i64) -> i64;
   fn SetCursor(cursor: i64) -> i64;
   fn SetWindowTextW(hwnd: i64, title: i64) -> i64;
+  fn CreateMenu() -> i64;
+  fn CreatePopupMenu() -> i64;
+  fn AppendMenuW(menu: i64, flags: i64, id: i64, label: i64) -> i64;
+  fn SetMenu(hwnd: i64, menu: i64) -> i64;
+  fn DrawMenuBar(hwnd: i64) -> i64;
+  fn CheckMenuItem(menu: i64, id: i64, flags: i64) -> i64;
+  fn EnableMenuItem(menu: i64, id: i64, flags: i64) -> i64;
+  fn DestroyMenu(menu: i64) -> i64;
 }
 extern "gdi32.dll" {
   fn CreateCompatibleDC(dc: i64) -> i64;
@@ -132,7 +168,20 @@ extern "imm32.dll" {
 // 20 prev obj 21 cursor 22 close_allow 23 dx 24 dy 25 dw
 // 26 dh 27 preedit len 28 commit len 29 composing
 // 30 timer repeat 31 mapped x 32 mapped y
-static win_state: [u8; 512];
+// 33 menu root 34 menu depth 35 drop text len
+// 36 drop files count 37 drop mime kind (1 text 8 files)
+// 38 drag state 39 ole registered 40 drop-target refcount
+// 41 drop-source refcount 42 data-object refcount
+// 43 drag text len 44 menu building root
+// 45..54 dynamically resolved ole32/shell32 proc ptrs
+// (OleInitialize, OleUninitialize, RegisterDragDrop,
+// RevokeDragDrop, DoDragDrop, ReleaseStgMedium,
+// DragAcceptFiles, DragQueryFileW, DragQueryPoint,
+// DragFinish). Dynamic because the PE subset caps static
+// extern declarations at 64 (65th = generic subset error,
+// measured depth12; compiler problem for creator) and
+// this package sits exactly at 64.
+static win_state: [u8; 1024];
 static win_evring: [u8; 3584];
 static win_wc: [u8; 80];
 static win_msg: [u8; 48];
@@ -144,6 +193,21 @@ static win_ime_w: [u8; 512];
 static win_preedit: [u8; 768];
 static win_commit: [u8; 768];
 static win_compform: [u8; 24];
+static win_menu_stack: [u8; 64];
+static win_menu_label_w: [u8; 512];
+static win_drop_text: [u8; 4096];
+static win_drop_files: [u8; 8192];
+static win_drop_file_off: [u8; 512];
+static win_drag_text: [u8; 4096];
+static win_fmtetc: [u8; 32];
+static win_stgmedium: [u8; 24];
+static win_drop_obj: [u8; 16];
+static win_drop_vtbl: [u8; 56];
+static win_src_obj: [u8; 16];
+static win_src_vtbl: [u8; 40];
+static win_data_obj: [u8; 16];
+static win_data_vtbl: [u8; 96];
+static win_file_w: [u8; 1024];
 
 
 fn win_push_ev(kind: i64, x: i64, y: i64, key: i64, button: i64) -> i64 {
@@ -322,6 +386,24 @@ fn win_wndproc(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
   if msg == 641 {
     return DefWindowProcW(hwnd, msg, wp, lp & 2147483647);
   }
+  if msg == 273 {
+    // WM_COMMAND: lparam 0 = menu (or accelerator) choice
+    if lp == 0 {
+      let p: i64 = win_push_ev(17, 0, 0, wp & 65535, 0);
+      return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  if msg == 563 {
+    // WM_DROPFILES fallback (OLE target takes precedence
+    // when RegisterDragDrop succeeded): wp = HDROP
+    let qp: i64 = call_ptr(load64(win_state, 53), wp, win_rect);
+    let mm: i64 = win_map_xy(win_s16(load32(win_rect, 0)), win_s16(load32(win_rect, 4)));
+    let rd: i64 = win_drop_read_hdrop(wp);
+    let fin: i64 = call_ptr(load64(win_state, 54), wp);
+    let p: i64 = win_push_ev(16, load64(win_state, 31), load64(win_state, 32), 8, 8);
+    return 0;
+  }
   if msg == 16 {
     let p: i64 = win_push_ev(2, 0, 0, 0, 0);
     if load64(win_state, 22) == 1 {
@@ -485,6 +567,14 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
     return 0;
   }
   let c9: i64 = store64(win_state, 0, hwnd);
+  let c17: i64 = store64(win_state, 33, 0);
+  let c18: i64 = store64(win_state, 34, 0);
+  let c19: i64 = store64(win_state, 35, 0);
+  let c20: i64 = store64(win_state, 36, 0);
+  let c21: i64 = store64(win_state, 37, 0);
+  let c22: i64 = store64(win_state, 38, 0);
+  let c23: i64 = store64(win_state, 44, 0);
+  let dnd: i64 = win_dnd_register(hwnd);
   let sh: i64 = ShowWindow(hwnd, 5);
   let up: i64 = UpdateWindow(hwnd);
   let gr: i64 = GetClientRect(hwnd, win_rect);
@@ -614,6 +704,16 @@ fn window_close() -> i64 {
   if hwnd != 0 {
     let a0: i64 = store64(win_state, 0, 0);
     let kt: i64 = KillTimer(hwnd, 1);
+    if load64(win_state, 39) == 1 {
+      let rv: i64 = call_ptr(load64(win_state, 48), hwnd);
+      let a3: i64 = store64(win_state, 39, 0);
+      let ou: i64 = call_ptr(load64(win_state, 46));
+    }
+    if load64(win_state, 33) != 0 {
+      let sm: i64 = SetMenu(hwnd, 0);
+      let dm: i64 = DestroyMenu(load64(win_state, 33));
+      let a4: i64 = store64(win_state, 33, 0);
+    }
   }
   if load64(win_state, 18) != 0 {
     let so: i64 = SelectObject(load64(win_state, 18), load64(win_state, 20));
@@ -797,6 +897,513 @@ fn window_event_button() -> i64 { return window_event(3); }
 fn window_event_w() -> i64 { return window_event(4); }
 fn window_event_h() -> i64 { return window_event(5); }
 
+// ---- depth12 menus ----
+fn win_copy_out(src: i64, len: i64, out: i64, cap: i64) -> i64 {
+  if cap < 1 { return 0; }
+  let mut n: i64 = len;
+  if n > cap - 1 { n = cap - 1; }
+  let mut i: i64 = 0;
+  while i < n {
+    let c: i64 = store8(out, i, load8(src, i));
+    i = i + 1;
+  }
+  let z: i64 = store8(out, n, 0);
+  return n;
+}
+fn win_menu_cur() -> i64 {
+  return load64(win_menu_stack, load64(win_state, 34));
+}
+fn win_label_wide(label: i64) -> i64 {
+  let tw: i64 = MultiByteToWideChar(65001, 0, label, 0 - 1, win_menu_label_w, 256);
+  if tw == 0 { let z: i64 = store16(win_menu_label_w, 0, 0); }
+  return win_menu_label_w;
+}
+fn window_menu_begin() -> i64 {
+  if load64(win_state, 0) == 0 { return 0; }
+  let root: i64 = CreateMenu();
+  if root == 0 { return 0; }
+  let a0: i64 = store64(win_state, 44, root);
+  let a1: i64 = store64(win_state, 34, 0);
+  let a2: i64 = store64(win_menu_stack, 0, root);
+  return 1;
+}
+fn window_menu_item(id: i64, label: i64) -> i64 {
+  if load64(win_state, 44) == 0 { return 0; }
+  return AppendMenuW(win_menu_cur(), 0, id, win_label_wide(label));
+}
+fn window_menu_separator() -> i64 {
+  if load64(win_state, 44) == 0 { return 0; }
+  return AppendMenuW(win_menu_cur(), 2048, 0, 0);
+}
+fn window_menu_submenu_begin(label: i64) -> i64 {
+  if load64(win_state, 44) == 0 { return 0; }
+  if load64(win_state, 34) >= 4 { return 0; }
+  let pop: i64 = CreatePopupMenu();
+  if pop == 0 { return 0; }
+  let ok: i64 = AppendMenuW(win_menu_cur(), 16, pop, win_label_wide(label));
+  if ok == 0 { return 0; }
+  let d: i64 = load64(win_state, 34) + 1;
+  let a0: i64 = store64(win_state, 34, d);
+  let a1: i64 = store64(win_menu_stack, d, pop);
+  return 1;
+}
+fn window_menu_submenu_end() -> i64 {
+  if load64(win_state, 44) == 0 { return 0; }
+  if load64(win_state, 34) < 1 { return 0; }
+  let a0: i64 = store64(win_state, 34, load64(win_state, 34) - 1);
+  return 1;
+}
+fn window_menu_end() -> i64 {
+  let root: i64 = load64(win_state, 44);
+  if root == 0 { return 0; }
+  if load64(win_state, 34) != 0 { return 0; }
+  let hwnd: i64 = load64(win_state, 0);
+  if hwnd == 0 { return 0; }
+  let ok: i64 = SetMenu(hwnd, root);
+  if ok == 0 { return 0; }
+  let dr: i64 = DrawMenuBar(hwnd);
+  if load64(win_state, 33) != 0 {
+    if load64(win_state, 33) != root {
+      let dm: i64 = DestroyMenu(load64(win_state, 33));
+    }
+  }
+  let a0: i64 = store64(win_state, 33, root);
+  let a1: i64 = store64(win_state, 44, 0);
+  return 1;
+}
+fn win_menu_root() -> i64 {
+  if load64(win_state, 44) != 0 { return load64(win_state, 44); }
+  return load64(win_state, 33);
+}
+fn window_menu_check(id: i64, on: i64) -> i64 {
+  let root: i64 = win_menu_root();
+  if root == 0 { return 0; }
+  let mut flags: i64 = 0;
+  if on != 0 { flags = 8; }
+  let prev: i64 = CheckMenuItem(root, id, flags);
+  if prev == 0 - 1 { return 0; }
+  return 1;
+}
+fn window_menu_enable(id: i64, on: i64) -> i64 {
+  let root: i64 = win_menu_root();
+  if root == 0 { return 0; }
+  let mut flags: i64 = 0;
+  if on == 0 { flags = 1; }
+  let prev: i64 = EnableMenuItem(root, id, flags);
+  if prev == 0 - 1 { return 0; }
+  return 1;
+}
+
+// ---- depth12 OLE drag-and-drop ----
+// IID check: {xxxxxxxx-0000-0000-C000-000000000046}
+fn win_iid_eq(iid: i64, first: i64) -> i64 {
+  if load32(iid, 0) != first { return 0; }
+  if load32(iid, 4) != 0 { return 0; }
+  if load8(iid, 8) != 192 { return 0; }
+  if load8(iid, 11) != 0 { return 0; }
+  if load8(iid, 15) != 70 { return 0; }
+  return 1;
+}
+fn win_fmt_set(cf: i64) -> i64 {
+  let a0: i64 = store16(win_fmtetc, 0, cf);
+  let a1: i64 = store16(win_fmtetc, 2, 0);
+  let a2: i64 = store32(win_fmtetc, 4, 0);
+  let a3: i64 = store64_byte(win_fmtetc, 8, 0);
+  let a4: i64 = store32(win_fmtetc, 16, 1);
+  let a5: i64 = store32(win_fmtetc, 20, 0 - 1);
+  let a6: i64 = store32(win_fmtetc, 24, 1);
+  let a7: i64 = store32(win_fmtetc, 28, 0);
+  return win_fmtetc;
+}
+fn win_data_query(data: i64, cf: i64) -> i64 {
+  let vtbl: i64 = load64_byte(data, 0);
+  let hr: i64 = call_ptr(load64_byte(vtbl, 40), data, win_fmt_set(cf));
+  if hr == 0 { return 1; }
+  return 0;
+}
+fn win_data_get(data: i64, cf: i64) -> i64 {
+  let vtbl: i64 = load64_byte(data, 0);
+  let a0: i64 = store32(win_stgmedium, 0, 0);
+  let a1: i64 = store64_byte(win_stgmedium, 8, 0);
+  let a2: i64 = store64_byte(win_stgmedium, 16, 0);
+  let hr: i64 = call_ptr(load64_byte(vtbl, 24), data, win_fmt_set(cf), win_stgmedium);
+  if hr != 0 { return 0; }
+  return 1;
+}
+fn win_drop_read_text(data: i64) -> i64 {
+  let a0: i64 = store64(win_state, 35, 0);
+  if win_data_query(data, 13) == 0 { return 0; }
+  if win_data_get(data, 13) == 0 { return 0; }
+  let mem: i64 = load64_byte(win_stgmedium, 8);
+  let locked: i64 = GlobalLock(mem);
+  let mut len: i64 = 0;
+  if locked != 0 {
+    let bytes: i64 = WideCharToMultiByte(65001, 0, locked, 0 - 1, win_drop_text, 4096, 0, 0);
+    if bytes > 0 { len = bytes - 1; }
+    let un: i64 = GlobalUnlock(mem);
+  }
+  let rel: i64 = call_ptr(load64(win_state, 50), win_stgmedium);
+  let a1: i64 = store64(win_state, 35, len);
+  if len > 0 { return 1; }
+  return 0;
+}
+fn win_drop_read_hdrop(hdrop: i64) -> i64 {
+  let a0: i64 = store64(win_state, 36, 0);
+  let count: i64 = call_ptr(load64(win_state, 52), hdrop, 4294967295, 0, 0);
+  let mut stored: i64 = 0;
+  let mut off: i64 = 0;
+  let mut i: i64 = 0;
+  while i < count {
+    if stored < 32 {
+      let chars: i64 = call_ptr(load64(win_state, 52), hdrop, i, win_file_w, 512);
+      if chars > 0 {
+        let bytes: i64 = WideCharToMultiByte(65001, 0, win_file_w, chars, win_drop_files + off, 8192 - off, 0, 0);
+        if bytes > 0 {
+          let o: i64 = store64(win_drop_file_off, stored, off);
+          off = off + bytes;
+          let z: i64 = store8(win_drop_files, off, 0);
+          off = off + 1;
+          stored = stored + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  let a1: i64 = store64(win_state, 36, stored);
+  if stored > 0 { return 1; }
+  return 0;
+}
+fn win_drop_read_files(data: i64) -> i64 {
+  let a0: i64 = store64(win_state, 36, 0);
+  if win_data_query(data, 15) == 0 { return 0; }
+  if win_data_get(data, 15) == 0 { return 0; }
+  let mem: i64 = load64_byte(win_stgmedium, 8);
+  let locked: i64 = GlobalLock(mem);
+  let mut got: i64 = 0;
+  if locked != 0 {
+    got = win_drop_read_hdrop(locked);
+    let un: i64 = GlobalUnlock(mem);
+  }
+  let rel: i64 = call_ptr(load64(win_state, 50), win_stgmedium);
+  return got;
+}
+fn win_drag_mask(data: i64) -> i64 {
+  let mut mask: i64 = 0;
+  if win_data_query(data, 13) == 1 { mask = mask + 1; }
+  if win_data_query(data, 15) == 1 { mask = mask + 8; }
+  return mask;
+}
+fn win_drag_xy(pt: i64) -> i64 {
+  let a0: i64 = store32(win_rect, 0, pt & 4294967295);
+  let a1: i64 = store32(win_rect, 4, (pt >> 32) & 4294967295);
+  let cv: i64 = ScreenToClient(load64(win_state, 0), win_rect);
+  return win_map_xy(load32(win_rect, 0), load32(win_rect, 4));
+}
+fn win_drop_qi(self_id: i64, iid: i64, ppv: i64) -> i64 {
+  if win_iid_eq(iid, 0) == 1 {
+    let a0: i64 = store64_byte(ppv, 0, self_id);
+    let r: i64 = win_drop_addref(self_id);
+    return 0;
+  }
+  if win_iid_eq(iid, 290) == 1 {
+    let a1: i64 = store64_byte(ppv, 0, self_id);
+    let r2: i64 = win_drop_addref(self_id);
+    return 0;
+  }
+  let a2: i64 = store64_byte(ppv, 0, 0);
+  return 0 - 2147467262;
+}
+fn win_drop_addref(self_id: i64) -> i64 {
+  let n: i64 = load64(win_state, 40) + 1;
+  let a0: i64 = store64(win_state, 40, n);
+  return n;
+}
+fn win_drop_release(self_id: i64) -> i64 {
+  let mut n: i64 = load64(win_state, 40) - 1;
+  if n < 1 { n = 1; }
+  let a0: i64 = store64(win_state, 40, n);
+  return n;
+}
+fn win_drop_enter(self_id: i64, data: i64, keys: i64, pt: i64, effect: i64) -> i64 {
+  let mask: i64 = win_drag_mask(data);
+  let mut kind: i64 = 0;
+  if mask & 1 == 1 { kind = 1; }
+  if kind == 0 {
+    if mask & 8 == 8 { kind = 8; }
+  }
+  let a0: i64 = store64(win_state, 37, kind);
+  let mut eff: i64 = 0;
+  if kind != 0 { eff = 1; }
+  let a1: i64 = store32(effect, 0, eff);
+  let mm: i64 = win_drag_xy(pt);
+  let p: i64 = win_push_ev(13, load64(win_state, 31), load64(win_state, 32), mask, kind);
+  return 0;
+}
+fn win_drop_over(self_id: i64, keys: i64, pt: i64, effect: i64) -> i64 {
+  let mut eff: i64 = 0;
+  if load64(win_state, 37) != 0 { eff = 1; }
+  let a0: i64 = store32(effect, 0, eff);
+  let mm: i64 = win_drag_xy(pt);
+  let p: i64 = win_push_ev(14, load64(win_state, 31), load64(win_state, 32), load64(win_state, 37), load64(win_state, 37));
+  return 0;
+}
+fn win_drop_leave(self_id: i64) -> i64 {
+  let p: i64 = win_push_ev(15, load64(win_state, 31), load64(win_state, 32), 0, 0);
+  let a0: i64 = store64(win_state, 37, 0);
+  return 0;
+}
+fn win_drop_drop(self_id: i64, data: i64, keys: i64, pt: i64, effect: i64) -> i64 {
+  let mask: i64 = win_drag_mask(data);
+  let has_text: i64 = win_drop_read_text(data);
+  let has_files: i64 = win_drop_read_files(data);
+  let mut kind: i64 = 0;
+  if has_text == 1 { kind = 1; }
+  if kind == 0 {
+    if has_files == 1 { kind = 8; }
+  }
+  let a0: i64 = store64(win_state, 37, kind);
+  let mut eff: i64 = 0;
+  if kind != 0 { eff = 1; }
+  let a1: i64 = store32(effect, 0, eff);
+  let mm: i64 = win_drag_xy(pt);
+  let p: i64 = win_push_ev(16, load64(win_state, 31), load64(win_state, 32), mask, kind);
+  return 0;
+}
+fn win_src_qi(self_id: i64, iid: i64, ppv: i64) -> i64 {
+  if win_iid_eq(iid, 0) == 1 {
+    let a0: i64 = store64_byte(ppv, 0, self_id);
+    let r: i64 = win_src_addref(self_id);
+    return 0;
+  }
+  if win_iid_eq(iid, 289) == 1 {
+    let a1: i64 = store64_byte(ppv, 0, self_id);
+    let r2: i64 = win_src_addref(self_id);
+    return 0;
+  }
+  let a2: i64 = store64_byte(ppv, 0, 0);
+  return 0 - 2147467262;
+}
+fn win_src_addref(self_id: i64) -> i64 {
+  let n: i64 = load64(win_state, 41) + 1;
+  let a0: i64 = store64(win_state, 41, n);
+  return n;
+}
+fn win_src_release(self_id: i64) -> i64 {
+  let mut n: i64 = load64(win_state, 41) - 1;
+  if n < 1 { n = 1; }
+  let a0: i64 = store64(win_state, 41, n);
+  return n;
+}
+fn win_src_query_continue(self_id: i64, esc: i64, keys: i64) -> i64 {
+  if esc != 0 { return 262209; }
+  if keys & 1 == 0 { return 262208; }
+  return 0;
+}
+fn win_src_give_feedback(self_id: i64, effect: i64) -> i64 {
+  return 262210;
+}
+fn win_data_qi(self_id: i64, iid: i64, ppv: i64) -> i64 {
+  if win_iid_eq(iid, 0) == 1 {
+    let a0: i64 = store64_byte(ppv, 0, self_id);
+    let r: i64 = win_data_addref(self_id);
+    return 0;
+  }
+  if win_iid_eq(iid, 270) == 1 {
+    let a1: i64 = store64_byte(ppv, 0, self_id);
+    let r2: i64 = win_data_addref(self_id);
+    return 0;
+  }
+  let a2: i64 = store64_byte(ppv, 0, 0);
+  return 0 - 2147467262;
+}
+fn win_data_addref(self_id: i64) -> i64 {
+  let n: i64 = load64(win_state, 42) + 1;
+  let a0: i64 = store64(win_state, 42, n);
+  return n;
+}
+fn win_data_release(self_id: i64) -> i64 {
+  let mut n: i64 = load64(win_state, 42) - 1;
+  if n < 1 { n = 1; }
+  let a0: i64 = store64(win_state, 42, n);
+  return n;
+}
+fn win_data_get_data(self_id: i64, fmt: i64, stg: i64) -> i64 {
+  let cf: i64 = load16(fmt, 0);
+  if load32(fmt, 24) & 1 == 0 { return 0 - 2147221404; }
+  if cf == 13 {
+    let chars: i64 = MultiByteToWideChar(65001, 0, win_drag_text, 0 - 1, 0, 0);
+    if chars <= 0 { return 0 - 2147024882; }
+    let mem: i64 = GlobalAlloc(66, chars * 2);
+    if mem == 0 { return 0 - 2147024882; }
+    let locked: i64 = GlobalLock(mem);
+    if locked == 0 {
+      let gf: i64 = GlobalFree(mem);
+      return 0 - 2147024882;
+    }
+    let conv: i64 = MultiByteToWideChar(65001, 0, win_drag_text, 0 - 1, locked, chars);
+    let un: i64 = GlobalUnlock(mem);
+    let a0: i64 = store32(stg, 0, 1);
+    let a1: i64 = store64_byte(stg, 8, mem);
+    let a2: i64 = store64_byte(stg, 16, 0);
+    return 0;
+  }
+  if cf == 1 {
+    let len: i64 = load64(win_state, 43);
+    let mem2: i64 = GlobalAlloc(66, len + 1);
+    if mem2 == 0 { return 0 - 2147024882; }
+    let locked2: i64 = GlobalLock(mem2);
+    if locked2 == 0 {
+      let gf2: i64 = GlobalFree(mem2);
+      return 0 - 2147024882;
+    }
+    let mut i: i64 = 0;
+    while i < len {
+      let c: i64 = store8(locked2, i, load8(win_drag_text, i));
+      i = i + 1;
+    }
+    let z: i64 = store8(locked2, len, 0);
+    let un2: i64 = GlobalUnlock(mem2);
+    let b0: i64 = store32(stg, 0, 1);
+    let b1: i64 = store64_byte(stg, 8, mem2);
+    let b2: i64 = store64_byte(stg, 16, 0);
+    return 0;
+  }
+  return 0 - 2147221404;
+}
+fn win_data_notimpl(self_id: i64, a: i64, b: i64, c: i64) -> i64 {
+  return 0 - 2147467263;
+}
+fn win_data_query_get_data(self_id: i64, fmt: i64) -> i64 {
+  let cf: i64 = load16(fmt, 0);
+  if load32(fmt, 24) & 1 == 0 { return 0 - 2147221404; }
+  if cf == 13 { return 0; }
+  if cf == 1 { return 0; }
+  return 0 - 2147221404;
+}
+fn win_data_advise_notimpl(self_id: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+  return 0 - 2147221501;
+}
+fn win_dnd_register(hwnd: i64) -> i64 {
+  let v0: i64 = store64_byte(win_drop_vtbl, 0, win_drop_qi);
+  let v1: i64 = store64_byte(win_drop_vtbl, 8, win_drop_addref);
+  let v2: i64 = store64_byte(win_drop_vtbl, 16, win_drop_release);
+  let v3: i64 = store64_byte(win_drop_vtbl, 24, win_drop_enter);
+  let v4: i64 = store64_byte(win_drop_vtbl, 32, win_drop_over);
+  let v5: i64 = store64_byte(win_drop_vtbl, 40, win_drop_leave);
+  let v6: i64 = store64_byte(win_drop_vtbl, 48, win_drop_drop);
+  let o0: i64 = store64_byte(win_drop_obj, 0, win_drop_vtbl);
+  let s0: i64 = store64_byte(win_src_vtbl, 0, win_src_qi);
+  let s1: i64 = store64_byte(win_src_vtbl, 8, win_src_addref);
+  let s2: i64 = store64_byte(win_src_vtbl, 16, win_src_release);
+  let s3: i64 = store64_byte(win_src_vtbl, 24, win_src_query_continue);
+  let s4: i64 = store64_byte(win_src_vtbl, 32, win_src_give_feedback);
+  let o1: i64 = store64_byte(win_src_obj, 0, win_src_vtbl);
+  let d0: i64 = store64_byte(win_data_vtbl, 0, win_data_qi);
+  let d1: i64 = store64_byte(win_data_vtbl, 8, win_data_addref);
+  let d2: i64 = store64_byte(win_data_vtbl, 16, win_data_release);
+  let d3: i64 = store64_byte(win_data_vtbl, 24, win_data_get_data);
+  let d4: i64 = store64_byte(win_data_vtbl, 32, win_data_notimpl);
+  let d5: i64 = store64_byte(win_data_vtbl, 40, win_data_query_get_data);
+  let d6: i64 = store64_byte(win_data_vtbl, 48, win_data_notimpl);
+  let d7: i64 = store64_byte(win_data_vtbl, 56, win_data_notimpl);
+  let d8: i64 = store64_byte(win_data_vtbl, 64, win_data_notimpl);
+  let d9: i64 = store64_byte(win_data_vtbl, 72, win_data_advise_notimpl);
+  let d10: i64 = store64_byte(win_data_vtbl, 80, win_data_notimpl);
+  let d11: i64 = store64_byte(win_data_vtbl, 88, win_data_notimpl);
+  let o2: i64 = store64_byte(win_data_obj, 0, win_data_vtbl);
+  let r0: i64 = store64(win_state, 40, 1);
+  let r1: i64 = store64(win_state, 41, 1);
+  let r2: i64 = store64(win_state, 42, 1);
+  let r3: i64 = store64(win_state, 39, 0);
+  let ole: i64 = LoadLibraryW(wide("ole32.dll"));
+  let shell: i64 = LoadLibraryW(wide("shell32.dll"));
+  if ole == 0 { return 0; }
+  if shell == 0 { return 0; }
+  let p45: i64 = store64(win_state, 45, GetProcAddress(ole, "OleInitialize"));
+  let p46: i64 = store64(win_state, 46, GetProcAddress(ole, "OleUninitialize"));
+  let p47: i64 = store64(win_state, 47, GetProcAddress(ole, "RegisterDragDrop"));
+  let p48: i64 = store64(win_state, 48, GetProcAddress(ole, "RevokeDragDrop"));
+  let p49: i64 = store64(win_state, 49, GetProcAddress(ole, "DoDragDrop"));
+  let p50: i64 = store64(win_state, 50, GetProcAddress(ole, "ReleaseStgMedium"));
+  let p51: i64 = store64(win_state, 51, GetProcAddress(shell, "DragAcceptFiles"));
+  let p52: i64 = store64(win_state, 52, GetProcAddress(shell, "DragQueryFileW"));
+  let p53: i64 = store64(win_state, 53, GetProcAddress(shell, "DragQueryPoint"));
+  let p54: i64 = store64(win_state, 54, GetProcAddress(shell, "DragFinish"));
+  if load64(win_state, 45) == 0 { return 0; }
+  if load64(win_state, 47) == 0 { return 0; }
+  if load64(win_state, 51) == 0 { return 0; }
+  let hr: i64 = call_ptr(load64(win_state, 45), 0);
+  if hr == 0 {
+    let reg: i64 = call_ptr(load64(win_state, 47), hwnd, win_drop_obj);
+    if reg == 0 {
+      let r4: i64 = store64(win_state, 39, 1);
+      return 1;
+    }
+    let ou: i64 = call_ptr(load64(win_state, 46));
+  }
+  if hr == 1 {
+    let reg2: i64 = call_ptr(load64(win_state, 47), hwnd, win_drop_obj);
+    if reg2 == 0 {
+      let r5: i64 = store64(win_state, 39, 1);
+      return 1;
+    }
+    let ou2: i64 = call_ptr(load64(win_state, 46));
+  }
+  let da: i64 = call_ptr(load64(win_state, 51), hwnd, 1);
+  return 0;
+}
+fn window_drop_text(out: i64, cap: i64) -> i64 {
+  return win_copy_out(win_drop_text, load64(win_state, 35), out, cap);
+}
+fn window_drop_mime(out: i64, cap: i64) -> i64 {
+  if load64(win_state, 37) == 1 {
+    return win_copy_out("text/plain;charset=utf-8", 24, out, cap);
+  }
+  if load64(win_state, 37) == 8 {
+    return win_copy_out("text/uri-list", 13, out, cap);
+  }
+  return win_copy_out("", 0, out, cap);
+}
+fn window_drop_files_count() -> i64 {
+  return load64(win_state, 36);
+}
+fn window_drop_file_at(idx: i64, out: i64, cap: i64) -> i64 {
+  if idx < 0 { return 0; }
+  if idx >= load64(win_state, 36) { return 0; }
+  let off: i64 = load64(win_drop_file_off, idx);
+  let mut len: i64 = 0;
+  while load8(win_drop_files, off + len) != 0 { len = len + 1; }
+  return win_copy_out(win_drop_files + off, len, out, cap);
+}
+fn window_drag_start(text: i64) -> i64 {
+  if load64(win_state, 0) == 0 { return 0; }
+  if load64(win_state, 39) == 0 { return 0; }
+  let mut len: i64 = 0;
+  while load8(text, len) != 0 {
+    if len < 4095 {
+      let c: i64 = store8(win_drag_text, len, load8(text, len));
+    }
+    len = len + 1;
+  }
+  if len > 4095 { len = 4095; }
+  let z: i64 = store8(win_drag_text, len, 0);
+  let a0: i64 = store64(win_state, 43, len);
+  let a1: i64 = store64(win_state, 38, 1);
+  let a2: i64 = store32(win_rect, 0, 0);
+  let hr: i64 = call_ptr(load64(win_state, 49), win_data_obj, win_src_obj, 1, win_rect);
+  if hr == 262208 {
+    if load32(win_rect, 0) & 1 == 1 {
+      let a3: i64 = store64(win_state, 38, 2);
+      return 1;
+    }
+  }
+  let a4: i64 = store64(win_state, 38, 3);
+  return 0;
+}
+fn window_drag_state() -> i64 {
+  return load64(win_state, 38);
+}
+
 // ---- Bangla surface (1:1:1) ----
 কাজ জানালা_খোলো(title: সংখ্যা, w: সংখ্যা, h: সংখ্যা) -> সংখ্যা { ফেরত window_open(title, w, h); }
 কাজ জানালা_খোলা_আছে() -> সংখ্যা { ফেরত window_is_open(); }
@@ -830,6 +1437,20 @@ fn window_event_h() -> i64 { return window_event(5); }
 কাজ জানালা_ঘটনা_বোতাম() -> সংখ্যা { ফেরত window_event_button(); }
 কাজ জানালা_ঘটনা_প্রস্থ() -> সংখ্যা { ফেরত window_event_w(); }
 কাজ জানালা_ঘটনা_উচ্চতা() -> সংখ্যা { ফেরত window_event_h(); }
+কাজ জানালা_মেনু_শুরু() -> সংখ্যা { ফেরত window_menu_begin(); }
+কাজ জানালা_মেনু_পদ(id: সংখ্যা, label: সংখ্যা) -> সংখ্যা { ফেরত window_menu_item(id, label); }
+কাজ জানালা_মেনু_বিভাজক() -> সংখ্যা { ফেরত window_menu_separator(); }
+কাজ জানালা_উপমেনু_শুরু(label: সংখ্যা) -> সংখ্যা { ফেরত window_menu_submenu_begin(label); }
+কাজ জানালা_উপমেনু_শেষ() -> সংখ্যা { ফেরত window_menu_submenu_end(); }
+কাজ জানালা_মেনু_শেষ() -> সংখ্যা { ফেরত window_menu_end(); }
+কাজ জানালা_মেনু_টিক(id: সংখ্যা, on: সংখ্যা) -> সংখ্যা { ফেরত window_menu_check(id, on); }
+কাজ জানালা_মেনু_সক্রিয়(id: সংখ্যা, on: সংখ্যা) -> সংখ্যা { ফেরত window_menu_enable(id, on); }
+কাজ জানালা_ফেলা_লেখা(out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_drop_text(out, cap); }
+কাজ জানালা_ফেলা_ধরন(out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_drop_mime(out, cap); }
+কাজ জানালা_ফেলা_ফাইল_সংখ্যা() -> সংখ্যা { ফেরত window_drop_files_count(); }
+কাজ জানালা_ফেলা_ফাইল_এ(idx: সংখ্যা, out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_drop_file_at(idx, out, cap); }
+কাজ জানালা_টানা_শুরু(text: সংখ্যা) -> সংখ্যা { ফেরত window_drag_start(text); }
+কাজ জানালা_টানা_অবস্থা() -> সংখ্যা { ফেরত window_drag_state(); }
 
 // ---- Banglish surface (1:1:1) ----
 kaj janala_kholo(title: songkhya, w: songkhya, h: songkhya) -> songkhya { ferot window_open(title, w, h); }
@@ -864,3 +1485,17 @@ kaj janala_ghotona_chabi() -> songkhya { ferot window_event_key(); }
 kaj janala_ghotona_botam() -> songkhya { ferot window_event_button(); }
 kaj janala_ghotona_prostho() -> songkhya { ferot window_event_w(); }
 kaj janala_ghotona_uchchota() -> songkhya { ferot window_event_h(); }
+kaj janala_menu_shuru() -> songkhya { ferot window_menu_begin(); }
+kaj janala_menu_pod(id: songkhya, label: songkhya) -> songkhya { ferot window_menu_item(id, label); }
+kaj janala_menu_bibhajok() -> songkhya { ferot window_menu_separator(); }
+kaj janala_upomenu_shuru(label: songkhya) -> songkhya { ferot window_menu_submenu_begin(label); }
+kaj janala_upomenu_shesh() -> songkhya { ferot window_menu_submenu_end(); }
+kaj janala_menu_shesh() -> songkhya { ferot window_menu_end(); }
+kaj janala_menu_tik(id: songkhya, on: songkhya) -> songkhya { ferot window_menu_check(id, on); }
+kaj janala_menu_sokriyo(id: songkhya, on: songkhya) -> songkhya { ferot window_menu_enable(id, on); }
+kaj janala_phela_lekha(out: songkhya, cap: songkhya) -> songkhya { ferot window_drop_text(out, cap); }
+kaj janala_phela_dhoron(out: songkhya, cap: songkhya) -> songkhya { ferot window_drop_mime(out, cap); }
+kaj janala_phela_file_songkhya() -> songkhya { ferot window_drop_files_count(); }
+kaj janala_phela_file_e(idx: songkhya, out: songkhya, cap: songkhya) -> songkhya { ferot window_drop_file_at(idx, out, cap); }
+kaj janala_tana_shuru(text: songkhya) -> songkhya { ferot window_drag_start(text); }
+kaj janala_tana_obostha() -> songkhya { ferot window_drag_state(); }

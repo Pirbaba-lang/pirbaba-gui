@@ -1,0 +1,70 @@
+// Win32 depth12 menu + OLE drag-and-drop asserts.
+// Host-stub scripts WM_COMMAND id 2, then IDropTarget
+// DragEnter/DragOver/Drop with Bangla text + 2 files, and
+// reads the outgoing IDataObject in DoDragDrop.
+use gui_win32;
+static md_clip: [u8; 128];
+static md_buf: [u8; 512];
+fn main() -> i64 {
+  if window_backend() != 3 { return 1; }
+  if window_open("Hello Pirbaba GUI", 480, 320) != 1 { return 2; }
+  let f: i64 = window_fill(4281479732);
+  let r: i64 = window_rect(32, 40, 180, 90, 4294934528);
+  let sp: i64 = window_set_pixel(10, 10, 4294967295);
+  if window_present() != 1 { return 3; }
+  if window_clipboard_set("pirbaba-win32-42") != 1 { return 4; }
+  if window_clipboard_get(md_clip, 128) != 16 { return 5; }
+  if window_scale_milli() != 1500 { return 37; }
+  // Bangla menu surface
+  if জানালা_মেনু_শুরু() != 1 { return 6; }
+  if জানালা_উপমেনু_শুরু("ফাইল") != 1 { return 7; }
+  if জানালা_মেনু_পদ(1, "খোলো") != 1 { return 8; }
+  if জানালা_মেনু_বিভাজক() != 1 { return 9; }
+  if জানালা_মেনু_পদ(2, "বন্ধ") != 1 { return 10; }
+  if জানালা_উপমেনু_শেষ() != 1 { return 11; }
+  if জানালা_উপমেনু_শুরু("সম্পাদনা") != 1 { return 12; }
+  if জানালা_মেনু_পদ(3, "টিক") != 1 { return 13; }
+  if জানালা_উপমেনু_শেষ() != 1 { return 14; }
+  if জানালা_মেনু_শেষ() != 1 { return 15; }
+  if জানালা_মেনু_টিক(3, 1) != 1 { return 16; }
+  if জানালা_মেনু_সক্রিয়(3, 0) != 1 { return 17; }
+  if জানালা_মেনু_টিক(99, 1) != 0 { return 18; }
+  let mut seen: i64 = 0;
+  let mut polls: i64 = 0;
+  while polls < 40 {
+    let kind: i64 = window_poll(50);
+    polls = polls + 1;
+    if kind == 17 {
+      if window_event_key() != 2 { return 19; }
+      seen = seen + 1;
+    }
+    if kind == 13 {
+      if window_event_x() != 100 { return 20; }
+      if window_event_y() != 50 { return 21; }
+      seen = seen + 2;
+    }
+    if kind == 14 { seen = seen + 4; }
+    if kind == 16 {
+      if window_event_x() != 100 { return 22; }
+      if window_event_y() != 50 { return 23; }
+      seen = seen + 8;
+    }
+    if seen == 15 { polls = 40; }
+  }
+  if seen != 15 { return 24; }
+  // Banglish drop getters
+  if janala_phela_lekha(md_buf, 512) != 31 { return 25; }
+  if load8(md_buf, 0) != 224 { return 26; }
+  if janala_phela_dhoron(md_buf, 512) != 24 { return 27; }
+  if load8(md_buf, 0) != 116 { return 28; }
+  if janala_phela_file_songkhya() != 2 { return 29; }
+  if janala_phela_file_e(0, md_buf, 512) != 30 { return 30; }
+  if load8(md_buf, 0) != 67 { return 31; }
+  if janala_phela_file_e(1, md_buf, 512) != 11 { return 32; }
+  if janala_phela_file_e(2, md_buf, 512) != 0 { return 33; }
+  if janala_tana_shuru("টানা-লেখা-42") != 1 { return 34; }
+  if janala_tana_obostha() != 2 { return 35; }
+  let c: i64 = window_close();
+  if window_is_open() != 0 { return 36; }
+  return 42;
+}

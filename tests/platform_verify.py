@@ -67,12 +67,13 @@ def wide_at(addr, limit=512):
 class Win32Stub:
     """Recording Win32 implementation behind the import trampolines."""
 
-    def __init__(self, call_wndproc):
+    def __init__(self, call_wndproc, call_com5=None):
         self.calls = []          # (name, args tuple)
         self.queue = []          # (hwnd, msg, wparam, lparam)
         self.wndproc = 0
         self.hwnd = 0x1001
         self.call_wndproc = call_wndproc
+        self.call_com5 = call_com5
         self.clipboard_text = ""
         self.global_mems = {}    # handle -> [buffer, system_owned]
         self.next_global = 0x7000
@@ -85,6 +86,19 @@ class Win32Stub:
         self.cursor_id = None
         self.def_msgs = []
         self.dpi_proc_addr = 0   # filled by harness (trampoline)
+        self.dynamic_procs = {}  # ole32/shell32 name -> trampoline
+        self.menu_dnd = bool(os.environ.get("PIRBABA_STUB_MENU_DND"))
+        self.menu_appends = []   # (menu, flags, id, label)
+        self.menu_root = None
+        self.menu_checks = []
+        self.menu_enables = []
+        self.next_menu = 0x8010
+        self.drop_target = 0
+        self.ole_done = False
+        self.fake_data = 0       # filled by harness
+        self.hdrop_files = {}    # locked addr -> [paths]
+        self.drag_payload = None
+        self.released_mediums = 0
         self.failure = None
 
     def record(self, name, args):
@@ -98,6 +112,9 @@ class Win32Stub:
         return self.call_wndproc(self.wndproc, hwnd, msg, wp, lp)
 
     def handle(self, name, a):
+        if os.environ.get("PIRBABA_STUB_DEBUG"):
+            print("stub call", name, [hex(x & (1 << 64) - 1)
+                                     for x in a[:5]], flush=True)
         self.record(name, a)
         fn = getattr(self, "do_" + name, None)
         if fn is None:
@@ -180,16 +197,25 @@ class Win32Stub:
         return 123456789
 
     def do_LoadLibraryW(self, name, *r):
-        check(wide_at(name) == "user32.dll", "LoadLibraryW user32")
-        return 0x5000
+        lib = wide_at(name)
+        check(lib in ("user32.dll", "ole32.dll", "shell32.dll"),
+              "LoadLibraryW %r" % lib)
+        return {"user32.dll": 0x5000, "ole32.dll": 0x5100,
+                "shell32.dll": 0x5200}[lib]
 
     def do_GetProcAddress(self, lib, name, *r):
-        check(lib == 0x400000, "GetProcAddress lib %#x" % lib)
-        check(cstr_at(name) == b"GetDpiForWindow",
-              "GetProcAddress name %r" % cstr_at(name))
-        if os.environ.get("PIRBABA_STUB_NO_DPI_PROC"):
-            return 0  # pre-1607: exercise GetDeviceCaps fallback
-        return self.dpi_proc_addr
+        fname = cstr_at(name).decode()
+        if lib == 0x400000:
+            check(fname == "GetDpiForWindow",
+                  "GetProcAddress name %r" % fname)
+            if os.environ.get("PIRBABA_STUB_NO_DPI_PROC"):
+                return 0  # pre-1607: GetDeviceCaps fallback
+            return self.dpi_proc_addr
+        check(lib in (0x5100, 0x5200),
+              "GetProcAddress lib %#x" % lib)
+        check(fname in self.dynamic_procs,
+              "dynamic proc %r" % fname)
+        return self.dynamic_procs[fname]
 
     def do_GetDpiForWindow(self, hwnd, *r):
         check(hwnd == self.hwnd,
@@ -241,6 +267,11 @@ class Win32Stub:
         # synchronous WM_CREATE like real Windows
         self.dispatch(self.hwnd, 1, 0, 0)
         self.queue.append((self.hwnd, 5, 0, (320 << 16) | 480))
+        if self.menu_dnd:
+            # WM_COMMAND menu choice id 2; OLE drag script
+            # runs on first empty PeekMessage (see below)
+            self.queue.append((self.hwnd, 273, 2, 0))
+            return self.hwnd
         # scripted input after creation
         self.queue += [
             (self.hwnd, 7, 0, 0),                       # focus in
@@ -327,6 +358,10 @@ class Win32Stub:
     def do_PeekMessageW(self, msg, hwnd, lo, hi, remove, *r):
         check(remove == 1, "PM_REMOVE")
         if not self.queue:
+            if self.menu_dnd and not self.ole_done:
+                self.ole_done = True
+                self.run_ole_script()
+                return 0
             self.empty_peeks += 1
             check(self.empty_peeks < 200,
                   "app never quit (empty PeekMessage guard)")
@@ -399,6 +434,219 @@ class Win32Stub:
         self.next_global += 0x10
         self.global_mems[handle] = [buf, True]
         return handle
+
+    # user32 menus (depth12)
+    def do_CreateMenu(self, *r):
+        return 0x8001
+
+    def do_CreatePopupMenu(self, *r):
+        menu = self.next_menu
+        self.next_menu += 1
+        return menu
+
+    def do_AppendMenuW(self, menu, flags, mid, label, *r):
+        text = wide_at(label) if label else None
+        self.menu_appends.append((menu, flags, mid, text))
+        return 1
+
+    def do_SetMenu(self, hwnd, menu, *r):
+        check(hwnd == self.hwnd, "SetMenu hwnd")
+        if menu:
+            self.menu_root = menu
+        return 1
+
+    def do_DrawMenuBar(self, hwnd, *r):
+        return 1
+
+    def do_CheckMenuItem(self, menu, mid, flags, *r):
+        self.menu_checks.append((menu, mid, flags))
+        return -1 if mid == 99 else 0
+
+    def do_EnableMenuItem(self, menu, mid, flags, *r):
+        self.menu_enables.append((menu, mid, flags))
+        return -1 if mid == 99 else 0
+
+    def do_DestroyMenu(self, menu, *r):
+        return 1
+
+    # ole32/shell32 via LoadLibraryW+GetProcAddress (depth12:
+    # PE subset caps static externs at 64, package is full)
+    def do_OleInitialize(self, reserved, *r):
+        return 0
+
+    def do_OleUninitialize(self, *r):
+        return 0
+
+    def do_RegisterDragDrop(self, hwnd, target, *r):
+        check(hwnd == self.hwnd, "RegisterDragDrop hwnd")
+        check(target != 0, "IDropTarget object")
+        self.drop_target = target
+        return 0
+
+    def do_RevokeDragDrop(self, hwnd, *r):
+        check(hwnd == self.hwnd, "RevokeDragDrop hwnd")
+        return 0
+
+    def do_ReleaseStgMedium(self, medium, *r):
+        tymed, mem = struct.unpack_from(
+            "<IxxxxQ", ctypes.string_at(medium, 24), 0)
+        check(tymed == 1, "STGMEDIUM TYMED_HGLOBAL")
+        if mem in self.global_mems:
+            self.global_mems[mem][1] = False
+        self.released_mediums += 1
+        return 0
+
+    def do_DragAcceptFiles(self, hwnd, accept, *r):
+        return 0
+
+    def do_DragQueryFileW(self, hdrop, index, buf, cap, *r):
+        files = self.hdrop_files[hdrop]
+        if index in (0xFFFFFFFF, -1, (1 << 64) - 1):
+            return len(files)
+        data = files[index].encode("utf-16-le") + b"\0\0"
+        check(cap * 2 >= len(data), "DragQueryFileW cap")
+        ctypes.memmove(buf, data, len(data))
+        return len(files[index])
+
+    def do_DragQueryPoint(self, hdrop, point, *r):
+        ctypes.memmove(point, struct.pack("<ii", 100, 50), 8)
+        return 1
+
+    def do_DragFinish(self, hdrop, *r):
+        return 0
+
+    def com_call(self, obj, slot, *args):
+        vtbl = struct.unpack_from(
+            "<Q", ctypes.string_at(obj, 8))[0]
+        fn = struct.unpack_from(
+            "<Q", ctypes.string_at(vtbl + slot * 8, 8))[0]
+        check(fn != 0, "COM vtable slot %d" % slot)
+        if os.environ.get("PIRBABA_STUB_DEBUG"):
+            print("com_call obj=%#x vtbl=%#x slot=%d fn=%#x args=%r"
+                  % (obj, vtbl, slot, fn, args), flush=True)
+        if len(args) <= 3:
+            return self.call_wndproc(fn, obj, *(list(args)
+                                                + [0] * 3)[:3])
+        return self.call_com5(fn, obj, *args)
+
+    def do_DoDragDrop(self, data, source, effects, effect_out, *r):
+        check(effects == 1, "DoDragDrop DROPEFFECT_COPY only")
+        # QueryInterface(IID_IDataObject) round-trip
+        iid = ctypes.create_string_buffer(
+            bytes([0x0E, 0x01, 0, 0, 0, 0, 0, 0,
+                   0xC0, 0, 0, 0, 0, 0, 0, 0x46]), 16)
+        ppv = ctypes.create_string_buffer(8)
+        hr = self.com_call(data, 0, ctypes.addressof(iid),
+                           ctypes.addressof(ppv))
+        check(hr == 0, "IDataObject QI hr %#x" % (hr & 0xFFFFFFFF))
+        check(struct.unpack("<Q", ppv.raw)[0] == data, "QI ppv")
+        # QueryGetData CF_UNICODETEXT ok, CF_HDROP refused
+        for cf, want in ((13, 0), (1, 0), (15, -2147221404)):
+            fmt = self.make_formatetc(cf)
+            hr = self.com_call(data, 5, ctypes.addressof(fmt))
+            check(hr == want, "QueryGetData cf %d hr %d" % (cf, hr))
+        # GetData CF_UNICODETEXT payload exact
+        fmt = self.make_formatetc(13)
+        stg = ctypes.create_string_buffer(24)
+        hr = self.com_call(data, 3, ctypes.addressof(fmt),
+                           ctypes.addressof(stg))
+        check(hr == 0, "GetData hr")
+        tymed, mem = struct.unpack_from("<IxxxxQ", stg.raw, 0)
+        check(tymed == 1, "GetData TYMED_HGLOBAL")
+        self.drag_payload = wide_at(
+            ctypes.addressof(self.global_mems[mem][0]))
+        check(self.drag_payload == "টানা-লেখা-42",
+              "drag payload %r" % self.drag_payload)
+        # IDropSource behaviour
+        check(self.com_call(source, 3, 0, 1) == 0,
+              "QueryContinueDrag held")
+        check(self.com_call(source, 3, 0, 0) == 262208,
+              "QueryContinueDrag drop")
+        check(self.com_call(source, 3, 1, 1) == 262209,
+              "QueryContinueDrag cancel")
+        check(self.com_call(source, 4, 1) == 262210,
+              "GiveFeedback default cursors")
+        ctypes.memmove(effect_out, struct.pack("<I", 1), 4)
+        return 262208  # DRAGDROP_S_DROP
+
+    def make_formatetc(self, cf):
+        fmt = ctypes.create_string_buffer(32)
+        struct.pack_into("<H", fmt, 0, cf)
+        struct.pack_into("<I", fmt, 16, 1)    # DVASPECT_CONTENT
+        struct.pack_into("<i", fmt, 20, -1)   # lindex
+        struct.pack_into("<I", fmt, 24, 1)    # TYMED_HGLOBAL
+        return fmt
+
+    # fake incoming IDataObject (harness-built vtable)
+    def do_FakeData_QueryInterface(self, this, iid, ppv, *r):
+        ctypes.memmove(ppv, struct.pack("<Q", this), 8)
+        return 0
+
+    def do_FakeData_AddRef(self, this, *r):
+        return 2
+
+    def do_FakeData_Release(self, this, *r):
+        return 1
+
+    def do_FakeData_QueryGetData(self, this, fmt, *r):
+        cf = struct.unpack_from(
+            "<H", ctypes.string_at(fmt, 32), 0)[0]
+        return 0 if cf in (13, 15) else -2147221404
+
+    def do_FakeData_GetData(self, this, fmt, stg, *r):
+        cf = struct.unpack_from(
+            "<H", ctypes.string_at(fmt, 32), 0)[0]
+        check(cf in (13, 15), "fake GetData cf %d" % cf)
+        if cf == 13:
+            data = "ফেলা-বাংলা-42".encode("utf-16-le") + b"\0\0"
+            buf = ctypes.create_string_buffer(data, len(data))
+            files = None
+        else:
+            buf = ctypes.create_string_buffer(64)
+            files = ["C:\\pirbaba\\বাংলা.txt", "D:\\note.txt"]
+        self.allocs.append(buf)
+        handle = self.next_global
+        self.next_global += 0x10
+        self.global_mems[handle] = [buf, True]
+        if files is not None:
+            self.hdrop_files[ctypes.addressof(buf)] = files
+        ctypes.memmove(stg, struct.pack(
+            "<IxxxxQQ", 1, handle, 0), 24)
+        return 0
+
+    def do_FakeData_NotImpl(self, *r):
+        return -2147467263
+
+    def run_ole_script(self):
+        check(self.drop_target != 0, "OLE script before Register")
+        check(self.fake_data != 0, "fake IDataObject built")
+        target = self.drop_target
+        iid = ctypes.create_string_buffer(
+            bytes([0x22, 0x01, 0, 0, 0, 0, 0, 0,
+                   0xC0, 0, 0, 0, 0, 0, 0, 0x46]), 16)
+        ppv = ctypes.create_string_buffer(8)
+        hr = self.com_call(target, 0, ctypes.addressof(iid),
+                           ctypes.addressof(ppv))
+        check(hr == 0, "IDropTarget QI hr")
+        check(struct.unpack("<Q", ppv.raw)[0] == target, "QI ppv")
+        effect = ctypes.create_string_buffer(4)
+        pt = (150 << 32) | 200  # screen; stub client = -100,-100
+        hr = self.com_call(target, 3, self.fake_data, 1, pt,
+                           ctypes.addressof(effect))
+        check(hr == 0, "DragEnter hr")
+        check(struct.unpack("<I", effect.raw)[0] == 1,
+              "DragEnter effect copy")
+        hr = self.com_call(target, 4, 1, pt,
+                           ctypes.addressof(effect))
+        check(hr == 0, "DragOver hr")
+        check(struct.unpack("<I", effect.raw)[0] == 1,
+              "DragOver effect copy")
+        hr = self.com_call(target, 6, self.fake_data, 1, pt,
+                           ctypes.addressof(effect))
+        check(hr == 0, "Drop hr")
+        check(struct.unpack("<I", effect.raw)[0] == 1,
+              "Drop effect copy")
+
 
     # gdi32
     def do_SetDIBitsToDevice(self, dc, x, y, w, h, sx, sy, start,
@@ -579,7 +827,9 @@ def verify_pe(path, expected):
                    "PeekMessageW", "DispatchMessageW",
                    "StretchBlt", "CreateDIBSection", "SetTimer",
                    "ImmGetCompositionStringW", "ExitProcess",
-                   "GetProcAddress", "GetDeviceCaps"):
+                   "GetProcAddress", "GetDeviceCaps",
+                   "LoadLibraryW", "CreateMenu", "AppendMenuW",
+                   "SetMenu", "CheckMenuItem", "EnableMenuItem"):
         check(needed in fnames, "import %s present" % needed)
     check("GetDpiForWindow" not in fnames,
           "GetDpiForWindow must stay dynamic (no 1607 floor)")
@@ -595,7 +845,22 @@ def verify_pe(path, expected):
 
     stub_page = mmap_at(None, 0x10000)
     helper = sysv_to_win64_helper(stub_page, 0x8000)
-    stub = Win32Stub(helper)
+    # call_com5(proc, a, b, c, d, e) SysV -> Win64 (COM
+    # DragEnter/Drop: this, data, keys, POINTL, effect*)
+    com5_code = (b"\x4d\x89\xca"      # mov r10, r9 (effect)
+                 b"\x4d\x89\xc1"      # mov r9, r8 (pt)
+                 b"\x49\x89\xc8"      # mov r8, rcx (keys)
+                 b"\x48\x89\xf1"      # mov rcx, rsi (this)
+                 b"\x48\x89\xf8"      # mov rax, rdi (proc)
+                 b"\x48\x83\xec\x28"  # sub rsp, 40
+                 b"\x4c\x89\x54\x24\x20"  # mov [rsp+32], r10
+                 b"\xff\xd0"
+                 b"\x48\x83\xc4\x28"
+                 b"\xc3")
+    ctypes.memmove(stub_page + 0x8200, com5_code, len(com5_code))
+    com5_type = ctypes.CFUNCTYPE(
+        ctypes.c_longlong, *([ctypes.c_longlong] * 6))
+    stub = Win32Stub(helper, com5_type(stub_page + 0x8200))
 
     # Python callback: (id, a1..a12) -> i64
     id_names = {}
@@ -626,6 +891,36 @@ def verify_pe(path, expected):
     id_names[dpi_id] = "GetDpiForWindow"
     stub.dpi_proc_addr = win64_trampoline(stub_page, off, dpi_id,
                                           cb_addr)
+    off += 0x100
+    for dyn_name in ("OleInitialize", "OleUninitialize",
+                     "RegisterDragDrop", "RevokeDragDrop",
+                     "DoDragDrop", "ReleaseStgMedium",
+                     "DragAcceptFiles", "DragQueryFileW",
+                     "DragQueryPoint", "DragFinish"):
+        dyn_id = len(id_names) + 100
+        id_names[dyn_id] = dyn_name
+        stub.dynamic_procs[dyn_name] = win64_trampoline(
+            stub_page, off, dyn_id, cb_addr)
+        off += 0x100
+    # fake incoming IDataObject vtable (12 slots)
+    fake_vtbl = ctypes.create_string_buffer(12 * 8)
+    fake_obj = ctypes.create_string_buffer(16)
+    stub.allocs += [fake_vtbl, fake_obj]
+    fake_slots = ["FakeData_QueryInterface", "FakeData_AddRef",
+                  "FakeData_Release", "FakeData_GetData",
+                  "FakeData_NotImpl", "FakeData_QueryGetData",
+                  "FakeData_NotImpl", "FakeData_NotImpl",
+                  "FakeData_NotImpl", "FakeData_NotImpl",
+                  "FakeData_NotImpl", "FakeData_NotImpl"]
+    for slot, fname in enumerate(fake_slots):
+        fid = len(id_names) + 200
+        id_names[fid] = fname
+        addr = win64_trampoline(stub_page, off, fid, cb_addr)
+        off += 0x100
+        struct.pack_into("<Q", fake_vtbl, slot * 8, addr)
+    struct.pack_into("<Q", fake_obj, 0,
+                     ctypes.addressof(fake_vtbl))
+    stub.fake_data = ctypes.addressof(fake_obj)
     # ExitProcess: record ecx, unwind entry frame, ret to Python
     result_off = 0x9000
     exit_stub = (b"\x89\x0d" + struct.pack("<i", result_off - 6)
@@ -678,6 +973,30 @@ def verify_pe(path, expected):
     check(names.index("DeleteObject") < names.index("DeleteDC")
           < names.index("DestroyWindow"),
           "DIB cleanup order")
+    for needed in ("LoadLibraryW", "OleInitialize",
+                   "RegisterDragDrop", "RevokeDragDrop",
+                   "OleUninitialize"):
+        check(needed in names, "call %s recorded" % needed)
+    if stub.menu_dnd:
+        labels = [(flags, mid, text) for _m, flags, mid, text
+                  in stub.menu_appends]
+        check(labels == [(16, 0x8010, "ফাইল"),
+                         (0, 1, "খোলো"),
+                         (2048, 0, None),
+                         (0, 2, "বন্ধ"),
+                         (16, 0x8011, "সম্পাদনা"),
+                         (0, 3, "টিক")],
+              "menu appends %r" % (labels,))
+        check(stub.menu_root == 0x8001, "SetMenu root")
+        check((0x8001, 3, 8) in stub.menu_checks,
+              "CheckMenuItem MF_CHECKED %r" % stub.menu_checks)
+        check((0x8001, 3, 1) in stub.menu_enables,
+              "EnableMenuItem MF_GRAYED %r" % stub.menu_enables)
+        check(stub.ole_done, "OLE drag script ran")
+        check(stub.drag_payload == "টানা-লেখা-42",
+              "DoDragDrop payload %r" % stub.drag_payload)
+        check(stub.released_mediums >= 2,
+              "ReleaseStgMedium pairing %d" % stub.released_mediums)
     print("ok pe win32 host-stub: %d import calls, title=%r, "
           "present %dx%d pixels exact, clipboard exact, "
           "ExitProcess(%d) (not a Windows run)"
@@ -722,6 +1041,18 @@ class CocoaStub:
             dict(type=11, keycode=0, chars="a"),      # key up
             dict(type=22, x=100.0, y=270.0, delta=-1.0),  # scroll
         ]
+        self.menu_dnd = bool(os.environ.get("PIRBABA_STUB_MENU_DND"))
+        if self.menu_dnd:
+            self.events = []
+        self.main_menu = None
+        self.menu_items = []     # NSMenuItem object ids
+        self.registered_types = None
+        self.drag_ended = False
+        self.drag_payload = None
+        self.drop_pasteboard = self.new_obj(
+            "NSPasteboard", drop_text="ফেলা-বাংলা-42",
+            drop_files=["/tmp/বাংলা.txt",
+                        "/Users/pirbaba/note.txt"])
         self.app = self.new_obj("NSApplication")
         self.window = None
         self.view = self.new_obj("NSView")
@@ -784,7 +1115,10 @@ class CocoaStub:
         return 1
 
     def do_objc_getProtocol(self, name, *r):
-        check(cstr_at(name) == b"NSTextInputClient", "protocol")
+        check(cstr_at(name) in (b"NSTextInputClient",
+                                b"NSDraggingDestination",
+                                b"NSDraggingSource"),
+              "protocol %r" % cstr_at(name))
         return self.new_obj("Protocol")
 
     def do_class_addProtocol(self, cls, proto, *r):
@@ -893,8 +1227,10 @@ class CocoaStub:
             obj["selector"] = self.sel_names[a[0]]
             return 0
         if sel == "setArgument:atIndex:":
-            size = 32 if (obj.get("selector", "").startswith(
-                "initWithContentRect") and a[1] == 2) else 8
+            size = 32 if (a[1] == 2 and obj.get(
+                "selector", "").startswith(
+                    ("initWithContentRect",
+                     "setDraggingFrame"))) else 8
             obj["args"][a[1]] = ctypes.string_at(a[0], size)
             return 0
         if sel == "invoke":
@@ -976,6 +1312,24 @@ class CocoaStub:
             if self.events:
                 ev = self.events.pop(0)
                 return self.new_obj("NSEvent", **ev)
+            if self.menu_dnd and self.empty_stage == 0:
+                self.empty_stage = 1
+                sender = None
+                for item_id in self.menu_items:
+                    if self.objects[item_id].get("tag") == 2:
+                        sender = item_id
+                check(sender is not None, "menu item tag 2 exists")
+                self.call_imp("PirbabaGuiDelegate",
+                              "pirbabaMenuAction:",
+                              self.delegate, sender)
+                drag_sender = self.new_obj("NSDraggingInfo")
+                for imp_sel in ("draggingEntered:",
+                                "draggingUpdated:",
+                                "performDragOperation:"):
+                    ret = self.call_imp("PirbabaGuiView", imp_sel,
+                                        self.view, drag_sender)
+                    check(ret == 1, "%s returns copy" % imp_sel)
+                return 0
             if self.empty_stage == 0:
                 self.empty_stage = 1
                 self.frame_w, self.frame_h = 640, 400
@@ -1024,7 +1378,96 @@ class CocoaStub:
         if sel == "stringForType:":
             check(self.string_value(a[0])
                   == "public.utf8-plain-text", "pasteboard type get")
+            if obj.get("drop_text") is not None:
+                return self.nsstring(obj["drop_text"])
             return self.nsstring(self.clipboard_text)
+
+        if sel == "initWithTitle:":
+            obj["title"] = self.string_value(a[0])
+            obj.setdefault("items", [])
+            return self_id
+        if sel == "initWithTitle:action:keyEquivalent:":
+            obj["title"] = self.string_value(a[0])
+            obj["action"] = self.sel_names.get(a[1]) if a[1] else None
+            obj["key"] = self.string_value(a[2])
+            self.menu_items.append(self_id)
+            return self_id
+        if sel == "addItem:":
+            obj.setdefault("items", []).append(a[0])
+            return 0
+        if sel == "setSubmenu:":
+            obj["submenu"] = a[0]
+            return 0
+        if sel == "separatorItem":
+            return self.new_obj("NSMenuItem", title=None,
+                                separator=True)
+        if sel == "setTag:":
+            obj["tag"] = a[0]
+            return 0
+        if sel == "tag":
+            return obj.get("tag", 0)
+        if sel == "setTarget:":
+            obj["target"] = a[0]
+            return 0
+        if sel == "setState:":
+            obj["state"] = a[0]
+            return 0
+        if sel == "setEnabled:":
+            obj["enabled"] = a[0]
+            return 0
+        if sel == "setMainMenu:":
+            self.main_menu = a[0]
+            return 0
+        if sel == "arrayWithObjects:count:":
+            items = [struct.unpack_from(
+                "<Q", ctypes.string_at(a[0] + i * 8, 8))[0]
+                for i in range(a[1])]
+            return self.new_obj("NSArray", items=items)
+        if sel == "count":
+            return len(obj.get("items", []))
+        if sel == "objectAtIndex:":
+            return obj["items"][a[0]]
+        if sel == "registerForDraggedTypes:":
+            types = [self.string_value(t)
+                     for t in self.objects[a[0]]["items"]]
+            check(types == ["public.utf8-plain-text",
+                            "public.file-url"],
+                  "dragged types %r" % types)
+            self.registered_types = types
+            return 0
+        if sel == "unregisterDraggedTypes":
+            return 0
+        if sel == "draggingPasteboard":
+            return self.drop_pasteboard
+        if sel == "readObjectsForClasses:options:":
+            check(obj.get("drop_files") is not None,
+                  "readObjects on drop pasteboard")
+            return self.new_obj("NSArray", items=[
+                self.new_obj("NSURL", value=path)
+                for path in obj["drop_files"]])
+        if sel == "path":
+            return self.nsstring(obj["value"])
+        if sel == "currentEvent":
+            return self.new_obj("NSEvent", type=1, x=100.0, y=270.0)
+        if sel == "initWithPasteboardWriter:":
+            obj["writer"] = a[0]
+            return self_id
+        if sel == "beginDraggingSessionWithItems:event:source:":
+            items = self.objects[a[0]]["items"]
+            check(len(items) == 1, "dragging items count")
+            writer = self.objects[items[0]]["writer"]
+            self.drag_payload = self.string_value(writer)
+            check(self.drag_payload == "টানা-লেখা-42",
+                  "drag payload %r" % self.drag_payload)
+            check(a[1] != 0, "dragging session event")
+            check(a[2] == self.view, "dragging session source")
+            session = self.new_obj("NSDraggingSession")
+            self.call_imp(
+                "PirbabaGuiView",
+                "draggingSession:endedAtPoint:operation:",
+                self.view, session, 1)
+            self.drag_ended = True
+            return session
         raise SystemExit("FAIL: no Cocoa stub for selector " + sel)
 
     def invoke(self, inv):
@@ -1065,6 +1508,16 @@ class CocoaStub:
             return 0
         if sel == "setContentsScale:":
             self.contents_scale = struct.unpack("<d", args[2])[0]
+            return 0
+        if sel == "draggingLocation":
+            inv["return_bytes"] = struct.pack("<2d", 100.0, 270.0)
+            return 0
+        if sel == "setDraggingFrame:contents:":
+            rect = struct.unpack("<4d", args[2])
+            check(abs(rect[2] - 100.0) < 0.1
+                  and abs(rect[3] - 20.0) < 0.1
+                  and rect[0] == 0.0 and rect[1] == 0.0,
+                  "dragging frame %r" % (rect,))
             return 0
         raise SystemExit("FAIL: no Cocoa invoke stub for " + sel)
 
@@ -1229,6 +1682,35 @@ def verify_macho(path, expected):
                          "windowShouldClose:",
                          stub.delegate, stub.window)
     check(veto in (0, 1), "windowShouldClose: returns %r" % veto)
+    for cname, sname in (
+            ("PirbabaGuiDelegate", "pirbabaMenuAction:"),
+            ("PirbabaGuiView", "draggingEntered:"),
+            ("PirbabaGuiView", "performDragOperation:"),
+            ("PirbabaGuiView",
+             "draggingSession:endedAtPoint:operation:")):
+        check((cname, sname) in stub.imps,
+              "IMP %s %s registered" % (cname, sname))
+    check(stub.registered_types == ["public.utf8-plain-text",
+                                    "public.file-url"],
+          "registerForDraggedTypes %r" % stub.registered_types)
+    if stub.menu_dnd:
+        check(stub.main_menu is not None, "setMainMenu called")
+        main_items = stub.objects[stub.main_menu]["items"]
+        titles = [stub.objects[i].get("title") for i in main_items]
+        check(titles == ["Pirbaba", "ফাইল", "সম্পাদনা"],
+              "main menu titles %r" % titles)
+        file_menu = stub.objects[main_items[1]]["submenu"]
+        file_titles = [stub.objects[i].get("title")
+                       for i in stub.objects[file_menu]["items"]]
+        check(file_titles == ["খোলো", None, "বন্ধ"],
+              "file menu titles %r" % file_titles)
+        item3 = [stub.objects[i] for i in stub.menu_items
+                 if stub.objects[i].get("tag") == 3][0]
+        check(item3.get("state") == 1, "menu check state")
+        check(item3.get("enabled") == 0, "menu enable state")
+        check(stub.drag_ended, "dragging session ended IMP")
+        check(stub.drag_payload == "টানা-লেখা-42",
+              "drag payload %r" % stub.drag_payload)
     print("ok macho cocoa host-stub: %d objc/C calls, title=%r, "
           "rect=%r scale=%s, present %dx%d pixels exact, "
           "clipboard exact, main=%d (not a macOS run)"

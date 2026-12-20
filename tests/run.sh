@@ -170,7 +170,7 @@ if command -v Xvfb >/dev/null 2>&1; then
 else
   echo "skip X11 window tests (no Xvfb)"
 fi
-# depth11 platform backends: proper packages
+# depth11/12 platform backends: proper packages
 # (packages/gui_win32, packages/gui_cocoa) imported via
 # mod/use path dependencies -- no cat splice anywhere.
 # Fetch vendors the package, build PE/Mach-O, host-stub
@@ -179,7 +179,7 @@ fi
 fetch_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null)
 }
-for pkg in examples/win32_hello examples/cocoa_hello examples/platform_parity; do
+for pkg in examples/win32_hello examples/cocoa_hello examples/platform_parity examples/platform_menu_dnd; do
   if fetch_pkg "$pkg"; then pass=$((pass+1)); echo "ok fetch $pkg (platform package)"
   else fail=$((fail+1)); echo "FAIL fetch $pkg"; fi
 done
@@ -200,8 +200,16 @@ if "$PIRBABA" build --target macos examples/platform_parity/cocoa.prr "$TMP/coco
   pass=$((pass+1)); echo "ok build cocoa parity (Bangla/Banglish named API)"
 else fail=$((fail+1)); echo "FAIL build cocoa parity"; cat "$TMP/out"; fi
 check "cocoa parity + event translation host-stub" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_parity.macho" 42
-check "platform fn budget headroom (win32 104, cocoa 105, of 512)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('packages/gui_win32/src/lib.prr','packages/gui_cocoa/src/lib.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
+if "$PIRBABA" build --target windows examples/platform_menu_dnd/win32.prr "$TMP/menu_dnd.exe" >"$TMP/out" 2>&1; then
+  pass=$((pass+1)); echo "ok build win32 menu+dnd (PE, OLE drop target)"
+else fail=$((fail+1)); echo "FAIL build win32 menu+dnd"; cat "$TMP/out"; fi
+check "win32 menu+dnd host-stub (menu labels/WM_COMMAND/OLE enter-drop/DoDragDrop payload)" 0 env PIRBABA_STUB_MENU_DND=1 python3 tests/platform_verify.py pe "$TMP/menu_dnd.exe" 42
+if "$PIRBABA" build --target macos examples/platform_menu_dnd/cocoa.prr "$TMP/menu_dnd.macho" >"$TMP/out" 2>&1; then
+  pass=$((pass+1)); echo "ok build cocoa menu+dnd (Mach-O, NSMenu/dragging)"
+else fail=$((fail+1)); echo "FAIL build cocoa menu+dnd"; cat "$TMP/out"; fi
+check "cocoa menu+dnd host-stub (NSMenu titles/action IMP/dragging IMPs/session)" 0 env PIRBABA_STUB_MENU_DND=1 python3 tests/platform_verify.py macho "$TMP/menu_dnd.macho" 42
+check "platform fn budget headroom (win32 179, cocoa 161, of 512)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('packages/gui_win32/src/lib.prr','packages/gui_cocoa/src/lib.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
 check "no splice cat in run.sh/docs/examples" 1 grep -rn "cat src/platfor[m]" tests/run.sh docs/BACKENDS.md README.md examples/win32_hello examples/cocoa_hello examples/platform_parity packages
-check "event kinds 11-16 trilingual consts" 0 grep -q "GUI_EV_DRAG_DROP: i64 = 16" src/lib.prr
+check "event kinds 11-17 trilingual consts" 0 grep -q "GUI_EV_MENU: i64 = 17" src/lib.prr
 echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

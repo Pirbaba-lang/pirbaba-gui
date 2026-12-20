@@ -1,0 +1,74 @@
+// Cocoa depth12 menu + drag-and-drop asserts.
+// Host-stub fires the menu action IMP (tag 2), then
+// draggingEntered/Updated/performDragOperation with
+// Bangla text + 2 files, and ends the outgoing dragging
+// session with copy.
+use gui_cocoa;
+static md_clip: [u8; 128];
+static md_buf: [u8; 512];
+fn main() -> i64 {
+  if window_backend() != 4 { return 1; }
+  if window_open("Hello Pirbaba GUI", 480, 320) != 1 { return 2; }
+  let f: i64 = window_fill(4281479732);
+  let r: i64 = window_rect(32, 40, 180, 90, 4294934528);
+  let sp: i64 = window_set_pixel(10, 10, 4294967295);
+  if window_present() != 1 { return 3; }
+  if window_clipboard_set("pirbaba-cocoa-42") != 1 { return 4; }
+  if window_clipboard_get(md_clip, 128) != 16 { return 5; }
+  if window_scale_milli() != 2000 { return 38; }
+  // Banglish menu surface
+  if janala_menu_shuru() != 1 { return 6; }
+  if janala_upomenu_shuru("ফাইল") != 1 { return 7; }
+  if janala_menu_pod(1, "খোলো") != 1 { return 8; }
+  if janala_menu_bibhajok() != 1 { return 9; }
+  if janala_menu_pod(2, "বন্ধ") != 1 { return 10; }
+  if janala_upomenu_shesh() != 1 { return 11; }
+  if janala_upomenu_shuru("সম্পাদনা") != 1 { return 12; }
+  if janala_menu_pod(3, "টিক") != 1 { return 13; }
+  if janala_upomenu_shesh() != 1 { return 14; }
+  if janala_menu_shesh() != 1 { return 15; }
+  if janala_menu_tik(3, 1) != 1 { return 16; }
+  if janala_menu_sokriyo(3, 0) != 1 { return 17; }
+  if janala_menu_tik(99, 1) != 0 { return 18; }
+  let mut seen: i64 = 0;
+  let mut polls: i64 = 0;
+  while polls < 40 {
+    let kind: i64 = window_poll(50);
+    polls = polls + 1;
+    if kind == 17 {
+      if window_event_key() != 2 { return 19; }
+      seen = seen + 1;
+    }
+    if kind == 13 {
+      if window_event_x() != 100 { return 20; }
+      if window_event_y() != 50 { return 21; }
+      seen = seen + 2;
+    }
+    if kind == 14 { seen = seen + 4; }
+    if kind == 16 {
+      if window_event_x() != 100 { return 22; }
+      if window_event_y() != 50 { return 23; }
+      seen = seen + 8;
+    }
+    if seen == 15 { polls = 40; }
+  }
+  if seen != 15 { return 24; }
+  // Bangla drop getters
+  if জানালা_ফেলা_লেখা(md_buf, 512) != 31 { return 25; }
+  if load8(md_buf, 0) != 224 { return 26; }
+  if জানালা_ফেলা_ধরন(md_buf, 512) != 24 { return 27; }
+  if load8(md_buf, 0) != 116 { return 28; }
+  if জানালা_ফেলা_ফাইল_সংখ্যা() != 2 { return 29; }
+  if জানালা_ফেলা_ফাইল_এ(0, md_buf, 512) != 24 { return 30; }
+  if load8(md_buf, 0) != 47 { return 31; }
+  if জানালা_ফেলা_ফাইল_এ(1, md_buf, 512) != 23 { return 32; }
+  if জানালা_ফেলা_ফাইল_এ(2, md_buf, 512) != 0 { return 33; }
+  if জানালা_টানা_শুরু("টানা-লেখা-42") != 1 { return 34; }
+  // Real macOS ends the session asynchronously (state 1
+  // until endedAtPoint); the host-stub ends it inline.
+  if জানালা_টানা_অবস্থা() == 0 { return 35; }
+  if জানালা_টানা_অবস্থা() == 3 { return 36; }
+  let c: i64 = window_close();
+  if window_is_open() != 0 { return 37; }
+  return 42;
+}
