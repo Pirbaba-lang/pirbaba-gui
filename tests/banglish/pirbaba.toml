@@ -1,0 +1,8 @@
+[package]
+name = "gui_test_banglish"
+version = "0.1.0"
+entry = "main.prr"
+output = "gui_test_banglish"
+
+[dependencies]
+gui = { path = "../.." }

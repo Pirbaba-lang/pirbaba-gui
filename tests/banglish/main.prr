@@ -1,0 +1,34 @@
+byabohar std;
+byabohar gui;
+// Banglish API parity test: canvas, text, button, candles, layout.
+kaj mul() -> songkhya {
+  dhoro th: thim = thim_ondhokar();
+  dhoro bodlano k: kyanbhas = kyanbhas_notun(320, 200);
+  dhoro a: songkhya = kyanbhas_bhorao(&k, th.bg);
+  dhoro b: songkhya = kyanbhas_lekha(&k, 8, 8, "Banglish GUI", th.fg);
+  jodi b <= 0 { ferot 1; }
+  dhoro bodlano bo: botam = botam_notun(8, 40, 120, 32, "Keno");
+  dhoro c: songkhya = botam_anko(&k, &bo, &th);
+  dhoro bodlano niche: ghotona = ghotona { kind: GHOTONA_MOUSE_NICHE, x: 20, y: 50, key: 0, button: 1, w: 0, h: 0 };
+  dhoro d: songkhya = botam_ghotona(&bodlano bo, &niche);
+  dhoro bodlano upore: ghotona = ghotona { kind: GHOTONA_MOUSE_UPORE, x: 20, y: 50, key: 0, button: 1, w: 0, h: 0 };
+  dhoro e: songkhya = botam_ghotona(&bodlano bo, &upore);
+  jodi e != 1 { ferot 2; }
+  dhoro bodlano mom: vektor<mombati> = vektor_notun::<mombati>();
+  dhoro vi: songkhya = vektor_shuru(&bodlano mom);
+  dhoro bodlano m1: mombati = mombati { o: 100, h: 120, l: 90, c: 115 };
+  dhoro p1: songkhya = vektor_dhokao_dhar(&bodlano mom, &m1);
+  dhoro bodlano m2: mombati = mombati { o: 115, h: 118, l: 95, c: 98 };
+  dhoro p2: songkhya = vektor_dhokao_dhar(&bodlano mom, &m2);
+  dhoro elaka: ayotokhetro = ayotokhetro { x: 8, y: 90, w: 300, h: 100 };
+  dhoro f: songkhya = mombati_anko(&k, &elaka, &mom, &th);
+  jodi f != 2 { ferot 3; }
+  dhoro bodlano saj: sajano = sajano_sari(0, 0, 4);
+  dhoro r: ayotokhetro = sajano_porer(&bodlano saj, 50, 10);
+  jodi r.x != 0 { ferot 4; }
+  dhoro r2: ayotokhetro = sajano_porer(&bodlano saj, 50, 10);
+  jodi r2.x != 54 { ferot 5; }
+  dhoro g: songkhya = kyanbhas_ppm_rakho(&k, "banglish_test.ppm");
+  jodi g != 1 { ferot 6; }
+  ferot 42;
+}

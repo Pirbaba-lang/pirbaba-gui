@@ -1,0 +1,1807 @@
+use std;
+const GUI_EV_NONE: i64 = 0;
+const GUI_EV_EXPOSE: i64 = 1;
+const GUI_EV_CLOSE: i64 = 2;
+const GUI_EV_KEY: i64 = 3;
+const GUI_EV_MOUSE_DOWN: i64 = 4;
+const GUI_EV_MOUSE_UP: i64 = 5;
+const GUI_EV_MOUSE_MOVE: i64 = 6;
+const GUI_EV_RESIZE: i64 = 7;
+স্থির ঘটনা_নেই: সংখ্যা = ০;
+স্থির ঘটনা_দেখা: সংখ্যা = ১;
+স্থির ঘটনা_বন্ধ: সংখ্যা = ২;
+স্থির ঘটনা_চাবি: সংখ্যা = ৩;
+স্থির ঘটনা_মাউস_নিচে: সংখ্যা = ৪;
+স্থির ঘটনা_মাউস_উপরে: সংখ্যা = ৫;
+স্থির ঘটনা_মাউস_নড়া: সংখ্যা = ৬;
+স্থির ঘটনা_মাপ_বদল: সংখ্যা = ৭;
+sthir GHOTONA_NEI: songkhya = 0;
+sthir GHOTONA_DEKHA: songkhya = 1;
+sthir GHOTONA_BONDHO: songkhya = 2;
+sthir GHOTONA_CHABI: songkhya = 3;
+sthir GHOTONA_MOUSE_NICHE: songkhya = 4;
+sthir GHOTONA_MOUSE_UPORE: songkhya = 5;
+sthir GHOTONA_MOUSE_NORA: songkhya = 6;
+sthir GHOTONA_MAP_BODOL: songkhya = 7;
+// Pirbaba GUI library, first slice (EN core; Bangla + Banglish
+// 1:1:1 surfaces follow in this file).
+//
+// Platform: raw X11 protocol over the unix socket
+// (/tmp/.X11-unix/X<n> from $DISPLAY), no libX11, no FFI -- per
+// the target spec in README.md. MIT-MAGIC-COOKIE-1 auth from
+// ~/.Xauthority is supported. Software framebuffer renderer;
+// PutImage (ZPixmap) presents the canvas. Headless rendering to
+// PPM needs no display at all.
+//
+// Text: embedded 16x16 bitmap glyphs, ASCII 32..126 (DejaVu
+// Sans Mono derived) and Bangla U+0980..U+09FF (Noto Sans
+// Bengali derived), rasterized at authoring time. HONEST LIMIT:
+// no shaping -- conjuncts, vowel-sign reordering (e.g. ি) and
+// ligatures are NOT formed; each codepoint draws its own glyph
+// cell in logical order. That is readable for isolated words in
+// tests, not correct Bangla typesetting. Shaping is the named
+// hard problem for a later slice; it is not faked here.
+//
+// Not yet: Wayland, Windows, macOS, GPU, image blit, timers,
+// tabs/table/slider/checkbox, clipboard, IME.
+
+struct Canvas { priv st: i64 }
+struct Window { priv st: i64 }
+struct Button { priv st: i64 }
+struct TextInput { priv st: i64 }
+struct Layout { priv st: i64 }
+struct Rect { x: i64, y: i64, w: i64, h: i64 }
+struct GuiEvent { kind: i64, x: i64, y: i64, key: i64, button: i64, w: i64, h: i64 }
+struct Theme { bg: i64, panel: i64, fg: i64, muted: i64, accent: i64, up: i64, down: i64, border: i64 }
+struct Candle { o: i64, h: i64, l: i64, c: i64 }
+
+
+// ---------- small helpers ----------
+fn gui_rec(slots: i64) -> i64 {
+  let p: i64 = std_alloc(slots * 8);
+  if p == 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < slots { unsafe { store64(p, i, 0); } i = i + 1; }
+  return p;
+}
+fn gui_get(p: i64, i: i64) -> i64 { unsafe { return load64(p, i); } }
+fn gui_set(p: i64, i: i64, v: i64) -> i64 { unsafe { store64(p, i, v); } return v; }
+fn gui_abs(v: i64) -> i64 { if v < 0 { return 0 - v; } return v; }
+fn gui_min(a: i64, b: i64) -> i64 { if a < b { return a; } return b; }
+fn gui_max(a: i64, b: i64) -> i64 { if a > b { return a; } return b; }
+
+fn color_rgb(r: i64, g: i64, b: i64) -> i64 {
+  return (r % 256) * 65536 + (g % 256) * 256 + (b % 256);
+}
+
+fn gui_pow2(n: i64) -> i64 {
+  let mut v: i64 = 1;
+  let mut i: i64 = 0;
+  while i < n { v = v * 2; i = i + 1; }
+  return v;
+}
+fn gui_push_i64(s: &mut String, v: i64) -> bool {
+  if v == 0 { return string_push_str(s, "0"); }
+  let mut n: i64 = v;
+  let mut digits: String = string_new();
+  let di: i64 = string_init(&mut digits);
+  while n > 0 {
+    let d: bool = string_push_byte(&mut digits, 48 + n % 10);
+    n = n / 10;
+  }
+  let mut i: i64 = string_len(&digits) - 1;
+  while i >= 0 {
+    let b: i64 = string_byte_at(&digits, i);
+    let p: bool = string_push_byte(s, b);
+    i = i - 1;
+  }
+  return true;
+}
+fn gui_cstr(s: &str) -> i64 {
+  let p: i64 = std_alloc(s.len() + 8);
+  let mut i: i64 = 0;
+  while i < s.len() {
+    unsafe { store8(p, i, load8(str_ptr(s), i)); }
+    i = i + 1;
+  }
+  unsafe { store8(p, s.len(), 0); }
+  return p;
+}
+fn gui_write_all(fd: i64, ptr: i64, n: i64) -> i64 {
+  let mut done: i64 = 0;
+  while done < n {
+    let mut w: i64 = 0; unsafe { w = syscall(1, fd, ptr + done, n - done); }
+    if w <= 0 { return done; }
+    done = done + w;
+  }
+  return done;
+}
+fn gui_read_exact(fd: i64, ptr: i64, n: i64) -> i64 {
+  let mut done: i64 = 0;
+  while done < n {
+    let mut r: i64 = 0; unsafe { r = syscall(0, fd, ptr + done, n - done); }
+    if r <= 0 { return done; }
+    done = done + r;
+  }
+  return done;
+}
+fn gui_tz(v: i64) -> i64 {
+  let mut n: i64 = 0;
+  let mut x: i64 = v;
+  if x == 0 { return 0; }
+  while x % 2 == 0 { x = x / 2; n = n + 1; }
+  return n;
+}
+// ---------- canvas / software renderer ----------
+// rec: 0 pixels ptr, 1 w, 2 h
+fn canvas_new(w: i64, h: i64) -> Canvas {
+  let rec: i64 = gui_rec(4);
+  if rec == 0 { return Canvas { st: 0 }; }
+  let px: i64 = std_alloc(w * h * 8);
+  let a: i64 = gui_set(rec, 0, px);
+  let b: i64 = gui_set(rec, 1, w);
+  let c: i64 = gui_set(rec, 2, h);
+  let d: i64 = gui_set(rec, 3, 1);
+  return Canvas { st: rec };
+}
+fn canvas_free(cv: &mut Canvas) -> i64 {
+  if cv.st == 0 { return 0; }
+  let f1: i64 = std_free(gui_get(cv.st, 0));
+  let f2: i64 = std_free(cv.st);
+  cv.st = 0;
+  return 1;
+}
+fn canvas_width(cv: &Canvas) -> i64 { if cv.st == 0 { return 0; } return gui_get(cv.st, 1); }
+fn canvas_height(cv: &Canvas) -> i64 { if cv.st == 0 { return 0; } return gui_get(cv.st, 2); }
+fn canvas_set_pixel(cv: &Canvas, x: i64, y: i64, color: i64) -> i64 {
+  if cv.st == 0 { return 0; }
+  let w: i64 = gui_get(cv.st, 1);
+  let h: i64 = gui_get(cv.st, 2);
+  if x < 0 { return 0; }
+  if y < 0 { return 0; }
+  if x >= w { return 0; }
+  if y >= h { return 0; }
+  unsafe { store64(gui_get(cv.st, 0), y * w + x, color); }
+  return 1;
+}
+fn canvas_pixel(cv: &Canvas, x: i64, y: i64) -> i64 {
+  if cv.st == 0 { return 0 - 1; }
+  let w: i64 = gui_get(cv.st, 1);
+  let h: i64 = gui_get(cv.st, 2);
+  if x < 0 { return 0 - 1; }
+  if y < 0 { return 0 - 1; }
+  if x >= w { return 0 - 1; }
+  if y >= h { return 0 - 1; }
+  unsafe { return load64(gui_get(cv.st, 0), y * w + x); }
+}
+fn canvas_set_text_scale(cv: &Canvas, scale: i64) -> i64 {
+  if cv.st == 0 { return 0; }
+  if scale < 1 { return 0; }
+  let s: i64 = gui_set(cv.st, 3, scale);
+  return scale;
+}
+fn canvas_fill(cv: &Canvas, color: i64) -> i64 {
+  if cv.st == 0 { return 0; }
+  let n: i64 = gui_get(cv.st, 1) * gui_get(cv.st, 2);
+  let mut i: i64 = 0;
+  while i < n { unsafe { store64(gui_get(cv.st, 0), i, color); } i = i + 1; }
+  return 1;
+}
+fn canvas_rect(cv: &Canvas, x: i64, y: i64, w: i64, h: i64, color: i64) -> i64 {
+  let mut yy: i64 = y;
+  while yy < y + h {
+    let mut xx: i64 = x;
+    while xx < x + w { let s: i64 = canvas_set_pixel(cv, xx, yy, color); xx = xx + 1; }
+    yy = yy + 1;
+  }
+  return 1;
+}
+fn canvas_rect_outline(cv: &Canvas, x: i64, y: i64, w: i64, h: i64, color: i64) -> i64 {
+  let a: i64 = canvas_rect(cv, x, y, w, 1, color);
+  let b: i64 = canvas_rect(cv, x, y + h - 1, w, 1, color);
+  let c: i64 = canvas_rect(cv, x, y, 1, h, color);
+  let d: i64 = canvas_rect(cv, x + w - 1, y, 1, h, color);
+  return 1;
+}
+fn canvas_line(cv: &Canvas, x0: i64, y0: i64, x1: i64, y1: i64, color: i64) -> i64 {
+  let mut x: i64 = x0;
+  let mut y: i64 = y0;
+  let dx: i64 = gui_abs(x1 - x0);
+  let dy: i64 = 0 - gui_abs(y1 - y0);
+  let mut sx: i64 = 1;
+  if x0 > x1 { sx = 0 - 1; }
+  let mut sy: i64 = 1;
+  if y0 > y1 { sy = 0 - 1; }
+  let mut err: i64 = dx + dy;
+  let mut guard: i64 = 0;
+  while guard < 100000 {
+    let s: i64 = canvas_set_pixel(cv, x, y, color);
+    if x == x1 { if y == y1 { return 1; } }
+    let e2: i64 = err * 2;
+    if e2 >= dy { err = err + dy; x = x + sx; }
+    if e2 <= dx { err = err + dx; y = y + sy; }
+    guard = guard + 1;
+  }
+  return 1;
+}
+fn canvas_circle(cv: &Canvas, cx: i64, cy: i64, r: i64, color: i64) -> i64 {
+  let mut y: i64 = cy - r;
+  while y <= cy + r {
+    let mut x: i64 = cx - r;
+    while x <= cx + r {
+      let ddx: i64 = x - cx;
+      let ddy: i64 = y - cy;
+      if ddx * ddx + ddy * ddy <= r * r { let s: i64 = canvas_set_pixel(cv, x, y, color); }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return 1;
+}
+fn canvas_circle_outline(cv: &Canvas, cx: i64, cy: i64, r: i64, color: i64) -> i64 {
+  let mut x: i64 = r;
+  let mut y: i64 = 0;
+  let mut err: i64 = 0;
+  while x >= y {
+    let a1: i64 = canvas_set_pixel(cv, cx + x, cy + y, color);
+    let a2: i64 = canvas_set_pixel(cv, cx + y, cy + x, color);
+    let a3: i64 = canvas_set_pixel(cv, cx - y, cy + x, color);
+    let a4: i64 = canvas_set_pixel(cv, cx - x, cy + y, color);
+    let a5: i64 = canvas_set_pixel(cv, cx - x, cy - y, color);
+    let a6: i64 = canvas_set_pixel(cv, cx - y, cy - x, color);
+    let a7: i64 = canvas_set_pixel(cv, cx + y, cy - x, color);
+    let a8: i64 = canvas_set_pixel(cv, cx + x, cy - y, color);
+    y = y + 1;
+    err = err + 2 * y + 1;
+    if 2 * (err - x) + 1 > 0 { x = x - 1; err = err - 2 * x + 1; }
+  }
+  return 1;
+}
+
+// ---------- text (bitmap font, no shaping: see header) ----------
+fn gui_font_alpha() -> &str { return "#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}"; }
+fn gui_font_ascii() -> &str { return "############################################################;h#;h#;h#;h#;h#;h####;h#;h######################1F$1F$1F$1F$#################################5V#Wb#t[#9$'G/$1F$O%+n<&l;%l;%########################`t$QB&)&&=i$Ay#b(#rL%`t$#####################WS&YT'YT'^e&;h#tM&=B#=B#nJ######################`t$)&&%$$SQ$pr%IH)5:)-6%nq$#####################;h#;h#;h#;h###############################h9#h9#;h#QP#QP#QP#QP#QP#QP#;h#h9#h9#############SQ$QP#;h#;h#h9#h9#h9#h9#;h#;h#QP#SQ$##################QP#[d%`t$`t$[d%QP##################################;h#;h#;h#O%+;h#;h#;h##############################################;h#;h#QP#QP###############################`t$###################################################;h#;h######################)4#E.#/E#h9#;h#QP#QP#SQ$%$$)&&'%%###############`t$K1&-6%f*%#p%f*%-6%K1&`t$#####################Ak&h9#h9#h9#h9#h9#h9#h9#Cz$#####################`t$I0%)4#)4#/E#;h#SQ$)&&G|&#####################`t$I0%)4#E.#`t$)4#)4#-6%`t$#####################/E#^s#t[#G/$K1&I0%G|&E.#E.######################dv&)&&)&&dv&E.#)4#)4#I0%dv&#####################`t$)&&'%%dv&/7&f*%f*%/7&`t$#####################G|&)4#E.#/E#h9#;h#;h#QP#SQ$#####################`t$/7&-6%/7&`t$/7&f*%/7&`t$#####################`t$K1&-6%-6%/7&Cz$)4#E.#=i$###########################;h#;h##########;h#;h############################;h#;h##########;h#;h#QP#QP######################b(#^s#WS&WS&^s#b(##################################O%+######O%+#################################/))Ak&nJ#nJ#Ak&/))########################`t$+5$)4#/E#;h#QP####QP#QP######################`t$h+&f*%?'*/^'/^'/^'?'*'%%)&&^s################;h#;h#`t$1F$G/$/7&G|&f*%`1)#####################dv&-6%-6%-6%dv&-6%f*%-6%dv&#####################^s#d)$)&&'%%'%%'%%)&&d)$^s######################Ak&3G%-6%-6%f*%f*%-6%3G%Ak&#####################G|&)&&)&&)&&G|&)&&)&&)&&G|&#####################G|&)&&)&&)&&G|&)&&)&&)&&)&&#####################`t$h+&'%%'%%rL%f*%f*%h+&`t$#####################f*%f*%f*%f*%G|&f*%f*%f*%f*%#####################G|&;h#;h#;h#;h#;h#;h#;h#G|&#####################`t$E.#E.#E.#E.#E.#E.#3G%Ak&#####################f*%I0%l;%WS&Ak&l;%3G%-6%W-%#####################)&&)&&)&&)&&)&&)&&)&&)&&G|&#####################7;*7;*7;*-u*+t)+t)n.)n.)n.)#####################h+&h+&;Y&9X%#p%OA%rL%-6%-6%#####################`t$/7&-6%f*%f*%f*%-6%/7&`t$#####################dv&/7&h+&h+&/7&dv&)&&)&&)&&#####################`t$/7&-6%f*%f*%f*%-6%/7&`t$/E#E.################dv&-6%-6%-6%dv&3G%-6%f*%W-%#####################`t$K1&'%%)&&`t$)4#b(#-6%`t$#####################A(+;h#;h#;h#;h#;h#;h#;h#;h######################f*%f*%f*%f*%f*%f*%-6%/7&`t$#####################n.)f*%-6%K1&G/$1F$`t$;h#;h######################[/'`1)`1)+t)#p%#p%tM&/7&/7&#####################f*%/7&`t$;h#;h#`t$G/$/7&n.)#####################n.)/7&G/$`t$;h#;h#;h#;h#;h######################G|&)4#E.#/E#;h#QP#%$$)&&9$'###############^s#QP#QP#QP#QP#QP#QP#QP#QP#QP#QP#^s###################'%%)&&%$$SQ$QP#QP#;h#h9#/E#E.#)4##########=i$h9#h9#h9#h9#h9#h9#h9#h9#h9#h9#=i$##################;h#`t$K1&f*%#####################################################################A(+#########SQ$QP####################################################`t$-6%)4#Cz$-6%-6%G|&###############'%%'%%'%%'%%dv&/7&h+&h+&h+&/7&dv&###########################^s#d)$)&&)&&)&&d)$^s################)4#)4#)4#)4#Cz$/7&-6%-6%-6%/7&Cz$###########################`t$/7&f*%G|&'%%h+&`t$###############nJ#;h#QP#QP#G|&QP#QP#QP#QP#QP#QP############################Cz$/7&-6%-6%-6%/7&Cz$)4#E.#=i$######)&&)&&)&&)&&dv&/7&/7&/7&/7&/7&/7&###############;h##########=i$;h#;h#;h#;h#;h#G|&###############h9##########=i$h9#h9#h9#h9#h9#h9#h9#;h#WS&######)&&)&&)&&)&&/7&5H&Ak&Ak&5H&/7&h+&###############WS&QP#QP#QP#QP#QP#QP#QP#QP#;h#nJ############################G|&#p%#p%#p%#p%#p%#p%###########################dv&/7&/7&/7&/7&/7&/7&###########################`t$/7&-6%f*%-6%/7&`t$###########################dv&/7&h+&h+&h+&/7&dv&'%%'%%'%%##################Cz$/7&-6%-6%-6%/7&Cz$)4#)4#)4###################Cz$SQ$SQ$SQ$SQ$SQ$SQ$###########################`t$K1&)&&`t$)4#-6%`t$#####################QP#QP#G|&QP#QP#QP#QP#QP#Ay############################/7&/7&/7&/7&/7&/7&Cz$###########################f*%-6%K1&G/$`t$;h#;h############################[/'`1)+t)#p%G|&tM&K1&###########################/7&G/$;h#;h#`t$G/$f*%###########################f*%/7&G/$G/$`t$;h#;h#;h#QP#WS&##################G|&E.#/E#;h#SQ$%$$G|&###############nJ#;h#;h#;h#;h#WS&QP#;h#;h#;h#;h#nJ#############;h#;h#;h#;h#;h#;h#;h#;h#;h#;h#;h#;h#;h##########WS&QP#;h#;h#;h#nJ#;h#;h#;h#;h#QP#WS&##############################;Y&nJ###################"; }
+fn gui_font_bn() -> &str { return "#########=i$5H&I0%I0%dv&E.#E.#E.#)4################t[#5V#nJ#######UR%###E.#'%%QP############################)$#Y$#1T%)$#l/#-&%rP#3##########################)$#Y$#1T%)$#K/##'%-R#)$###################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&#########################++M:#`Q)'E%[)&jZ$M{#d#######################'##1++`K#3I)G?%`)&9]$Q{#h##############+''+''Ak&/E#O%+=i$3G%I0%/E#Ak&;h#)4#############'%%'%%G|&b(#h)+)&&rs&dO%=B#pr%)Z$p%#############'%%'%%Cz$S+#h)+h9#fB)AD%KK%=($ET$Ay#############%$$SQ$Y}#I$#n*+)4#pj)hf%n]&#j$Ct#+O######################G)#+|%Cf&SK#xW$jZ$xr#56#b(######################'%%'%%)&&`t$)4#-]&AD%zm#^s###################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&########################v6#GI#bi#fk%YH%M&%[#%;'#############h9#/E#'9#)$#;7#+?#Gj#YH%M&%M&%[#%;'###################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&########################v6#%>#Wn%AD%A*&K%$jT#`M#############h9#/E#'9#)$#;7#7E)=o%AD%O'&K%$jT#`M#########################n*+)4#Y}#W3&12&vw#/E#E.######################p%#Wn%lb&|G#/l$ET$|G#v6#S+######################b(#9s$-6%;Y&zm#7W$d)$b(#b(#########################A(+f*%f*%7W$h+&;Y&nJ#)4#########################pK$nq$E{%AD%/Q%O'&ET$3|#########################A(+)&&)&&bu%-6%-6%3G%=i$########################h)+)&&G|&%J%/l$S+#Cz$v6##########################++`M#fs)5s%lQ&KU$Gz#C#######################I$#=}*l/#)u#Ea&S7%rg$GI#l/#########################18#EJ#ri#vk%WI%d'%[#%;'#############+''+''dv&E.#A(+'%%3G%-6%-6%I0%3G%=i$############%$$%$$%$$%$$A(+;h#^s#Wb#7W$p/*-6%`t$########################h)+h9#fB)AD%KK%=($ET$Ay#########################A(+'%%3G%-6%-6%I0%3G%=i$#####################b(#rs&rL%5:)h+&b(#b(#b(#b(#########################h)+###zP)^>%A*&ET$Ay#########################b(#=u&WE)OA%7W$;Y&zm#)4#b(#########################A(+'%%rL%E{%/7&I0%)4#b(#########################Kf$/7&Cz$/7&/7&Ay#nJ#)4#########################A(+b(#b(#G|&rL%-6%b(#b(###################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&#####################p%#^y$z8%fP&-k#ET$p%#p%#p%#########################n*+%0&3[#xW$M,&CY$nJ#)4#########################A(+)4#Cz$/7&/7&Ay#nJ#)4#########################M*+###xv)dO%?)%=($ET$Ay#########################A(+h+&7W$7W$rL%-6%h+&b(#########################A(+h+&5V#7W$h+&|n$nJ#)4#########################A(+)4#Cz$/7&/7&Ay#nJ#+5$##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&########################M*+p%#Oh&^>%^>%v(&p%#p%###################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&#####################S+#h)+)Z$)Z$AD%S+#S+#S+#S+#########################A(+h+&zm#Yc$h+&|n$nJ#)4#########################h)+v(&Ie#lp#CS#IV&p%#p%#########################O%+%$$Ak&3G%E.#Ak&SQ$/E#b(################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##############################UR%###E.#'%%QP#######QP###################`W*SQ$dv&I0%E.#Ak&SQ$/E#b(###################I$#A(#I$#|S%I$#l/#M&%xQ#I$#############`t$Y.&U*)'%%`W*'%%OA%'%%M&%l;%f*%'%%############G|&`1)hl&l/#A(#I$#|S%I$#l/#M&%xQ#I$###############################UR%###E.#'%%QP####`t$tM&/l$#####################UR%###E.#'%%QP#E.#^s#'Y#)u######################UR%###E.#'%%QP####^s#=i$nJ######################UR%###E.#'%%QP####^s#=i$Ay#=i$######G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&########################;h#%$$1,%'%%G%%f*%M&%=i$############+''+''`W*;h#;h#%$$1,%'%%G%%f*%M&%=i$##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&#####################+##Yh#-$$9,%/%%O%%n*%U&%Ei$############b(#S+#Y(#+##Yh#-$$9,%/%%O%%n*%U&%Ei$##############################UR%###E.#'%%QP####E.#)4#S+################=i$I0%K1&Ak&)&&;h#)4#b(###################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&############%$$SQ$Y}#I$#A(#I$#|S%I$#l/#M&%xQ#I$###################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&########################h)+h9#fB)AD%KK%=($ET$Ay####h9###################A(+'%%3G%-6%-6%I0%3G%=i$###QP#############G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&########################A(+h+&5V#7W$h+&|n$nJ#+5$#####################G)#+|%Cf&SK#xW$jZ$xr#56#b(#)4#/E#z,#############'%%'%%)&&`t$)4#-]&AD%zm#^s#;h#Yc$pK$;h###################UR%###E.#'%%QP####/E#zm#K?#/E###################UR%###E.#'%%QP####)4#ML&f(*K#)######G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&##################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&###########################`t$/7&f*%f*%K1&`t$###########################%$$%$$SQ$;h#E.#G/$G/$`t$########################%$$SQ$^s#)4#E.#Ak&^s#)4############################^s#dh)9X%f*%h+&d)$^s#########################`t$-6%-6%`t$5H&f*%-6%`t$########################/E#^s#/7&I0%l;%l;%/7&Cz$###########################SQ$QP#dh)E{%f*%d)$^s#########################=i$K1&I0%I0%`t$E.#E.#)4#########################/))'%%'%%G|&3G%I0%3G%=i$########################'%%/))Ak&nJ#;Y&A])Wb#`t$########################A(+)4#Cz$G|&tM&Ay#nJ#)4#########################A(+)4#Cz$/7&/7&Ay#tM&Wb############################'%%WS&;h#/E#E.#########################1**%$$%$$9$'%$$+5$d)$d)$+5$^s###############################E.#/E#;h#WS&'%%##############################p%#-]&#p%^s#;h###############################;'#;'#IV&^>%lp#;Y&I0%Ak&########################)&&)&&)&&)&&)&&)&&)&&)&&########################'%%)&&/7&tM&;Y&d)$S+#p%############################=i$3G%3G%=i$###########################p%#S+##p%/7&`t$################################################)&&'%%'%%)&&%$$QP#h9#########################x^%I0%=i$###QP#;h#E.#########################WS&?j%?j%WS&#####################)4#S+#p%#S+#I$####UR%###E.#'%%QP######################G|&f*%f*%f*%f*%f*%f*%f*%f*%G|&############"; }
+fn gui_font_bn_adv() -> &str { return "**//+/2*,,..+++-.++-.-,,+,*,/-0*+,*+,+++++,.+,++++-+++,+,*++**---****++..++22**++++++++-++++,*++.+**+++++++++++++++++,,',),'*)*+"; }
+fn gui_alpha_val(c: i64) -> i64 {
+  let a: &str = gui_font_alpha();
+  let mut i: i64 = 0;
+  while i < 90 {
+    unsafe { if load8(str_ptr(a), i) == c { return i; } }
+    i = i + 1;
+  }
+  return 0;
+}
+fn gui_glyph_row(data: &str, glyph: i64, row: i64) -> i64 {
+  let off: i64 = (glyph * 16 + row) * 3;
+  unsafe {
+    let v0: i64 = gui_alpha_val(load8(str_ptr(data), off));
+    let v1: i64 = gui_alpha_val(load8(str_ptr(data), off + 1));
+    let v2: i64 = gui_alpha_val(load8(str_ptr(data), off + 2));
+    return v0 + v1 * 90 + v2 * 8100;
+  }
+}
+// decode one UTF-8 codepoint at byte i; returns cp, sets len via out slot trick:
+// caller uses gui_utf8_len separately
+fn gui_utf8_len(ptr: i64, i: i64) -> i64 {
+  unsafe {
+    let b: i64 = load8(ptr, i);
+    if b < 128 { return 1; }
+    if b < 224 { return 2; }
+    if b < 240 { return 3; }
+    return 4;
+  }
+}
+fn gui_utf8_cp(ptr: i64, i: i64) -> i64 {
+  unsafe {
+    let b0: i64 = load8(ptr, i);
+    if b0 < 128 { return b0; }
+    if b0 < 224 { return (b0 % 32) * 64 + (load8(ptr, i + 1) % 64); }
+    if b0 < 240 {
+      return (b0 % 16) * 4096 + (load8(ptr, i + 1) % 64) * 64
+        + (load8(ptr, i + 2) % 64);
+    }
+    return 63;
+  }
+}
+fn gui_cp_advance(cp: i64) -> i64 {
+  if cp >= 2432 { if cp < 2560 {
+    let adv: &str = gui_font_bn_adv();
+    unsafe { return gui_alpha_val(load8(str_ptr(adv), cp - 2432)); }
+  } }
+  return 8;
+}
+fn gui_text_width_bytes(ptr: i64, len: i64, scale: i64) -> i64 {
+  let mut w: i64 = 0;
+  let mut i: i64 = 0;
+  while i < len {
+    let cp: i64 = gui_utf8_cp(ptr, i);
+    w = w + gui_cp_advance(cp) * scale;
+    i = i + gui_utf8_len(ptr, i);
+  }
+  return w;
+}
+fn canvas_text_width(text: &str, scale: i64) -> i64 {
+  unsafe { return gui_text_width_bytes(str_ptr(text), text.len(), scale); }
+}
+fn gui_text_bytes(cv: &Canvas, x: i64, y: i64, ptr: i64, len: i64, color: i64) -> i64 {
+  let scale: i64 = gui_get(cv.st, 3);
+  let mut cx: i64 = x;
+  let mut i: i64 = 0;
+  while i < len {
+    let cp: i64 = gui_utf8_cp(ptr, i);
+    let mut data: &str = gui_font_ascii();
+    let mut glyph: i64 = 31;
+    if cp >= 32 { if cp < 127 { glyph = cp - 32; } }
+    if cp >= 2432 { if cp < 2560 { data = gui_font_bn(); glyph = cp - 2432; } }
+    let mut row: i64 = 0;
+    while row < 16 {
+      let mask: i64 = gui_glyph_row(data, glyph, row);
+      let mut col: i64 = 0;
+      while col < 16 {
+        let bit: i64 = (mask / gui_pow2(15 - col)) % 2;
+        if bit == 1 {
+          let r: i64 = canvas_rect(cv, cx + col * scale, y + row * scale, scale, scale, color);
+        }
+        col = col + 1;
+      }
+      row = row + 1;
+    }
+    cx = cx + gui_cp_advance(cp) * scale;
+    i = i + gui_utf8_len(ptr, i);
+  }
+  return cx - x;
+}
+fn canvas_text(cv: &Canvas, x: i64, y: i64, text: &str, color: i64) -> i64 {
+  unsafe { return gui_text_bytes(cv, x, y, str_ptr(text), text.len(), color); }
+}
+// binary PPM (P6) via raw fd writes; returns 1 ok, 0 fail
+fn canvas_save_ppm(cv: &Canvas, path: &str) -> i64 {
+  if cv.st == 0 { return 0; }
+  let w: i64 = gui_get(cv.st, 1);
+  let h: i64 = gui_get(cv.st, 2);
+  let mut hdr: String = string_new();
+  let hi: i64 = string_init(&mut hdr);
+  let p1: bool = string_push_str(&mut hdr, "P6\n");
+  let p2: bool = gui_push_i64(&mut hdr, w);
+  let p3: bool = string_push_str(&mut hdr, " ");
+  let p4: bool = gui_push_i64(&mut hdr, h);
+  let p5: bool = string_push_str(&mut hdr, "\n255\n");
+  let pathbuf: i64 = gui_cstr(path);
+  let mut fd: i64 = 0; unsafe { fd = syscall(2, pathbuf, 577, 420); }
+  if fd < 0 { return 0; }
+  let mut hdr_ptr: i64 = 0; unsafe { hdr_ptr = string_data_ptr(&hdr); }
+  let hw: i64 = gui_write_all(fd, hdr_ptr, string_len(&hdr));
+  let rowbuf: i64 = std_alloc(w * 3 + 8);
+  let mut y: i64 = 0;
+  while y < h {
+    let mut x: i64 = 0;
+    while x < w {
+      let px: i64 = canvas_pixel(cv, x, y);
+      unsafe {
+        store8(rowbuf, x * 3, px / 65536);
+        store8(rowbuf, x * 3 + 1, (px / 256) % 256);
+        store8(rowbuf, x * 3 + 2, px % 256);
+      }
+      x = x + 1;
+    }
+    let rw: i64 = gui_write_all(fd, rowbuf, w * 3);
+    y = y + 1;
+  }
+  let mut cl: i64 = 0; unsafe { cl = syscall(3, fd, 0, 0); }
+  let fr: i64 = std_free(rowbuf);
+  let fp: i64 = std_free(pathbuf);
+  return 1;
+}
+
+fn canvas_save_ppm_string(cv: &Canvas, path: &String) -> i64 {
+  if cv.st == 0 { return 0; }
+  let buf: i64 = std_alloc(string_len(path) + 8);
+  let mut i: i64 = 0;
+  while i < string_len(path) {
+    unsafe { store8(buf, i, string_byte_at(path, i)); }
+    i = i + 1;
+  }
+  unsafe { store8(buf, string_len(path), 0); }
+  let w: i64 = gui_get(cv.st, 1);
+  let h: i64 = gui_get(cv.st, 2);
+  let mut fd: i64 = 0;
+  unsafe { fd = syscall(2, buf, 577, 420); }
+  if fd < 0 { let fr: i64 = std_free(buf); return 0; }
+  let mut hdr: String = string_new();
+  let hi: i64 = string_init(&mut hdr);
+  let p1: bool = string_push_str(&mut hdr, "P6\n");
+  let p2: bool = gui_push_i64(&mut hdr, w);
+  let p3: bool = string_push_str(&mut hdr, " ");
+  let p4: bool = gui_push_i64(&mut hdr, h);
+  let p5: bool = string_push_str(&mut hdr, "\n255\n");
+  let mut hdr_ptr: i64 = 0;
+  unsafe { hdr_ptr = string_data_ptr(&hdr); }
+  let hw: i64 = gui_write_all(fd, hdr_ptr, string_len(&hdr));
+  let rowbuf: i64 = std_alloc(w * 3 + 8);
+  let mut y: i64 = 0;
+  while y < h {
+    let mut x: i64 = 0;
+    while x < w {
+      let px: i64 = canvas_pixel(cv, x, y);
+      unsafe {
+        store8(rowbuf, x * 3, px / 65536);
+        store8(rowbuf, x * 3 + 1, (px / 256) % 256);
+        store8(rowbuf, x * 3 + 2, px % 256);
+      }
+      x = x + 1;
+    }
+    let rw: i64 = gui_write_all(fd, rowbuf, w * 3);
+    y = y + 1;
+  }
+  let mut cl: i64 = 0;
+  unsafe { cl = syscall(3, fd, 0, 0); }
+  let fr2: i64 = std_free(rowbuf);
+  let fr3: i64 = std_free(buf);
+  return 1;
+}
+// ---------- theme ----------
+fn theme_dark() -> Theme {
+  return Theme { bg: color_rgb(16, 20, 28), panel: color_rgb(24, 30, 42),
+    fg: color_rgb(230, 236, 245), muted: color_rgb(140, 152, 170),
+    accent: color_rgb(64, 156, 255), up: color_rgb(38, 198, 120),
+    down: color_rgb(235, 77, 90), border: color_rgb(52, 64, 84) };
+}
+fn theme_light() -> Theme {
+  return Theme { bg: color_rgb(242, 244, 248), panel: color_rgb(255, 255, 255),
+    fg: color_rgb(24, 28, 36), muted: color_rgb(100, 110, 126),
+    accent: color_rgb(24, 110, 220), up: color_rgb(16, 160, 92),
+    down: color_rgb(210, 48, 64), border: color_rgb(196, 204, 216) };
+}
+
+// ---------- layout (row / column cursor) ----------
+// rec: 0 x, 1 y, 2 cursor, 3 gap, 4 dir (0 row, 1 column)
+fn layout_row(x: i64, y: i64, gap: i64) -> Layout {
+  let rec: i64 = gui_rec(5);
+  let a: i64 = gui_set(rec, 0, x);
+  let b: i64 = gui_set(rec, 1, y);
+  let c: i64 = gui_set(rec, 2, x);
+  let d: i64 = gui_set(rec, 3, gap);
+  let e: i64 = gui_set(rec, 4, 0);
+  return Layout { st: rec };
+}
+fn layout_column(x: i64, y: i64, gap: i64) -> Layout {
+  let rec: i64 = gui_rec(5);
+  let a: i64 = gui_set(rec, 0, x);
+  let b: i64 = gui_set(rec, 1, y);
+  let c: i64 = gui_set(rec, 2, y);
+  let d: i64 = gui_set(rec, 3, gap);
+  let e: i64 = gui_set(rec, 4, 1);
+  return Layout { st: rec };
+}
+fn layout_next(lay: &mut Layout, w: i64, h: i64) -> Rect {
+  let cur: i64 = gui_get(lay.st, 2);
+  let gap: i64 = gui_get(lay.st, 3);
+  if gui_get(lay.st, 4) == 0 {
+    let s: i64 = gui_set(lay.st, 2, cur + w + gap);
+    return Rect { x: cur, y: gui_get(lay.st, 1), w: w, h: h };
+  }
+  let s2: i64 = gui_set(lay.st, 2, cur + h + gap);
+  return Rect { x: gui_get(lay.st, 0), y: cur, w: w, h: h };
+}
+
+// ---------- widgets ----------
+fn label_draw(cv: &Canvas, x: i64, y: i64, text: &str, th: &Theme) -> i64 {
+  return canvas_text(cv, x, y, text, th.fg);
+}
+// Button rec: 0 x,1 y,2 w,3 h,4 hover,5 pressed,6 text ptr,7 text len
+fn gui_copy_text(text: &str) -> i64 {
+  let p: i64 = std_alloc(text.len() + 8);
+  let mut i: i64 = 0;
+  while i < text.len() {
+    unsafe { store8(p, i, load8(str_ptr(text), i)); }
+    i = i + 1;
+  }
+  return p;
+}
+fn button_new(x: i64, y: i64, w: i64, h: i64, text: &str) -> Button {
+  let rec: i64 = gui_rec(8);
+  let a: i64 = gui_set(rec, 0, x);
+  let b: i64 = gui_set(rec, 1, y);
+  let c: i64 = gui_set(rec, 2, w);
+  let d: i64 = gui_set(rec, 3, h);
+  let e: i64 = gui_set(rec, 6, gui_copy_text(text));
+  let f: i64 = gui_set(rec, 7, text.len());
+  return Button { st: rec };
+}
+fn gui_inside(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool {
+  if x < rx { return false; }
+  if y < ry { return false; }
+  if x >= rx + rw { return false; }
+  if y >= ry + rh { return false; }
+  return true;
+}
+fn button_draw(cv: &Canvas, btn: &Button, th: &Theme) -> i64 {
+  let x: i64 = gui_get(btn.st, 0);
+  let y: i64 = gui_get(btn.st, 1);
+  let w: i64 = gui_get(btn.st, 2);
+  let h: i64 = gui_get(btn.st, 3);
+  let mut fill: i64 = th.panel;
+  if gui_get(btn.st, 4) == 1 { fill = th.border; }
+  if gui_get(btn.st, 5) == 1 { fill = th.accent; }
+  let r1: i64 = canvas_rect(cv, x, y, w, h, fill);
+  let r2: i64 = canvas_rect_outline(cv, x, y, w, h, th.border);
+  let tw: i64 = gui_text_width_bytes(gui_get(btn.st, 6), gui_get(btn.st, 7), 1);
+  let t: i64 = gui_text_bytes(cv, x + (w - tw) / 2, y + (h - 16) / 2,
+    gui_get(btn.st, 6), gui_get(btn.st, 7), th.fg);
+  return 1;
+}
+// returns 1 on click (press+release inside), else 0
+fn button_handle(btn: &mut Button, ev: &GuiEvent) -> i64 {
+  let inside: bool = gui_inside(ev.x, ev.y, gui_get(btn.st, 0), gui_get(btn.st, 1),
+    gui_get(btn.st, 2), gui_get(btn.st, 3));
+  if ev.kind == GUI_EV_MOUSE_MOVE {
+    let mut hv: i64 = 0;
+    if inside { hv = 1; }
+    let s: i64 = gui_set(btn.st, 4, hv);
+  }
+  if ev.kind == GUI_EV_MOUSE_DOWN {
+    if inside { let s: i64 = gui_set(btn.st, 5, 1); }
+  }
+  if ev.kind == GUI_EV_MOUSE_UP {
+    let was: i64 = gui_get(btn.st, 5);
+    let s: i64 = gui_set(btn.st, 5, 0);
+    if was == 1 { if inside { return 1; } }
+  }
+  return 0;
+}
+// TextInput rec: 0 x,1 y,2 w,3 h,4 focused,5 buf ptr,6 len,7 cap
+fn text_input_new(x: i64, y: i64, w: i64, h: i64) -> TextInput {
+  let rec: i64 = gui_rec(8);
+  let a: i64 = gui_set(rec, 0, x);
+  let b: i64 = gui_set(rec, 1, y);
+  let c: i64 = gui_set(rec, 2, w);
+  let d: i64 = gui_set(rec, 3, h);
+  let e: i64 = gui_set(rec, 5, std_alloc(256));
+  let f: i64 = gui_set(rec, 7, 255);
+  return TextInput { st: rec };
+}
+fn text_input_draw(cv: &Canvas, ti: &TextInput, th: &Theme) -> i64 {
+  let x: i64 = gui_get(ti.st, 0);
+  let y: i64 = gui_get(ti.st, 1);
+  let w: i64 = gui_get(ti.st, 2);
+  let h: i64 = gui_get(ti.st, 3);
+  let r1: i64 = canvas_rect(cv, x, y, w, h, th.bg);
+  let mut bc: i64 = th.border;
+  if gui_get(ti.st, 4) == 1 { bc = th.accent; }
+  let r2: i64 = canvas_rect_outline(cv, x, y, w, h, bc);
+  let t: i64 = gui_text_bytes(cv, x + 6, y + (h - 16) / 2,
+    gui_get(ti.st, 5), gui_get(ti.st, 6), th.fg);
+  if gui_get(ti.st, 4) == 1 {
+    let caret: i64 = canvas_rect(cv, x + 6 + t + 1, y + 5, 2, h - 10, th.accent);
+  }
+  return 1;
+}
+// returns 1 if text changed
+fn text_input_handle(ti: &mut TextInput, ev: &GuiEvent) -> i64 {
+  if ev.kind == GUI_EV_MOUSE_DOWN {
+    let inside: bool = gui_inside(ev.x, ev.y, gui_get(ti.st, 0), gui_get(ti.st, 1),
+      gui_get(ti.st, 2), gui_get(ti.st, 3));
+    let mut f: i64 = 0;
+    if inside { f = 1; }
+    let s: i64 = gui_set(ti.st, 4, f);
+    return 0;
+  }
+  if ev.kind != GUI_EV_KEY { return 0; }
+  if gui_get(ti.st, 4) != 1 { return 0; }
+  let len: i64 = gui_get(ti.st, 6);
+  if ev.key == 65288 {
+    if len > 0 { let s: i64 = gui_set(ti.st, 6, len - 1); return 1; }
+    return 0;
+  }
+  if ev.key >= 32 { if ev.key < 127 {
+    if len < gui_get(ti.st, 7) {
+      unsafe { store8(gui_get(ti.st, 5), len, ev.key); }
+      let s: i64 = gui_set(ti.st, 6, len + 1);
+      return 1;
+    }
+  } }
+  return 0;
+}
+fn text_input_text(ti: &TextInput, out: &mut String) -> i64 {
+  let mut i: i64 = 0;
+  while i < gui_get(ti.st, 6) {
+    unsafe { let p: bool = string_push_byte(out, load8(gui_get(ti.st, 5), i)); }
+    i = i + 1;
+  }
+  return gui_get(ti.st, 6);
+}
+
+// ---------- candlestick chart ----------
+// Prices are i64 minor units (cents). Draws panel, gridlines,
+// wicks and bodies; up = close >= open.
+fn candles_draw(cv: &Canvas, area: &Rect, candles: &Vec<Candle>, th: &Theme) -> i64 {
+  let n: i64 = vec_len(candles);
+  let bg: i64 = canvas_rect(cv, area.x, area.y, area.w, area.h, th.panel);
+  let bd: i64 = canvas_rect_outline(cv, area.x, area.y, area.w, area.h, th.border);
+  if n == 0 { return 0; }
+  let mut lo: i64 = 0;
+  let mut hi: i64 = 0;
+  let mut c0: Candle = Candle { o: 0, h: 0, l: 0, c: 0 };
+  if vec_get_ref(candles, 0, &mut c0) == false { return 0; }
+  lo = c0.l;
+  hi = c0.h;
+  let mut i: i64 = 0;
+  while i < n {
+    let mut c: Candle = Candle { o: 0, h: 0, l: 0, c: 0 };
+    if vec_get_ref(candles, i, &mut c) {
+      if c.l < lo { lo = c.l; }
+      if c.h > hi { hi = c.h; }
+    }
+    i = i + 1;
+  }
+  if hi <= lo { hi = lo + 1; }
+  let pad: i64 = 10;
+  let plot_x: i64 = area.x + pad;
+  let plot_y: i64 = area.y + pad;
+  let plot_w: i64 = area.w - pad * 2;
+  let plot_h: i64 = area.h - pad * 2;
+  let mut g: i64 = 1;
+  while g < 4 {
+    let gy: i64 = plot_y + plot_h * g / 4;
+    let gl: i64 = canvas_line(cv, plot_x, gy, plot_x + plot_w - 1, gy, th.border);
+    g = g + 1;
+  }
+  let slot: i64 = gui_max(3, plot_w / n);
+  let body_w: i64 = gui_max(1, slot * 2 / 3);
+  let mut j: i64 = 0;
+  while j < n {
+    let mut c: Candle = Candle { o: 0, h: 0, l: 0, c: 0 };
+    if vec_get_ref(candles, j, &mut c) {
+      let cx: i64 = plot_x + j * slot + slot / 2;
+      let y_hi: i64 = plot_y + (hi - c.h) * plot_h / (hi - lo);
+      let y_lo: i64 = plot_y + (hi - c.l) * plot_h / (hi - lo);
+      let y_o: i64 = plot_y + (hi - c.o) * plot_h / (hi - lo);
+      let y_c: i64 = plot_y + (hi - c.c) * plot_h / (hi - lo);
+      let mut col: i64 = th.up;
+      if c.c < c.o { col = th.down; }
+      let wick: i64 = canvas_line(cv, cx, y_hi, cx, y_lo, col);
+      let top: i64 = gui_min(y_o, y_c);
+      let bh: i64 = gui_max(1, gui_abs(y_c - y_o));
+      let body: i64 = canvas_rect(cv, cx - body_w / 2, top, body_w, bh, col);
+    }
+    j = j + 1;
+  }
+  return n;
+}
+
+// ---------- X11 platform (raw protocol, unix socket) ----------
+// Window rec: 0 fd,1 win,2 gc,3 root,4 rid_base,5 rid_mask,
+// 6 rid_next,7 w,8 h,9 depth,10 rshift,11 gshift,12 bshift,
+// 13 wm_delete atom,14 min_keycode,15 max_keycode,
+// 16 keysyms ptr,17 keysyms_per
+fn gui_has_display() -> bool {
+  let mut s: String = string_new();
+  let si: i64 = string_init(&mut s);
+  if env_get("DISPLAY", &mut s) == false { return false; }
+  return string_len(&s) > 0;
+}
+fn gui_display_num() -> i64 {
+  let mut s: String = string_new();
+  let si: i64 = string_init(&mut s);
+  if env_get("DISPLAY", &mut s) == false { return 0 - 1; }
+  let mut i: i64 = 0;
+  let mut colon: i64 = 0 - 1;
+  while i < string_len(&s) {
+    if string_byte_at(&s, i) == 58 { colon = i; }
+    i = i + 1;
+  }
+  if colon < 0 { return 0 - 1; }
+  let mut n: i64 = 0;
+  let mut any: i64 = 0;
+  let mut j: i64 = colon + 1;
+  while j < string_len(&s) {
+    let b: i64 = string_byte_at(&s, j);
+    if b == 46 { return n; }
+    if b < 48 { return 0 - 1; }
+    if b > 57 { return 0 - 1; }
+    n = n * 10 + (b - 48);
+    any = 1;
+    j = j + 1;
+  }
+  if any == 0 { return 0 - 1; }
+  return n;
+}
+fn gui_put8(buf: i64, off: i64, v: i64) -> i64 {
+  unsafe { store8(buf, off, v % 256); }
+  return off + 1;
+}
+fn gui_put16(buf: i64, off: i64, v: i64) -> i64 {
+  unsafe {
+    store8(buf, off, v % 256);
+    store8(buf, off + 1, (v / 256) % 256);
+  }
+  return off + 2;
+}
+fn gui_put32(buf: i64, off: i64, v: i64) -> i64 {
+  unsafe {
+    store8(buf, off, v % 256);
+    store8(buf, off + 1, (v / 256) % 256);
+    store8(buf, off + 2, (v / 65536) % 256);
+    store8(buf, off + 3, (v / 16777216) % 256);
+  }
+  return off + 4;
+}
+fn gui_get16(buf: i64, off: i64) -> i64 {
+  unsafe { return load8(buf, off) + load8(buf, off + 1) * 256; }
+}
+fn gui_get32(buf: i64, off: i64) -> i64 {
+  unsafe {
+    return load8(buf, off) + load8(buf, off + 1) * 256
+      + load8(buf, off + 2) * 65536 + load8(buf, off + 3) * 16777216;
+  }
+}
+fn gui_next_rid(rec: i64) -> i64 {
+  let n: i64 = gui_get(rec, 6) + 1;
+  let s: i64 = gui_set(rec, 6, n);
+  return gui_get(rec, 4) + (n % (gui_get(rec, 5) + 1));
+}
+// read ~/.Xauthority, find MIT-MAGIC-COOKIE-1 for display num;
+// writes cookie bytes into buf (16), returns len or 0
+fn gui_xauth_cookie(disp: i64, buf: i64) -> i64 {
+  let mut home: String = string_new();
+  let hi: i64 = string_init(&mut home);
+  if env_get("HOME", &mut home) == false { return 0; }
+  let mut path: String = string_new();
+  let pi: i64 = string_init(&mut path);
+  let mut i: i64 = 0;
+  while i < string_len(&home) {
+    let p: bool = string_push_byte(&mut path, string_byte_at(&home, i));
+    i = i + 1;
+  }
+  let suf: bool = string_push_str(&mut path, "/.Xauthority");
+  let mut data: String = string_new();
+  let di: i64 = string_init(&mut data);
+  let pathbuf: i64 = std_alloc(string_len(&path) + 8);
+  let mut pi2: i64 = 0;
+  while pi2 < string_len(&path) {
+    unsafe { store8(pathbuf, pi2, string_byte_at(&path, pi2)); }
+    pi2 = pi2 + 1;
+  }
+  unsafe { store8(pathbuf, string_len(&path), 0); }
+  let mut xfd: i64 = 0; unsafe { xfd = syscall(2, pathbuf, 0, 0); }
+  if xfd < 0 { return 0; }
+  let chunk: i64 = std_alloc(4096);
+  let mut reading: i64 = 1;
+  while reading == 1 {
+    let mut rn: i64 = 0; unsafe { rn = syscall(0, xfd, chunk, 4096); }
+    if rn <= 0 { reading = 0; }
+    else {
+      let mut ci: i64 = 0;
+      while ci < rn {
+        unsafe { let p: bool = string_push_byte(&mut data, load8(chunk, ci)); }
+        ci = ci + 1;
+      }
+    }
+  }
+  let mut xcl: i64 = 0; unsafe { xcl = syscall(3, xfd, 0, 0); }
+  let total: i64 = string_len(&data);
+  let mut pos: i64 = 0;
+  while pos + 2 <= total {
+    // family u16 BE, then 4 length-prefixed (u16 BE) fields
+    let mut fields: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut p: i64 = pos + 2;
+    let mut ok: i64 = 1;
+    let mut f: i64 = 0;
+    while f < 4 {
+      if p + 2 > total { ok = 0; f = 4; }
+      else {
+        let flen: i64 = string_byte_at(&data, p) * 256 + string_byte_at(&data, p + 1);
+        fields[f * 2] = p + 2;
+        fields[f * 2 + 1] = flen;
+        p = p + 2 + flen;
+        f = f + 1;
+      }
+    }
+    if ok == 0 { return 0; }
+    if p > total { return 0; }
+    pos = p;
+    // field1 = display number string, field2 = auth name, field3 = data
+    let mut num: i64 = 0;
+    let mut num_ok: i64 = 1;
+    let mut k: i64 = 0;
+    while k < fields[3] {
+      let b: i64 = string_byte_at(&data, fields[2] + k);
+      if b < 48 { num_ok = 0; }
+      if b > 57 { num_ok = 0; }
+      num = num * 10 + (b - 48);
+      k = k + 1;
+    }
+    if num_ok == 1 { if num == disp { if fields[5] == 18 {
+      let mut m: i64 = 0;
+      while m < fields[7] {
+        unsafe { store8(buf, m, string_byte_at(&data, fields[6] + m)); }
+        m = m + 1;
+      }
+      return fields[7];
+    } } }
+  }
+  return 0;
+}
+fn gui_intern_atom(fd: i64, name: &str) -> i64 {
+  let buf: i64 = std_alloc(64);
+  let mut o: i64 = 0;
+  o = gui_put8(buf, o, 16);
+  o = gui_put8(buf, o, 0);
+  let total: i64 = 8 + ((name.len() + 3) / 4) * 4;
+  o = gui_put16(buf, o, total / 4);
+  o = gui_put16(buf, o, name.len());
+  o = gui_put16(buf, o, 0);
+  let mut i: i64 = 0;
+  while i < name.len() {
+    unsafe { o = gui_put8(buf, o, load8(str_ptr(name), i)); }
+    i = i + 1;
+  }
+  while o < total { o = gui_put8(buf, o, 0); }
+  let w: i64 = gui_write_all(fd, buf, total);
+  let reply: i64 = std_alloc(64);
+  // skip events/errors until reply (byte0 == 1)
+  let mut atom: i64 = 0;
+  let mut tries: i64 = 0;
+  while tries < 64 {
+    let r: i64 = gui_read_exact(fd, reply, 32);
+    if r < 32 { tries = 64; }
+    else {
+      unsafe {
+        if load8(reply, 0) == 1 { atom = gui_get32(reply, 8); tries = 64; }
+      }
+    }
+    tries = tries + 1;
+  }
+  let f1: i64 = std_free(buf);
+  let f2: i64 = std_free(reply);
+  return atom;
+}
+fn window_open(title: &str, w: i64, h: i64) -> Window {
+  let rec: i64 = gui_rec(18);
+  let s0: i64 = gui_set(rec, 0, 0 - 1);
+  let disp: i64 = gui_display_num();
+  if disp < 0 { return Window { st: rec }; }
+  // AF_UNIX socket to /tmp/.X11-unix/X<disp>
+  let mut fd: i64 = 0; unsafe { fd = syscall(41, 1, 1, 0); }
+  if fd < 0 { return Window { st: rec }; }
+  let addr: i64 = std_alloc(128);
+  let mut o: i64 = 0;
+  o = gui_put16(addr, o, 1);
+  let sock_path: &str = "/tmp/.X11-unix/X";
+  let mut i: i64 = 0;
+  while i < sock_path.len() {
+    unsafe { o = gui_put8(addr, o, load8(str_ptr(sock_path), i)); }
+    i = i + 1;
+  }
+  let mut num_s: String = string_new();
+  let ni: i64 = string_init(&mut num_s);
+  let np: bool = gui_push_i64(&mut num_s, disp);
+  let mut j: i64 = 0;
+  while j < string_len(&num_s) {
+    o = gui_put8(addr, o, string_byte_at(&num_s, j));
+    j = j + 1;
+  }
+  o = gui_put8(addr, o, 0);
+  let mut conn: i64 = 0; unsafe { conn = syscall(42, fd, addr, o); }
+  if conn != 0 {
+    let mut cl: i64 = 0; unsafe { cl = syscall(3, fd, 0, 0); }
+    return Window { st: rec };
+  }
+  // setup request with optional cookie
+  let cookie: i64 = std_alloc(64);
+  let cookie_len: i64 = gui_xauth_cookie(disp, cookie);
+  let req: i64 = std_alloc(256);
+  let mut q: i64 = 0;
+  q = gui_put8(req, q, 108);
+  q = gui_put8(req, q, 0);
+  q = gui_put16(req, q, 11);
+  q = gui_put16(req, q, 0);
+  if cookie_len > 0 {
+    q = gui_put16(req, q, 18);
+    q = gui_put16(req, q, cookie_len);
+    q = gui_put16(req, q, 0);
+    let an: &str = "MIT-MAGIC-COOKIE-1";
+    let mut a: i64 = 0;
+    while a < an.len() {
+      unsafe { q = gui_put8(req, q, load8(str_ptr(an), a)); }
+      a = a + 1;
+    }
+    while q % 4 != 0 { q = gui_put8(req, q, 0); }
+    let mut b: i64 = 0;
+    while b < cookie_len {
+      unsafe { q = gui_put8(req, q, load8(cookie, b)); }
+      b = b + 1;
+    }
+    while q % 4 != 0 { q = gui_put8(req, q, 0); }
+  } else {
+    q = gui_put16(req, q, 0);
+    q = gui_put16(req, q, 0);
+    q = gui_put16(req, q, 0);
+  }
+  let wr: i64 = gui_write_all(fd, req, q);
+  let hdr: i64 = std_alloc(64);
+  let hr: i64 = gui_read_exact(fd, hdr, 8);
+  if hr < 8 { return Window { st: rec }; }
+  unsafe { if load8(hdr, 0) != 1 { return Window { st: rec }; } }
+  let body_len: i64 = gui_get16(hdr, 6) * 4;
+  let body: i64 = std_alloc(body_len + 64);
+  let br: i64 = gui_read_exact(fd, body, body_len);
+  if br < body_len { return Window { st: rec }; }
+  let rid_base: i64 = gui_get32(body, 4);
+  let rid_mask: i64 = gui_get32(body, 8);
+  let vendor_len: i64 = gui_get16(body, 16);
+  let mut num_formats: i64 = 0; unsafe { num_formats = load8(body, 21); }
+  let mut min_kc: i64 = 0; unsafe { min_kc = load8(body, 26); }
+  let mut max_kc: i64 = 0; unsafe { max_kc = load8(body, 27); }
+  let screen_off: i64 = 32 + ((vendor_len + 3) / 4) * 4 + num_formats * 8;
+  let root: i64 = gui_get32(body, screen_off);
+  let root_visual: i64 = gui_get32(body, screen_off + 32);
+  let mut root_depth: i64 = 0; unsafe { root_depth = load8(body, screen_off + 38); }
+  // find root visual masks
+  let mut rshift: i64 = 16;
+  let mut gshift: i64 = 8;
+  let mut bshift: i64 = 0;
+  let mut num_depths: i64 = 0; unsafe { num_depths = load8(body, screen_off + 39); }
+  let mut doff: i64 = screen_off + 40;
+  let mut d: i64 = 0;
+  while d < num_depths {
+    let nvis: i64 = gui_get16(body, doff + 2);
+    let mut v: i64 = 0;
+    while v < nvis {
+      let voff: i64 = doff + 8 + v * 24;
+      if gui_get32(body, voff) == root_visual {
+        rshift = gui_tz(gui_get32(body, voff + 8));
+        gshift = gui_tz(gui_get32(body, voff + 12));
+        bshift = gui_tz(gui_get32(body, voff + 16));
+      }
+      v = v + 1;
+    }
+    doff = doff + 8 + nvis * 24;
+    d = d + 1;
+  }
+  let s1: i64 = gui_set(rec, 0, fd);
+  let s3: i64 = gui_set(rec, 3, root);
+  let s4: i64 = gui_set(rec, 4, rid_base);
+  let s5: i64 = gui_set(rec, 5, rid_mask);
+  let s7: i64 = gui_set(rec, 7, w);
+  let s8: i64 = gui_set(rec, 8, h);
+  let s9: i64 = gui_set(rec, 9, root_depth);
+  let s10: i64 = gui_set(rec, 10, rshift);
+  let s11: i64 = gui_set(rec, 11, gshift);
+  let s12: i64 = gui_set(rec, 12, bshift);
+  let s14: i64 = gui_set(rec, 14, min_kc);
+  let s15: i64 = gui_set(rec, 15, max_kc);
+  // keyboard mapping
+  let km: i64 = std_alloc(64);
+  let mut k: i64 = 0;
+  k = gui_put8(km, k, 101);
+  k = gui_put8(km, k, min_kc);
+  k = gui_put16(km, k, 2);
+  k = gui_put8(km, k, max_kc - min_kc + 1);
+  k = gui_put8(km, k, 0);
+  k = gui_put8(km, k, 0);
+  k = gui_put8(km, k, 0);
+  let kw: i64 = gui_write_all(fd, km, k);
+  let krep: i64 = std_alloc(64);
+  let kr: i64 = gui_read_exact(fd, krep, 32);
+  if kr == 32 {
+    unsafe {
+      if load8(krep, 0) == 1 {
+        let per: i64 = load8(krep, 1);
+        let klen: i64 = gui_get32(krep, 4) * 4;
+        let kdata: i64 = std_alloc(klen + 64);
+        let kdr: i64 = gui_read_exact(fd, kdata, klen);
+        let sk1: i64 = gui_set(rec, 16, kdata);
+        let sk2: i64 = gui_set(rec, 17, per);
+      }
+    }
+  }
+  // create window
+  let win: i64 = gui_next_rid(rec);
+  let s2: i64 = gui_set(rec, 1, win);
+  let cw: i64 = std_alloc(128);
+  let mut c: i64 = 0;
+  c = gui_put8(cw, c, 1);
+  c = gui_put8(cw, c, root_depth);
+  c = gui_put16(cw, c, 10);
+  c = gui_put32(cw, c, win);
+  c = gui_put32(cw, c, root);
+  c = gui_put16(cw, c, 0);
+  c = gui_put16(cw, c, 0);
+  c = gui_put16(cw, c, w);
+  c = gui_put16(cw, c, h);
+  c = gui_put16(cw, c, 0);
+  c = gui_put16(cw, c, 1);
+  c = gui_put32(cw, c, root_visual);
+  c = gui_put32(cw, c, 2 + 2048);
+  c = gui_put32(cw, c, color_rgb(16, 20, 28));
+  c = gui_put32(cw, c, 163917);
+  let cww: i64 = gui_write_all(fd, cw, c);
+  // WM_NAME
+  let prop: i64 = std_alloc(512);
+  let mut p: i64 = 0;
+  p = gui_put8(prop, p, 18);
+  p = gui_put8(prop, p, 0);
+  let ptotal: i64 = 24 + ((title.len() + 3) / 4) * 4;
+  p = gui_put16(prop, p, ptotal / 4);
+  p = gui_put32(prop, p, win);
+  p = gui_put32(prop, p, 39);
+  p = gui_put32(prop, p, 31);
+  p = gui_put8(prop, p, 8);
+  p = gui_put8(prop, p, 0);
+  p = gui_put8(prop, p, 0);
+  p = gui_put8(prop, p, 0);
+  p = gui_put32(prop, p, title.len());
+  let mut t: i64 = 0;
+  while t < title.len() {
+    unsafe { p = gui_put8(prop, p, load8(str_ptr(title), t)); }
+    t = t + 1;
+  }
+  while p < ptotal { p = gui_put8(prop, p, 0); }
+  let pw: i64 = gui_write_all(fd, prop, ptotal);
+  // WM_PROTOCOLS / WM_DELETE_WINDOW
+  let wm_proto: i64 = gui_intern_atom(fd, "WM_PROTOCOLS");
+  let wm_del: i64 = gui_intern_atom(fd, "WM_DELETE_WINDOW");
+  let s13: i64 = gui_set(rec, 13, wm_del);
+  let mut p2: i64 = 0;
+  p2 = gui_put8(prop, p2, 18);
+  p2 = gui_put8(prop, p2, 0);
+  p2 = gui_put16(prop, p2, 7);
+  p2 = gui_put32(prop, p2, win);
+  p2 = gui_put32(prop, p2, wm_proto);
+  p2 = gui_put32(prop, p2, 4);
+  p2 = gui_put8(prop, p2, 32);
+  p2 = gui_put8(prop, p2, 0);
+  p2 = gui_put8(prop, p2, 0);
+  p2 = gui_put8(prop, p2, 0);
+  p2 = gui_put32(prop, p2, 1);
+  p2 = gui_put32(prop, p2, wm_del);
+  let pw2: i64 = gui_write_all(fd, prop, p2);
+  // GC
+  let gc: i64 = gui_next_rid(rec);
+  let sgc: i64 = gui_set(rec, 2, gc);
+  let gcb: i64 = std_alloc(64);
+  let mut g: i64 = 0;
+  g = gui_put8(gcb, g, 55);
+  g = gui_put8(gcb, g, 0);
+  g = gui_put16(gcb, g, 5);
+  g = gui_put32(gcb, g, gc);
+  g = gui_put32(gcb, g, win);
+  g = gui_put32(gcb, g, 4);
+  g = gui_put32(gcb, g, 0);
+  let gw: i64 = gui_write_all(fd, gcb, g);
+  // MapWindow
+  let mb: i64 = std_alloc(16);
+  let mut m: i64 = 0;
+  m = gui_put8(mb, m, 8);
+  m = gui_put8(mb, m, 0);
+  m = gui_put16(mb, m, 2);
+  m = gui_put32(mb, m, win);
+  let mw: i64 = gui_write_all(fd, mb, m);
+  return Window { st: rec };
+}
+fn window_is_open(win: &Window) -> bool {
+  if win.st == 0 { return false; }
+  return gui_get(win.st, 0) >= 0;
+}
+fn window_present(win: &Window, cv: &Canvas) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let fd: i64 = gui_get(win.st, 0);
+  let w: i64 = gui_min(canvas_width(cv), gui_get(win.st, 7));
+  let h: i64 = gui_min(canvas_height(cv), gui_get(win.st, 8));
+  let depth: i64 = gui_get(win.st, 9);
+  let rshift: i64 = gui_get(win.st, 10);
+  let gshift: i64 = gui_get(win.st, 11);
+  let bshift: i64 = gui_get(win.st, 12);
+  let rows_per: i64 = gui_max(1, 200000 / (w * 4));
+  let buf: i64 = std_alloc(24 + rows_per * w * 4 + 64);
+  let mut y: i64 = 0;
+  while y < h {
+    let rows: i64 = gui_min(rows_per, h - y);
+    let data_len: i64 = rows * w * 4;
+    let mut o: i64 = 0;
+    o = gui_put8(buf, o, 72);
+    o = gui_put8(buf, o, 2);
+    o = gui_put16(buf, o, 6 + data_len / 4);
+    o = gui_put32(buf, o, gui_get(win.st, 1));
+    o = gui_put32(buf, o, gui_get(win.st, 2));
+    o = gui_put16(buf, o, w);
+    o = gui_put16(buf, o, rows);
+    o = gui_put16(buf, o, 0);
+    o = gui_put16(buf, o, y);
+    o = gui_put8(buf, o, 0);
+    o = gui_put8(buf, o, depth);
+    o = gui_put16(buf, o, 0);
+    let mut yy: i64 = 0;
+    while yy < rows {
+      let mut x: i64 = 0;
+      while x < w {
+        let px: i64 = canvas_pixel(cv, x, y + yy);
+        let r: i64 = px / 65536;
+        let gg: i64 = (px / 256) % 256;
+        let bb: i64 = px % 256;
+        let v: i64 = r * gui_pow2(rshift) + gg * gui_pow2(gshift) + bb * gui_pow2(bshift);
+        o = gui_put32(buf, o, v);
+        x = x + 1;
+      }
+      yy = yy + 1;
+    }
+    let wr: i64 = gui_write_all(fd, buf, o);
+    if wr < o { let fr: i64 = std_free(buf); return 0; }
+    y = y + rows;
+  }
+  let fr2: i64 = std_free(buf);
+  return 1;
+}
+fn gui_keysym(win: &Window, keycode: i64) -> i64 {
+  let ptr: i64 = gui_get(win.st, 16);
+  let per: i64 = gui_get(win.st, 17);
+  if ptr == 0 { return keycode; }
+  let idx: i64 = (keycode - gui_get(win.st, 14)) * per;
+  if idx < 0 { return keycode; }
+  return gui_get32(ptr, idx * 4);
+}
+// poll one event; timeout_ms < 0 blocks. Returns 1 if event filled.
+fn window_poll(win: &mut Window, timeout_ms: i64, ev: &mut GuiEvent) -> i64 {
+  ev.kind = GUI_EV_NONE;
+  if window_is_open(win) == false { return 0; }
+  let fd: i64 = gui_get(win.st, 0);
+  let pfd: i64 = std_alloc(16);
+  let mut o: i64 = 0;
+  o = gui_put32(pfd, o, fd);
+  o = gui_put16(pfd, o, 1);
+  o = gui_put16(pfd, o, 0);
+  let mut pr: i64 = 0; unsafe { pr = syscall(7, pfd, 1, timeout_ms); }
+  let fr: i64 = std_free(pfd);
+  if pr <= 0 { return 0; }
+  let buf: i64 = std_alloc(64);
+  let r: i64 = gui_read_exact(fd, buf, 32);
+  if r < 32 { let f2: i64 = std_free(buf); ev.kind = GUI_EV_CLOSE; return 1; }
+  let mut code: i64 = 0; unsafe { code = load8(buf, 0) % 128; }
+  let mut detail: i64 = 0; unsafe { detail = load8(buf, 1); }
+  if code == 12 { ev.kind = GUI_EV_EXPOSE; }
+  else if code == 2 {
+    ev.kind = GUI_EV_KEY;
+    ev.key = gui_keysym(win, detail);
+    ev.x = gui_get16(buf, 24);
+    ev.y = gui_get16(buf, 26);
+  }
+  else if code == 4 {
+    ev.kind = GUI_EV_MOUSE_DOWN;
+    ev.button = detail;
+    ev.x = gui_get16(buf, 24);
+    ev.y = gui_get16(buf, 26);
+  }
+  else if code == 5 {
+    ev.kind = GUI_EV_MOUSE_UP;
+    ev.button = detail;
+    ev.x = gui_get16(buf, 24);
+    ev.y = gui_get16(buf, 26);
+  }
+  else if code == 6 {
+    ev.kind = GUI_EV_MOUSE_MOVE;
+    ev.x = gui_get16(buf, 24);
+    ev.y = gui_get16(buf, 26);
+  }
+  else if code == 22 {
+    ev.kind = GUI_EV_RESIZE;
+    ev.w = gui_get16(buf, 20);
+    ev.h = gui_get16(buf, 22);
+    let sw: i64 = gui_set(win.st, 7, ev.w);
+    let sh: i64 = gui_set(win.st, 8, ev.h);
+  }
+  else if code == 33 {
+    if gui_get32(buf, 12) == gui_get(win.st, 13) { ev.kind = GUI_EV_CLOSE; }
+  }
+  else if code == 17 { ev.kind = GUI_EV_CLOSE; }
+  let f3: i64 = std_free(buf);
+  if ev.kind == GUI_EV_NONE { return 0; }
+  return 1;
+}
+fn window_close(win: &mut Window) -> i64 {
+  if window_is_open(win) == false { return 0; }
+  let fd: i64 = gui_get(win.st, 0);
+  let buf: i64 = std_alloc(16);
+  let mut o: i64 = 0;
+  o = gui_put8(buf, o, 4);
+  o = gui_put8(buf, o, 0);
+  o = gui_put16(buf, o, 2);
+  o = gui_put32(buf, o, gui_get(win.st, 1));
+  let wr: i64 = gui_write_all(fd, buf, o);
+  let mut cl: i64 = 0; unsafe { cl = syscall(3, fd, 0, 0); }
+  let s: i64 = gui_set(win.st, 0, 0 - 1);
+  return 1;
+}
+
+// ---- Bangla API (১:১:১ wrappers over the EN core) ----
+কাঠামো ক্যানভাস { গোপন st: সংখ্যা }
+কাঠামো জানালা { গোপন st: সংখ্যা }
+কাঠামো বোতাম { গোপন st: সংখ্যা }
+কাঠামো লেখাঘর { গোপন st: সংখ্যা }
+কাঠামো সাজানো { গোপন st: সংখ্যা }
+কাঠামো আয়তক্ষেত্র { x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা }
+কাঠামো ঘটনা { kind: সংখ্যা, x: সংখ্যা, y: সংখ্যা, key: সংখ্যা, button: সংখ্যা, w: সংখ্যা, h: সংখ্যা }
+কাঠামো থিম { bg: সংখ্যা, panel: সংখ্যা, fg: সংখ্যা, muted: সংখ্যা, accent: সংখ্যা, up: সংখ্যা, down: সংখ্যা, border: সংখ্যা }
+কাঠামো মোমবাতি { o: সংখ্যা, h: সংখ্যা, l: সংখ্যা, c: সংখ্যা }
+কাজ gui_bn_copy_string(src: &String, out: &বদলানো নিজলেখা) -> বুল {
+  ধরো বদলানো i: সংখ্যা = ০;
+  যতক্ষণ i < string_len(src) {
+    ধরো b: সংখ্যা = string_byte_at(src, i);
+    ধরো p: বুল = বাইট_যোগ(out, b);
+    i = i + ১;
+  }
+  ফেরত সত্য;
+}
+কাজ gui_bn_copy_local(src: &নিজলেখা, out: &বদলানো String) -> বুল {
+  ধরো বদলানো i: সংখ্যা = ০;
+  যতক্ষণ i < নিজলেখা_দৈর্ঘ্য(src) {
+    ধরো b: সংখ্যা = নিজলেখা_বাইট_এ(src, i);
+    ধরো p: বুল = string_push_byte(out, b);
+    i = i + ১;
+  }
+  ফেরত সত্য;
+}
+কাজ gui_bn_copy_candles(src: &ভেক্টর<মোমবাতি>, dst: &বদলানো Vec<Candle>) -> সংখ্যা {
+  ধরো n: সংখ্যা = ভেক্টর_দৈর্ঘ্য(src);
+  ধরো বদলানো i: সংখ্যা = ০;
+  যতক্ষণ i < n {
+    ধরো বদলানো c: মোমবাতি = মোমবাতি { o: ০, h: ০, l: ০, c: ০ };
+    যদি ভেক্টর_নাও_ধার(src, i, &বদলানো c) {
+      ধরো বদলানো ec: Candle = Candle { o: c.o, h: c.h, l: c.l, c: c.c };
+      ধরো p: সংখ্যা = vec_push_ref(dst, &ec);
+    }
+    i = i + ১;
+  }
+  ফেরত n;
+}
+কাজ রং_rgb(r: সংখ্যা, g: সংখ্যা, b: সংখ্যা) -> সংখ্যা {
+  ধরো r: সংখ্যা = color_rgb(r, g, b);
+  ফেরত r;
+}
+কাজ ক্যানভাস_নতুন(w: সংখ্যা, h: সংখ্যা) -> ক্যানভাস {
+  ধরো বদলানো tmp_r: Canvas = canvas_new(w, h);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত ক্যানভাস { st: st_r };
+}
+কাজ ক্যানভাস_মুক্ত(cv: &বদলানো ক্যানভাস) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_free(&বদলানো tmp_cv);
+  cv.st = tmp_cv.st;
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_চওড়া(cv: &ক্যানভাস) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_width(&tmp_cv);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_উঁচু(cv: &ক্যানভাস) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_height(&tmp_cv);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_ভরাও(cv: &ক্যানভাস, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_fill(&tmp_cv, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_পিক্সেল_বসাও(cv: &ক্যানভাস, x: সংখ্যা, y: সংখ্যা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_set_pixel(&tmp_cv, x, y, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_পিক্সেল(cv: &ক্যানভাস, x: সংখ্যা, y: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_pixel(&tmp_cv, x, y);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_চৌকো(cv: &ক্যানভাস, x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_rect(&tmp_cv, x, y, w, h, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_চৌকো_ধার(cv: &ক্যানভাস, x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_rect_outline(&tmp_cv, x, y, w, h, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_রেখা(cv: &ক্যানভাস, x০: সংখ্যা, y০: সংখ্যা, x১: সংখ্যা, y১: সংখ্যা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_line(&tmp_cv, x০, y০, x১, y১, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_বৃত্ত(cv: &ক্যানভাস, cx: সংখ্যা, cy: সংখ্যা, r: সংখ্যা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_circle(&tmp_cv, cx, cy, r, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_বৃত্ত_ধার(cv: &ক্যানভাস, cx: সংখ্যা, cy: সংখ্যা, r: সংখ্যা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_circle_outline(&tmp_cv, cx, cy, r, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_লেখা_চওড়া(text: &লেখা, scale: সংখ্যা) -> সংখ্যা {
+  ধরো r: সংখ্যা = canvas_text_width(text, scale);
+  ফেরত r;
+}
+কাজ ক্যানভাস_লেখা(cv: &ক্যানভাস, x: সংখ্যা, y: সংখ্যা, text: &লেখা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_text(&tmp_cv, x, y, text, color);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_লেখা_মাপ(cv: &ক্যানভাস, scale: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_set_text_scale(&tmp_cv, scale);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_ppm_রাখো(cv: &ক্যানভাস, path: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = canvas_save_ppm(&tmp_cv, path);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ ক্যানভাস_ppm_লেখা_রাখো(cv: &ক্যানভাস, path: &নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_path: String = string_new();
+  ধরো ti_path: সংখ্যা = string_init(&বদলানো tmp_path);
+  ধরো cp_path: বুল = gui_bn_copy_local(path, &বদলানো tmp_path);
+  ধরো r: সংখ্যা = canvas_save_ppm_string(&tmp_cv, &tmp_path);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ থিম_অন্ধকার() -> থিম {
+  ধরো বদলানো tmp_r: Theme = theme_dark();
+  ফেরত থিম { bg: tmp_r.bg, panel: tmp_r.panel, fg: tmp_r.fg, muted: tmp_r.muted, accent: tmp_r.accent, up: tmp_r.up, down: tmp_r.down, border: tmp_r.border };
+}
+কাজ থিম_আলো() -> থিম {
+  ধরো বদলানো tmp_r: Theme = theme_light();
+  ফেরত থিম { bg: tmp_r.bg, panel: tmp_r.panel, fg: tmp_r.fg, muted: tmp_r.muted, accent: tmp_r.accent, up: tmp_r.up, down: tmp_r.down, border: tmp_r.border };
+}
+কাজ সাজানো_সারি(x: সংখ্যা, y: সংখ্যা, gap: সংখ্যা) -> সাজানো {
+  ধরো বদলানো tmp_r: Layout = layout_row(x, y, gap);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত সাজানো { st: st_r };
+}
+কাজ সাজানো_স্তম্ভ(x: সংখ্যা, y: সংখ্যা, gap: সংখ্যা) -> সাজানো {
+  ধরো বদলানো tmp_r: Layout = layout_column(x, y, gap);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত সাজানো { st: st_r };
+}
+কাজ সাজানো_পরের(lay: &বদলানো সাজানো, w: সংখ্যা, h: সংখ্যা) -> আয়তক্ষেত্র {
+  ধরো বদলানো tmp_lay: Layout = Layout { st: lay.st };
+  ধরো বদলানো tmp_r: Rect = layout_next(&বদলানো tmp_lay, w, h);
+  lay.st = tmp_lay.st;
+  ভুলে_যাও(tmp_lay);
+  ফেরত আয়তক্ষেত্র { x: tmp_r.x, y: tmp_r.y, w: tmp_r.w, h: tmp_r.h };
+}
+কাজ লেবেল_আঁকো(cv: &ক্যানভাস, x: সংখ্যা, y: সংখ্যা, text: &লেখা, th: &থিম) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  ধরো r: সংখ্যা = label_draw(&tmp_cv, x, y, text, &tmp_th);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ বোতাম_নতুন(x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা, text: &লেখা) -> বোতাম {
+  ধরো বদলানো tmp_r: Button = button_new(x, y, w, h, text);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত বোতাম { st: st_r };
+}
+কাজ বোতাম_আঁকো(cv: &ক্যানভাস, btn: &বোতাম, th: &থিম) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_btn: Button = Button { st: btn.st };
+  ধরো বদলানো tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  ধরো r: সংখ্যা = button_draw(&tmp_cv, &tmp_btn, &tmp_th);
+  ভুলে_যাও(tmp_cv);
+  ভুলে_যাও(tmp_btn);
+  ফেরত r;
+}
+কাজ বোতাম_ঘটনা(btn: &বদলানো বোতাম, ev: &ঘটনা) -> সংখ্যা {
+  ধরো বদলানো tmp_btn: Button = Button { st: btn.st };
+  ধরো বদলানো tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  ধরো r: সংখ্যা = button_handle(&বদলানো tmp_btn, &tmp_ev);
+  btn.st = tmp_btn.st;
+  ভুলে_যাও(tmp_btn);
+  ফেরত r;
+}
+কাজ লেখাঘর_নতুন(x: সংখ্যা, y: সংখ্যা, w: সংখ্যা, h: সংখ্যা) -> লেখাঘর {
+  ধরো বদলানো tmp_r: TextInput = text_input_new(x, y, w, h);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত লেখাঘর { st: st_r };
+}
+কাজ লেখাঘর_আঁকো(cv: &ক্যানভাস, ti: &লেখাঘর, th: &থিম) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_ti: TextInput = TextInput { st: ti.st };
+  ধরো বদলানো tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  ধরো r: সংখ্যা = text_input_draw(&tmp_cv, &tmp_ti, &tmp_th);
+  ভুলে_যাও(tmp_cv);
+  ভুলে_যাও(tmp_ti);
+  ফেরত r;
+}
+কাজ লেখাঘর_ঘটনা(ti: &বদলানো লেখাঘর, ev: &ঘটনা) -> সংখ্যা {
+  ধরো বদলানো tmp_ti: TextInput = TextInput { st: ti.st };
+  ধরো বদলানো tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  ধরো r: সংখ্যা = text_input_handle(&বদলানো tmp_ti, &tmp_ev);
+  ti.st = tmp_ti.st;
+  ভুলে_যাও(tmp_ti);
+  ফেরত r;
+}
+কাজ লেখাঘর_লেখা(ti: &লেখাঘর, out: &বদলানো নিজলেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_ti: TextInput = TextInput { st: ti.st };
+  ধরো বদলানো tmp_out: String = string_new();
+  ধরো ti_out: সংখ্যা = string_init(&বদলানো tmp_out);
+  ধরো r: সংখ্যা = text_input_text(&tmp_ti, &বদলানো tmp_out);
+  ভুলে_যাও(tmp_ti);
+  ধরো cp_out: বুল = gui_bn_copy_string(&tmp_out, out);
+  ফেরত r;
+}
+কাজ মোমবাতি_আঁকো(cv: &ক্যানভাস, area: &আয়তক্ষেত্র, candles: &ভেক্টর<মোমবাতি>, th: &থিম) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_area: Rect = Rect { x: area.x, y: area.y, w: area.w, h: area.h };
+  ধরো বদলানো tmp_candles: Vec<Candle> = vec_new::<Candle>();
+  ধরো vi_candles: সংখ্যা = vec_init(&বদলানো tmp_candles);
+  ধরো vc_candles: সংখ্যা = gui_bn_copy_candles(candles, &বদলানো tmp_candles);
+  ধরো বদলানো tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  ধরো r: সংখ্যা = candles_draw(&tmp_cv, &tmp_area, &tmp_candles, &tmp_th);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ gui_ডিসপ্লে_আছে() -> বুল {
+  ধরো r: বুল = gui_has_display();
+  ফেরত r;
+}
+কাজ জানালা_খোলো(title: &লেখা, w: সংখ্যা, h: সংখ্যা) -> জানালা {
+  ধরো বদলানো tmp_r: Window = window_open(title, w, h);
+  ধরো st_r: সংখ্যা = tmp_r.st;
+  ভুলে_যাও(tmp_r);
+  ফেরত জানালা { st: st_r };
+}
+কাজ জানালা_খোলা_আছে(win: &জানালা) -> বুল {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: বুল = window_is_open(&tmp_win);
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+কাজ জানালা_দেখাও(win: &জানালা, cv: &ক্যানভাস) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো r: সংখ্যা = window_present(&tmp_win, &tmp_cv);
+  ভুলে_যাও(tmp_win);
+  ভুলে_যাও(tmp_cv);
+  ফেরত r;
+}
+কাজ জানালা_ঘটনা_অপেক্ষা(win: &বদলানো জানালা, timeout_ms: সংখ্যা, ev: &বদলানো ঘটনা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো বদলানো tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  ধরো r: সংখ্যা = window_poll(&বদলানো tmp_win, timeout_ms, &বদলানো tmp_ev);
+  win.st = tmp_win.st;
+  ভুলে_যাও(tmp_win);
+  ev.kind = tmp_ev.kind;
+  ev.x = tmp_ev.x;
+  ev.y = tmp_ev.y;
+  ev.key = tmp_ev.key;
+  ev.button = tmp_ev.button;
+  ev.w = tmp_ev.w;
+  ev.h = tmp_ev.h;
+  ফেরত r;
+}
+কাজ জানালা_বন্ধ(win: &বদলানো জানালা) -> সংখ্যা {
+  ধরো বদলানো tmp_win: Window = Window { st: win.st };
+  ধরো r: সংখ্যা = window_close(&বদলানো tmp_win);
+  win.st = tmp_win.st;
+  ভুলে_যাও(tmp_win);
+  ফেরত r;
+}
+
+// ---- Banglish API (1:1:1 wrappers over the EN core) ----
+kathamo kyanbhas { gopon st: songkhya }
+kathamo janala { gopon st: songkhya }
+kathamo botam { gopon st: songkhya }
+kathamo lekha_ghor { gopon st: songkhya }
+kathamo sajano { gopon st: songkhya }
+kathamo ayotokhetro { x: songkhya, y: songkhya, w: songkhya, h: songkhya }
+kathamo ghotona { kind: songkhya, x: songkhya, y: songkhya, key: songkhya, button: songkhya, w: songkhya, h: songkhya }
+kathamo thim { bg: songkhya, panel: songkhya, fg: songkhya, muted: songkhya, accent: songkhya, up: songkhya, down: songkhya, border: songkhya }
+kathamo mombati { o: songkhya, h: songkhya, l: songkhya, c: songkhya }
+kaj gui_bl_copy_string(src: &String, out: &bodlano nijlekha) -> bul {
+  dhoro bodlano i: songkhya = 0;
+  jotokkhon i < string_len(src) {
+    dhoro b: songkhya = string_byte_at(src, i);
+    dhoro p: bul = bait_jog(out, b);
+    i = i + 1;
+  }
+  ferot sotto;
+}
+kaj gui_bl_copy_local(src: &nijlekha, out: &bodlano String) -> bul {
+  dhoro bodlano i: songkhya = 0;
+  jotokkhon i < nijlekha_doirgho(src) {
+    dhoro b: songkhya = nijlekha_bait_e(src, i);
+    dhoro p: bul = string_push_byte(out, b);
+    i = i + 1;
+  }
+  ferot sotto;
+}
+kaj gui_bl_copy_candles(src: &vektor<mombati>, dst: &bodlano Vec<Candle>) -> songkhya {
+  dhoro n: songkhya = vektor_doirgho(src);
+  dhoro bodlano i: songkhya = 0;
+  jotokkhon i < n {
+    dhoro bodlano c: mombati = mombati { o: 0, h: 0, l: 0, c: 0 };
+    jodi vektor_nao_dhar(src, i, &bodlano c) {
+      dhoro bodlano ec: Candle = Candle { o: c.o, h: c.h, l: c.l, c: c.c };
+      dhoro p: songkhya = vec_push_ref(dst, &ec);
+    }
+    i = i + 1;
+  }
+  ferot n;
+}
+kaj rong_rgb(r: songkhya, g: songkhya, b: songkhya) -> songkhya {
+  dhoro r: songkhya = color_rgb(r, g, b);
+  ferot r;
+}
+kaj kyanbhas_notun(w: songkhya, h: songkhya) -> kyanbhas {
+  dhoro bodlano tmp_r: Canvas = canvas_new(w, h);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot kyanbhas { st: st_r };
+}
+kaj kyanbhas_mukto(cv: &bodlano kyanbhas) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_free(&bodlano tmp_cv);
+  cv.st = tmp_cv.st;
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_chowra(cv: &kyanbhas) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_width(&tmp_cv);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_uchu(cv: &kyanbhas) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_height(&tmp_cv);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_bhorao(cv: &kyanbhas, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_fill(&tmp_cv, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_pixel_bosao(cv: &kyanbhas, x: songkhya, y: songkhya, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_set_pixel(&tmp_cv, x, y, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_pixel(cv: &kyanbhas, x: songkhya, y: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_pixel(&tmp_cv, x, y);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_chouko(cv: &kyanbhas, x: songkhya, y: songkhya, w: songkhya, h: songkhya, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_rect(&tmp_cv, x, y, w, h, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_chouko_dhar(cv: &kyanbhas, x: songkhya, y: songkhya, w: songkhya, h: songkhya, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_rect_outline(&tmp_cv, x, y, w, h, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_rekha(cv: &kyanbhas, x0: songkhya, y0: songkhya, x1: songkhya, y1: songkhya, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_line(&tmp_cv, x0, y0, x1, y1, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_britto(cv: &kyanbhas, cx: songkhya, cy: songkhya, r: songkhya, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_circle(&tmp_cv, cx, cy, r, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_britto_dhar(cv: &kyanbhas, cx: songkhya, cy: songkhya, r: songkhya, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_circle_outline(&tmp_cv, cx, cy, r, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_lekha_chowra(text: &lekha, scale: songkhya) -> songkhya {
+  dhoro r: songkhya = canvas_text_width(text, scale);
+  ferot r;
+}
+kaj kyanbhas_lekha(cv: &kyanbhas, x: songkhya, y: songkhya, text: &lekha, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_text(&tmp_cv, x, y, text, color);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_lekha_map(cv: &kyanbhas, scale: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_set_text_scale(&tmp_cv, scale);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_ppm_rakho(cv: &kyanbhas, path: &lekha) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = canvas_save_ppm(&tmp_cv, path);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj kyanbhas_ppm_lekha_rakho(cv: &kyanbhas, path: &nijlekha) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_path: String = string_new();
+  dhoro ti_path: songkhya = string_init(&bodlano tmp_path);
+  dhoro cp_path: bul = gui_bl_copy_local(path, &bodlano tmp_path);
+  dhoro r: songkhya = canvas_save_ppm_string(&tmp_cv, &tmp_path);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj thim_ondhokar() -> thim {
+  dhoro bodlano tmp_r: Theme = theme_dark();
+  ferot thim { bg: tmp_r.bg, panel: tmp_r.panel, fg: tmp_r.fg, muted: tmp_r.muted, accent: tmp_r.accent, up: tmp_r.up, down: tmp_r.down, border: tmp_r.border };
+}
+kaj thim_alo() -> thim {
+  dhoro bodlano tmp_r: Theme = theme_light();
+  ferot thim { bg: tmp_r.bg, panel: tmp_r.panel, fg: tmp_r.fg, muted: tmp_r.muted, accent: tmp_r.accent, up: tmp_r.up, down: tmp_r.down, border: tmp_r.border };
+}
+kaj sajano_sari(x: songkhya, y: songkhya, gap: songkhya) -> sajano {
+  dhoro bodlano tmp_r: Layout = layout_row(x, y, gap);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot sajano { st: st_r };
+}
+kaj sajano_stombho(x: songkhya, y: songkhya, gap: songkhya) -> sajano {
+  dhoro bodlano tmp_r: Layout = layout_column(x, y, gap);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot sajano { st: st_r };
+}
+kaj sajano_porer(lay: &bodlano sajano, w: songkhya, h: songkhya) -> ayotokhetro {
+  dhoro bodlano tmp_lay: Layout = Layout { st: lay.st };
+  dhoro bodlano tmp_r: Rect = layout_next(&bodlano tmp_lay, w, h);
+  lay.st = tmp_lay.st;
+  bhule_jao(tmp_lay);
+  ferot ayotokhetro { x: tmp_r.x, y: tmp_r.y, w: tmp_r.w, h: tmp_r.h };
+}
+kaj lebel_anko(cv: &kyanbhas, x: songkhya, y: songkhya, text: &lekha, th: &thim) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  dhoro r: songkhya = label_draw(&tmp_cv, x, y, text, &tmp_th);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj botam_notun(x: songkhya, y: songkhya, w: songkhya, h: songkhya, text: &lekha) -> botam {
+  dhoro bodlano tmp_r: Button = button_new(x, y, w, h, text);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot botam { st: st_r };
+}
+kaj botam_anko(cv: &kyanbhas, btn: &botam, th: &thim) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_btn: Button = Button { st: btn.st };
+  dhoro bodlano tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  dhoro r: songkhya = button_draw(&tmp_cv, &tmp_btn, &tmp_th);
+  bhule_jao(tmp_cv);
+  bhule_jao(tmp_btn);
+  ferot r;
+}
+kaj botam_ghotona(btn: &bodlano botam, ev: &ghotona) -> songkhya {
+  dhoro bodlano tmp_btn: Button = Button { st: btn.st };
+  dhoro bodlano tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  dhoro r: songkhya = button_handle(&bodlano tmp_btn, &tmp_ev);
+  btn.st = tmp_btn.st;
+  bhule_jao(tmp_btn);
+  ferot r;
+}
+kaj lekha_ghor_notun(x: songkhya, y: songkhya, w: songkhya, h: songkhya) -> lekha_ghor {
+  dhoro bodlano tmp_r: TextInput = text_input_new(x, y, w, h);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot lekha_ghor { st: st_r };
+}
+kaj lekha_ghor_anko(cv: &kyanbhas, ti: &lekha_ghor, th: &thim) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_ti: TextInput = TextInput { st: ti.st };
+  dhoro bodlano tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  dhoro r: songkhya = text_input_draw(&tmp_cv, &tmp_ti, &tmp_th);
+  bhule_jao(tmp_cv);
+  bhule_jao(tmp_ti);
+  ferot r;
+}
+kaj lekha_ghor_ghotona(ti: &bodlano lekha_ghor, ev: &ghotona) -> songkhya {
+  dhoro bodlano tmp_ti: TextInput = TextInput { st: ti.st };
+  dhoro bodlano tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  dhoro r: songkhya = text_input_handle(&bodlano tmp_ti, &tmp_ev);
+  ti.st = tmp_ti.st;
+  bhule_jao(tmp_ti);
+  ferot r;
+}
+kaj lekha_ghor_lekha(ti: &lekha_ghor, out: &bodlano nijlekha) -> songkhya {
+  dhoro bodlano tmp_ti: TextInput = TextInput { st: ti.st };
+  dhoro bodlano tmp_out: String = string_new();
+  dhoro ti_out: songkhya = string_init(&bodlano tmp_out);
+  dhoro r: songkhya = text_input_text(&tmp_ti, &bodlano tmp_out);
+  bhule_jao(tmp_ti);
+  dhoro cp_out: bul = gui_bl_copy_string(&tmp_out, out);
+  ferot r;
+}
+kaj mombati_anko(cv: &kyanbhas, area: &ayotokhetro, candles: &vektor<mombati>, th: &thim) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_area: Rect = Rect { x: area.x, y: area.y, w: area.w, h: area.h };
+  dhoro bodlano tmp_candles: Vec<Candle> = vec_new::<Candle>();
+  dhoro vi_candles: songkhya = vec_init(&bodlano tmp_candles);
+  dhoro vc_candles: songkhya = gui_bl_copy_candles(candles, &bodlano tmp_candles);
+  dhoro bodlano tmp_th: Theme = Theme { bg: th.bg, panel: th.panel, fg: th.fg, muted: th.muted, accent: th.accent, up: th.up, down: th.down, border: th.border };
+  dhoro r: songkhya = candles_draw(&tmp_cv, &tmp_area, &tmp_candles, &tmp_th);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj gui_display_ache() -> bul {
+  dhoro r: bul = gui_has_display();
+  ferot r;
+}
+kaj janala_kholo(title: &lekha, w: songkhya, h: songkhya) -> janala {
+  dhoro bodlano tmp_r: Window = window_open(title, w, h);
+  dhoro st_r: songkhya = tmp_r.st;
+  bhule_jao(tmp_r);
+  ferot janala { st: st_r };
+}
+kaj janala_khola_ache(win: &janala) -> bul {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: bul = window_is_open(&tmp_win);
+  bhule_jao(tmp_win);
+  ferot r;
+}
+kaj janala_dekhao(win: &janala, cv: &kyanbhas) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro r: songkhya = window_present(&tmp_win, &tmp_cv);
+  bhule_jao(tmp_win);
+  bhule_jao(tmp_cv);
+  ferot r;
+}
+kaj janala_ghotona_opekkha(win: &bodlano janala, timeout_ms: songkhya, ev: &bodlano ghotona) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro bodlano tmp_ev: GuiEvent = GuiEvent { kind: ev.kind, x: ev.x, y: ev.y, key: ev.key, button: ev.button, w: ev.w, h: ev.h };
+  dhoro r: songkhya = window_poll(&bodlano tmp_win, timeout_ms, &bodlano tmp_ev);
+  win.st = tmp_win.st;
+  bhule_jao(tmp_win);
+  ev.kind = tmp_ev.kind;
+  ev.x = tmp_ev.x;
+  ev.y = tmp_ev.y;
+  ev.key = tmp_ev.key;
+  ev.button = tmp_ev.button;
+  ev.w = tmp_ev.w;
+  ev.h = tmp_ev.h;
+  ferot r;
+}
+kaj janala_bondho(win: &bodlano janala) -> songkhya {
+  dhoro bodlano tmp_win: Window = Window { st: win.st };
+  dhoro r: songkhya = window_close(&bodlano tmp_win);
+  win.st = tmp_win.st;
+  bhule_jao(tmp_win);
+  ferot r;
+}

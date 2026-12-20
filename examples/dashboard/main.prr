@@ -1,0 +1,224 @@
+use std;
+use gui;
+// Trading dashboard mock: first consumer of the gui library.
+// Candles come from std sqlite :memory: (integration proof).
+// Modes:
+//   dashboard --ppm <path>   headless render to PPM, exit 0
+//   dashboard --check        headless render + pixel checks, exit 42
+//   dashboard [--frames N]   X11 window (N polls then exit 42; default run until close)
+fn gui_max2(a: i64, b: i64) -> i64 { if a > b { return a; } return b; }
+fn gui_min2(a: i64, b: i64) -> i64 { if a < b { return a; } return b; }
+fn push_i64(s: &mut String, v: i64) -> bool {
+  if v == 0 { return string_push_str(s, "0"); }
+  let mut n: i64 = v;
+  let mut digits: String = string_new();
+  let di: i64 = string_init(&mut digits);
+  while n > 0 {
+    let d: bool = string_push_byte(&mut digits, 48 + n % 10);
+    n = n / 10;
+  }
+  let mut i: i64 = string_len(&digits) - 1;
+  while i >= 0 {
+    let p: bool = string_push_byte(s, string_byte_at(&digits, i));
+    i = i - 1;
+  }
+  return true;
+}
+fn parse_i64(s: &String) -> i64 {
+  let mut n: i64 = 0;
+  let mut i: i64 = 0;
+  while i < string_len(s) {
+    let b: i64 = string_byte_at(s, i);
+    if b >= 48 { if b <= 57 { n = n * 10 + (b - 48); } }
+    i = i + 1;
+  }
+  return n;
+}
+fn load_candles(candles: &mut Vec<Candle>) -> i64 {
+  let mut db: SqliteDb = sqlite_new();
+  let r: Result<i64, i64> = sqlite_open(&mut db, ":memory:");
+  match r { Ok(v) => { } Err(e) => { return 0 - 1; } }
+  let c: Result<i64, i64> = sqlite_exec(&mut db,
+    "CREATE TABLE candles(id INTEGER PRIMARY KEY, o INTEGER, h INTEGER, l INTEGER, c INTEGER)");
+  // deterministic pseudo-random walk, prices in cents
+  let mut price: i64 = 6700000;
+  let mut seed: i64 = 123456789;
+  let mut i: i64 = 0;
+  while i < 36 {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    let drift: i64 = (seed % 40000) - 19000;
+    let o: i64 = price;
+    let cl: i64 = price + drift;
+    let hi: i64 = gui_max2(o, cl) + (seed % 9000);
+    let lo: i64 = gui_min2(o, cl) - ((seed / 7) % 9000);
+    let mut sql: String = string_new();
+    let si: i64 = string_init(&mut sql);
+    let p1: bool = string_push_str(&mut sql, "INSERT INTO candles(o,h,l,c) VALUES(");
+    let p2: bool = push_i64(&mut sql, o);
+    let p3: bool = string_push_str(&mut sql, ",");
+    let p4: bool = push_i64(&mut sql, hi);
+    let p5: bool = string_push_str(&mut sql, ",");
+    let p6: bool = push_i64(&mut sql, lo);
+    let p7: bool = string_push_str(&mut sql, ",");
+    let p8: bool = push_i64(&mut sql, cl);
+    let p9: bool = string_push_str(&mut sql, ")");
+    let ins: Result<i64, i64> = sqlite_exec_string(&mut db, &sql);
+    price = cl;
+    i = i + 1;
+  }
+  let mut rows: SqliteRows = sqlite_rows_new();
+  let q: Result<i64, i64> = sqlite_query(&mut db,
+    "SELECT o, h, l, c FROM candles ORDER BY id", &mut rows);
+  match q { Ok(v) => { } Err(e) => { return 0 - 2; } }
+  let n: i64 = sqlite_rows_count(&rows);
+  let mut j: i64 = 0;
+  while j < n {
+    let mut candle: Candle = Candle { o: 0, h: 0, l: 0, c: 0 };
+    let oo: Option<i64> = sqlite_rows_int(&rows, j, 0);
+    match oo { Some(v) => { candle.o = v; } None => { } }
+    let oh: Option<i64> = sqlite_rows_int(&rows, j, 1);
+    match oh { Some(v) => { candle.h = v; } None => { } }
+    let ol: Option<i64> = sqlite_rows_int(&rows, j, 2);
+    match ol { Some(v) => { candle.l = v; } None => { } }
+    let oc: Option<i64> = sqlite_rows_int(&rows, j, 3);
+    match oc { Some(v) => { candle.c = v; } None => { } }
+    let pushed: i64 = vec_push_ref(candles, &candle);
+    j = j + 1;
+  }
+  let closed: i64 = sqlite_close(&mut db);
+  return n;
+}
+fn draw_scene(cv: &Canvas, th: &Theme, candles: &Vec<Candle>,
+              btn: &Button, ti: &TextInput, clicks: i64) -> i64 {
+  let f: i64 = canvas_fill(cv, th.bg);
+  let mut col: Layout = layout_column(16, 12, 8);
+  let title_r: Rect = layout_next(&mut col, 600, 32);
+  let sc: i64 = canvas_set_text_scale(cv, 2);
+  let t1: i64 = label_draw(cv, title_r.x, title_r.y, "BTCUSDT Dashboard", th);
+  let sc1: i64 = canvas_set_text_scale(cv, 1);
+  let sub_r: Rect = layout_next(&mut col, 700, 16);
+  let t2: i64 = label_draw(cv, sub_r.x, sub_r.y,
+    "Pirbaba GUI - Bangla: ট্রেডিং ড্যাশবোর্ড - Banglish: trading dashboard", th);
+  let chart: Rect = Rect { x: 16, y: 92, w: 640, h: 420 };
+  let drawn: i64 = candles_draw(cv, &chart, candles, th);
+  // side panel
+  let panel: i64 = canvas_rect(cv, 672, 92, 272, 420, th.panel);
+  let panel_b: i64 = canvas_rect_outline(cv, 672, 92, 272, 420, th.border);
+  let mut side: Layout = layout_column(688, 108, 10);
+  let r1: Rect = layout_next(&mut side, 240, 16);
+  let l1: i64 = label_draw(cv, r1.x, r1.y, "Positions / অবস্থান", th);
+  let r2: Rect = layout_next(&mut side, 240, 16);
+  let l2: i64 = label_draw(cv, r2.x, r2.y, "BTCUSDT LONG 0.250", th);
+  let r3: Rect = layout_next(&mut side, 240, 16);
+  let l3: i64 = canvas_text(cv, r3.x, r3.y, "P&L +$1,240.55", th.up);
+  let r4: Rect = layout_next(&mut side, 240, 16);
+  let l4: i64 = label_draw(cv, r4.x, r4.y, "Risk / ঝুঁকি: 2.0%", th);
+  let r5: Rect = layout_next(&mut side, 240, 16);
+  let l5: i64 = canvas_text(cv, r5.x, r5.y, "Buy clicks:", th.muted);
+  let bd: i64 = button_draw(cv, btn, th);
+  let td: i64 = text_input_draw(cv, ti, th);
+  let foot: i64 = canvas_text(cv, 16, 532,
+    "EN: paper trading only - BN: কাগজ ট্রেডিং - Banglish: kagoj trading", th.muted);
+  let circ: i64 = canvas_circle_outline(cv, 920, 548, 18, th.accent);
+  let dot: i64 = canvas_circle(cv, 920, 548, 5, th.up);
+  return drawn;
+}
+fn count_color(cv: &Canvas, color: i64) -> i64 {
+  let mut n: i64 = 0;
+  let mut y: i64 = 0;
+  while y < canvas_height(cv) {
+    let mut x: i64 = 0;
+    while x < canvas_width(cv) {
+      if canvas_pixel(cv, x, y) == color { n = n + 1; }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return n;
+}
+fn main() -> i64 {
+  let th: Theme = theme_dark();
+  let mut candles: Vec<Candle> = vec_new::<Candle>();
+  let vi: i64 = vec_init(&mut candles);
+  let n: i64 = load_candles(&mut candles);
+  if n != 36 { eprintln("sqlite candle load failed"); return 1; }
+  let mut cv: Canvas = canvas_new(960, 600);
+  let mut btn: Button = button_new(688, 300, 160, 36, "Buy / কেনো");
+  let mut ti: TextInput = text_input_new(688, 352, 240, 32);
+  if args_count() > 2 {
+    if arg_eq(1, "--ppm") {
+      let mut path: String = string_new();
+      let pi: i64 = string_init(&mut path);
+      if arg_copy(2, &mut path) == false { return 2; }
+      let drawn: i64 = draw_scene(&cv, &th, &candles, &btn, &ti, 0);
+      // save via fixed buffer path copy
+      let saved: i64 = canvas_save_ppm_string(&cv, &path);
+      if saved != 1 { return 3; }
+      println("dashboard ppm saved");
+      return 0;
+    }
+  }
+  if args_count() > 1 {
+    if arg_eq(1, "--check") {
+      let drawn: i64 = draw_scene(&cv, &th, &candles, &btn, &ti, 0);
+      let bg: i64 = count_color(&cv, th.bg);
+      let up: i64 = count_color(&cv, th.up);
+      let down: i64 = count_color(&cv, th.down);
+      let fg: i64 = count_color(&cv, th.fg);
+      let panel: i64 = count_color(&cv, th.panel);
+      print("bg="); println_i64(bg);
+      print("up="); println_i64(up);
+      print("down="); println_i64(down);
+      print("fg="); println_i64(fg);
+      print("panel="); println_i64(panel);
+      if bg < 10000 { return 10; }
+      if up < 200 { return 11; }
+      if down < 200 { return 12; }
+      if fg < 500 { return 13; }
+      if panel < 10000 { return 14; }
+      println("dashboard pixel check ok");
+      return 42;
+    }
+  }
+  // window mode
+  let mut frames: i64 = 0 - 1;
+  if args_count() > 2 {
+    if arg_eq(1, "--frames") {
+      let mut fs: String = string_new();
+      let fi: i64 = string_init(&mut fs);
+      let ok: bool = arg_copy(2, &mut fs);
+      frames = parse_i64(&fs);
+    }
+  }
+  let mut win: Window = window_open("Pirbaba Trading Dashboard", 960, 600);
+  if window_is_open(&win) == false {
+    eprintln("no X11 display (set DISPLAY, or use --ppm/--check)");
+    return 4;
+  }
+  let mut clicks: i64 = 0;
+  let mut events: i64 = 0;
+  let mut polls: i64 = 0;
+  let drawn0: i64 = draw_scene(&cv, &th, &candles, &btn, &ti, clicks);
+  let pres0: i64 = window_present(&win, &cv);
+  let mut running: i64 = 1;
+  while running == 1 {
+    let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+    let got: i64 = window_poll(&mut win, 50, &mut ev);
+    polls = polls + 1;
+    if got == 1 {
+      events = events + 1;
+      if ev.kind == GUI_EV_CLOSE { running = 0; }
+      let clicked: i64 = button_handle(&mut btn, &ev);
+      if clicked == 1 { clicks = clicks + 1; }
+      let changed: i64 = text_input_handle(&mut ti, &ev);
+      let drawn: i64 = draw_scene(&cv, &th, &candles, &btn, &ti, clicks);
+      let pres: i64 = window_present(&win, &cv);
+    }
+    if frames >= 0 { if polls >= frames { running = 0; } }
+  }
+  print("events="); println_i64(events);
+  print("clicks="); println_i64(clicks);
+  let closed: i64 = window_close(&mut win);
+  if frames >= 0 { return 42; }
+  return 0;
+}

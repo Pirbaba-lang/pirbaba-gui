@@ -1,0 +1,62 @@
+use std;
+use gui;
+// Minimal hello window. --frames N exits after N polls (test mode),
+// --ppm <path> renders headless instead.
+fn main() -> i64 {
+  let th: Theme = theme_dark();
+  let mut cv: Canvas = canvas_new(480, 320);
+  let f: i64 = canvas_fill(&cv, th.bg);
+  let sc: i64 = canvas_set_text_scale(&cv, 2);
+  let t: i64 = label_draw(&cv, 32, 40, "Hello / হ্যালো / Hyalo", &th);
+  let sc1: i64 = canvas_set_text_scale(&cv, 1);
+  let t2: i64 = canvas_text(&cv, 32, 96, "Pirbaba GUI first slice", th.muted);
+  let circ: i64 = canvas_circle(&cv, 400, 240, 40, th.accent);
+  if args_count() > 2 {
+    if arg_eq(1, "--ppm") {
+      let saved: i64 = canvas_save_ppm(&cv, "hello.ppm");
+      println("hello ppm saved as hello.ppm");
+      return saved - 1;
+    }
+  }
+  let mut frames: i64 = 0 - 1;
+  if args_count() > 2 {
+    if arg_eq(1, "--frames") {
+      let mut fs: String = string_new();
+      let fi: i64 = string_init(&mut fs);
+      let ok: bool = arg_copy(2, &mut fs);
+      let mut i: i64 = 0;
+      frames = 0;
+      while i < string_len(&fs) {
+        let b: i64 = string_byte_at(&fs, i);
+        if b >= 48 { if b <= 57 { frames = frames * 10 + (b - 48); } }
+        i = i + 1;
+      }
+    }
+  }
+  let mut win: Window = window_open("Hello Pirbaba GUI", 480, 320);
+  if window_is_open(&win) == false {
+    eprintln("no X11 display");
+    return 4;
+  }
+  let pres: i64 = window_present(&win, &cv);
+  let mut events: i64 = 0;
+  let mut polls: i64 = 0;
+  let mut running: i64 = 1;
+  while running == 1 {
+    let mut ev: GuiEvent = GuiEvent { kind: 0, x: 0, y: 0, key: 0, button: 0, w: 0, h: 0 };
+    let got: i64 = window_poll(&mut win, 50, &mut ev);
+    polls = polls + 1;
+    if got == 1 {
+      events = events + 1;
+      if ev.kind == GUI_EV_CLOSE { running = 0; }
+      if ev.kind == GUI_EV_EXPOSE {
+        let p2: i64 = window_present(&win, &cv);
+      }
+    }
+    if frames >= 0 { if polls >= frames { running = 0; } }
+  }
+  print("events="); println_i64(events);
+  let closed: i64 = window_close(&mut win);
+  if frames >= 0 { return 42; }
+  return 0;
+}

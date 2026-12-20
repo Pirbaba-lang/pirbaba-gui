@@ -1,0 +1,8 @@
+[package]
+name = "dashboard"
+version = "0.1.0"
+entry = "main.prr"
+output = "dashboard"
+
+[dependencies]
+gui = { path = "../.." }
