@@ -1,4 +1,4 @@
-// Pirbaba GUI -- Windows (Win32) window backend, depth7.
+// Pirbaba GUI -- Windows (Win32) window backend, depth8.
 //
 // This module is NOT imported by the Linux library (src/lib.prr
 // is Linux-syscall code and cannot compile for the PE subset).
@@ -17,14 +17,17 @@
 //   window_open(title_utf8_ptr, w, h) -> 1 ok / 0 fail
 //   window_is_open() / window_backend() -> 3 / window_width()
 //   window_height() -- client size, tracks WM_SIZE
-//   window_pixels() -> ARGB8888 framebuffer ptr (fb is sized
-//     at open w*h; stride = open w; present crops to client)
+//   window_pixels() -> ARGB8888 framebuffer ptr (DIB section,
+//     fixed logical canvas sized at open w*h, stride = open w;
+//     present letterbox-scales it to the client size, mouse
+//     coords are inverse-mapped back to fb coords)
 //   window_fill(color) / window_rect(x,y,w,h,color)
 //   window_set_pixel(x,y,color) / window_pixel(x,y)
 //   window_present() -> 1/0 (SetDIBitsToDevice, top-down 32bpp)
 //   window_poll(timeout_ms) -> event kind (same numbers as
 //     Linux GUI_EV_*: 0 none 1 expose 2 close 3 key 4 mouse
-//     down 5 mouse up 6 mouse move 7 resize 8 wheel). Fields
+//     down 5 mouse up 6 mouse move 7 resize 8 wheel
+//     9 text preedit 10 text commit 11 focus 12 timer). Fields
 //     via window_event(field): 0 x 1 y 2 key 3 button 4 w 5 h.
 //     (One field getter, not six: the subset backend caps a
 //     program at 64 functions total -- compiler problem, see
@@ -33,6 +36,18 @@
 //     0 = key up, 2 = WM_CHAR (key = UTF-16 code unit).
 //     WHEEL: key = signed delta (+120 per notch up).
 //   window_close() / window_scale_milli() (DPI/96*1000)
+//   window_ctl(op,a,b) -- depth8 multiplexed control (one fn,
+//     not six, because of the 64-fn subset cap):
+//     1 timer_set(ms,repeat) ms<=0 cancels; kind 12, key=1
+//     2 now_ms() monotonic GetTickCount64
+//     3 cursor(kind) 0 arrow 1 hand 2 ibeam 3 cross 4 wait
+//     4 title(utf8_ptr) SetWindowTextW
+//     5 close_allow(0/1) default 0: WM_CLOSE only queues
+//       kind 2 (app vetoes); 1: DefWindowProc destroys
+//     6 text_get(out,cap) latest preedit/commit UTF-8 by
+//       current event kind, returns byte len
+//     7 ime_caret(x,y) fb coords, candidate window position
+//     8 text_enable(0/1) no-op 1 (IME always on)
 //   window_clipboard_set(utf8_ptr) -> 1/0
 //   window_clipboard_get(out_ptr, cap) -> byte len (no NUL count)
 //
@@ -52,6 +67,7 @@ extern "kernel32.dll" {
   fn MultiByteToWideChar(cp: i64, flags: i64, src: i64, srclen: i64, dst: i64, dstcap: i64) -> i64;
   fn WideCharToMultiByte(cp: i64, flags: i64, src: i64, srclen: i64, dst: i64, dstcap: i64, def: i64, used: i64) -> i64;
   fn Sleep(ms: i64) -> i64;
+  fn GetTickCount64() -> i64;
 }
 extern "user32.dll" {
   fn RegisterClassExW(wc: i64) -> i64;
@@ -79,15 +95,37 @@ extern "user32.dll" {
   fn SetClipboardData(format: i64, mem: i64) -> i64;
   fn GetClipboardData(format: i64) -> i64;
   fn GetDpiForWindow(hwnd: i64) -> i64;
+  fn SetTimer(hwnd: i64, id: i64, ms: i64, proc: i64) -> i64;
+  fn KillTimer(hwnd: i64, id: i64) -> i64;
+  fn SetCursor(cursor: i64) -> i64;
+  fn SetWindowTextW(hwnd: i64, title: i64) -> i64;
 }
 extern "gdi32.dll" {
-  fn SetDIBitsToDevice(dc: i64, x: i64, y: i64, w: i64, h: i64, sx: i64, sy: i64, start: i64, lines: i64, bits: i64, bmi: i64, usage: i64) -> i64;
+  fn CreateCompatibleDC(dc: i64) -> i64;
+  fn CreateDIBSection(dc: i64, bmi: i64, usage: i64, bits: i64, section: i64, offset: i64) -> i64;
+  fn SelectObject(dc: i64, obj: i64) -> i64;
+  fn StretchBlt(dst: i64, x: i64, y: i64, w: i64, h: i64, src: i64, sx: i64, sy: i64, sw: i64, sh: i64, rop: i64) -> i64;
+  fn SetStretchBltMode(dc: i64, mode: i64) -> i64;
+  fn SetBrushOrgEx(dc: i64, x: i64, y: i64, point: i64) -> i64;
+  fn PatBlt(dc: i64, x: i64, y: i64, w: i64, h: i64, rop: i64) -> i64;
+  fn DeleteObject(obj: i64) -> i64;
+  fn DeleteDC(dc: i64) -> i64;
+  fn GdiFlush() -> i64;
+}
+extern "imm32.dll" {
+  fn ImmGetContext(hwnd: i64) -> i64;
+  fn ImmGetCompositionStringW(himc: i64, flag: i64, buf: i64, bytes: i64) -> i64;
+  fn ImmReleaseContext(hwnd: i64, himc: i64) -> i64;
+  fn ImmSetCompositionWindow(himc: i64, form: i64) -> i64;
 }
 
 // state slots (i64 words): 0 hwnd 1 inst 2 fb ptr 3 fb w 4 fb h
 // 5 client w 6 client h 7 registered 8 ev head 9 ev tail
 // 10 cur kind 11 cur x 12 cur y 13 cur key 14 cur button
-// 15 cur w 16 cur h 17 quit seen
+// 15 cur w 16 cur h 17 quit seen 18 memdc 19 hbitmap
+// 20 prev obj 21 cursor 22 close_allow 23 dx 24 dy 25 dw
+// 26 dh 27 preedit len 28 commit len 29 composing
+// 30 timer repeat 31 mapped x 32 mapped y
 static win_state: [u8; 512];
 static win_evring: [u8; 3584];
 static win_wc: [u8; 80];
@@ -96,37 +134,39 @@ static win_ps: [u8; 72];
 static win_rect: [u8; 16];
 static win_bmi: [u8; 48];
 static win_title_w: [u8; 512];
+static win_ime_w: [u8; 512];
+static win_preedit: [u8; 768];
+static win_commit: [u8; 768];
+static win_compform: [u8; 24];
 
-fn win_get(slot: i64) -> i64 { return load64(win_state, slot); }
-fn win_set(slot: i64, v: i64) -> i64 { return store64(win_state, slot, v); }
 
 fn win_push_ev(kind: i64, x: i64, y: i64, key: i64, button: i64) -> i64 {
-  let tail: i64 = win_get(9);
+  let tail: i64 = load64(win_state, 9);
   let next: i64 = (tail + 1) % 64;
-  if next == win_get(8) { return 0; }
+  if next == load64(win_state, 8) { return 0; }
   let base: i64 = tail * 56;
   let a0: i64 = store64_byte(win_evring, base, kind);
   let a1: i64 = store64_byte(win_evring, base + 8, x);
   let a2: i64 = store64_byte(win_evring, base + 16, y);
   let a3: i64 = store64_byte(win_evring, base + 24, key);
   let a4: i64 = store64_byte(win_evring, base + 32, button);
-  let a5: i64 = store64_byte(win_evring, base + 40, win_get(5));
-  let a6: i64 = store64_byte(win_evring, base + 48, win_get(6));
-  let a7: i64 = win_set(9, next);
+  let a5: i64 = store64_byte(win_evring, base + 40, load64(win_state, 5));
+  let a6: i64 = store64_byte(win_evring, base + 48, load64(win_state, 6));
+  let a7: i64 = store64(win_state, 9, next);
   return 1;
 }
 fn win_pop_ev() -> i64 {
-  let head: i64 = win_get(8);
-  if head == win_get(9) { return 0; }
+  let head: i64 = load64(win_state, 8);
+  if head == load64(win_state, 9) { return 0; }
   let base: i64 = head * 56;
-  let a0: i64 = win_set(10, load64_byte(win_evring, base));
-  let a1: i64 = win_set(11, load64_byte(win_evring, base + 8));
-  let a2: i64 = win_set(12, load64_byte(win_evring, base + 16));
-  let a3: i64 = win_set(13, load64_byte(win_evring, base + 24));
-  let a4: i64 = win_set(14, load64_byte(win_evring, base + 32));
-  let a5: i64 = win_set(15, load64_byte(win_evring, base + 40));
-  let a6: i64 = win_set(16, load64_byte(win_evring, base + 48));
-  let a7: i64 = win_set(8, (head + 1) % 64);
+  let a0: i64 = store64(win_state, 10, load64_byte(win_evring, base));
+  let a1: i64 = store64(win_state, 11, load64_byte(win_evring, base + 8));
+  let a2: i64 = store64(win_state, 12, load64_byte(win_evring, base + 16));
+  let a3: i64 = store64(win_state, 13, load64_byte(win_evring, base + 24));
+  let a4: i64 = store64(win_state, 14, load64_byte(win_evring, base + 32));
+  let a5: i64 = store64(win_state, 15, load64_byte(win_evring, base + 40));
+  let a6: i64 = store64(win_state, 16, load64_byte(win_evring, base + 48));
+  let a7: i64 = store64(win_state, 8, (head + 1) % 64);
   return 1;
 }
 fn win_s16(v: i64) -> i64 {
@@ -135,26 +175,152 @@ fn win_s16(v: i64) -> i64 {
   return r;
 }
 fn win_present_dc(dc: i64) -> i64 {
-  let fb: i64 = win_get(2);
+  let fb: i64 = load64(win_state, 2);
   if fb == 0 { return 0; }
   if dc == 0 { return 0; }
-  let w: i64 = win_get(3);
-  let h: i64 = win_get(4);
-  let a0: i64 = store32(win_bmi, 0, 40);
-  let a1: i64 = store32(win_bmi, 4, w);
-  let a2: i64 = store32(win_bmi, 8, 0 - h);
-  let a3: i64 = store16(win_bmi, 12, 1);
-  let a4: i64 = store16(win_bmi, 14, 32);
-  let a5: i64 = store32(win_bmi, 16, 0);
-  let a6: i64 = store32(win_bmi, 20, w * h * 4);
-  let lines: i64 = SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, fb, win_bmi, 0);
-  if lines == 0 { return 0; }
+  let dw: i64 = load64(win_state, 25);
+  let dh: i64 = load64(win_state, 26);
+  if dw < 1 { return 0; }
+  if dh < 1 { return 0; }
+  let dx: i64 = load64(win_state, 23);
+  let dy: i64 = load64(win_state, 24);
+  let fl: i64 = GdiFlush();
+  let mode: i64 = SetStretchBltMode(dc, 4);
+  let org: i64 = SetBrushOrgEx(dc, 0, 0, 0);
+  if dx > 0 {
+    let pat: i64 = PatBlt(dc, 0, 0, load64(win_state, 5), load64(win_state, 6), 66);
+  }
+  if dy > 0 {
+    let pat2: i64 = PatBlt(dc, 0, 0, load64(win_state, 5), load64(win_state, 6), 66);
+  }
+  let ok: i64 = StretchBlt(dc, dx, dy, dw, dh, load64(win_state, 18), 0, 0, load64(win_state, 3), load64(win_state, 4), 13369376);
+  if ok == 0 { return 0; }
   return 1;
 }
 
+fn win_letterbox() -> i64 {
+  let cw: i64 = load64(win_state, 5);
+  let ch: i64 = load64(win_state, 6);
+  let fw: i64 = load64(win_state, 3);
+  let fh: i64 = load64(win_state, 4);
+  if cw < 1 { let z0: i64 = store64(win_state, 25, 0); let z1: i64 = store64(win_state, 26, 0); return 0; }
+  if ch < 1 { let z2: i64 = store64(win_state, 25, 0); let z3: i64 = store64(win_state, 26, 0); return 0; }
+  let mut sc: i64 = cw * 1000 / fw;
+  let sc2: i64 = ch * 1000 / fh;
+  if sc2 < sc { sc = sc2; }
+  let mut dw: i64 = fw * sc / 1000;
+  let mut dh: i64 = fh * sc / 1000;
+  if dw < 1 { dw = 1; }
+  if dh < 1 { dh = 1; }
+  let a0: i64 = store64(win_state, 23, (cw - dw) / 2);
+  let a1: i64 = store64(win_state, 24, (ch - dh) / 2);
+  let a2: i64 = store64(win_state, 25, dw);
+  let a3: i64 = store64(win_state, 26, dh);
+  return 1;
+}
+fn win_map_xy(x: i64, y: i64) -> i64 {
+  let dw: i64 = load64(win_state, 25);
+  let dh: i64 = load64(win_state, 26);
+  let mut fx: i64 = x;
+  let mut fy: i64 = y;
+  if dw > 0 { fx = (x - load64(win_state, 23)) * load64(win_state, 3) / dw; }
+  if dh > 0 { fy = (y - load64(win_state, 24)) * load64(win_state, 4) / dh; }
+  if fx < 0 { fx = 0; }
+  if fy < 0 { fy = 0; }
+  if fx >= load64(win_state, 3) { fx = load64(win_state, 3) - 1; }
+  if fy >= load64(win_state, 4) { fy = load64(win_state, 4) - 1; }
+  let a0: i64 = store64(win_state, 31, fx);
+  let a1: i64 = store64(win_state, 32, fy);
+  return 1;
+}
 fn win_wndproc(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
+  if msg == 512 { let m0: i64 = win_map_xy(win_s16(lp), win_s16(lp >> 16)); }
+  if msg == 513 { let m1: i64 = win_map_xy(win_s16(lp), win_s16(lp >> 16)); }
+  if msg == 514 { let m2: i64 = win_map_xy(win_s16(lp), win_s16(lp >> 16)); }
+  if msg == 516 { let m3: i64 = win_map_xy(win_s16(lp), win_s16(lp >> 16)); }
+  if msg == 517 { let m4: i64 = win_map_xy(win_s16(lp), win_s16(lp >> 16)); }
+  if msg == 519 { let m5: i64 = win_map_xy(win_s16(lp), win_s16(lp >> 16)); }
+  if msg == 520 { let m6: i64 = win_map_xy(win_s16(lp), win_s16(lp >> 16)); }
+  if msg == 7 {
+    let p: i64 = win_push_ev(11, 0, 0, 0, 1);
+    return 0;
+  }
+  if msg == 8 {
+    let p: i64 = win_push_ev(11, 0, 0, 0, 0);
+    return 0;
+  }
+  if msg == 32 {
+    if lp & 65535 == 1 {
+      if load64(win_state, 21) != 0 {
+        let sc: i64 = SetCursor(load64(win_state, 21));
+        return 1;
+      }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  if msg == 275 {
+    let p: i64 = win_push_ev(12, 0, 0, wp, 0);
+    if load64(win_state, 30) == 0 {
+      let kt: i64 = KillTimer(hwnd, wp);
+    }
+    return 0;
+  }
+  if msg == 269 {
+    let a0: i64 = store64(win_state, 29, 1);
+    return 0;
+  }
+  if msg == 270 {
+    if load64(win_state, 29) == 1 {
+      let a0: i64 = store64(win_state, 29, 0);
+      let a1: i64 = store64(win_state, 27, 0);
+      let p: i64 = win_push_ev(9, 0, 0, 0, 0);
+    }
+    return 0;
+  }
+  if msg == 271 {
+    let mut iter: i64 = 0;
+    while iter < 2 {
+      let mut flag: i64 = 8;
+      let mut kind: i64 = 9;
+      if iter == 1 { flag = 2048; kind = 10; }
+      if lp & flag != 0 {
+        let himc: i64 = ImmGetContext(hwnd);
+        if himc != 0 {
+          let need: i64 = ImmGetCompositionStringW(himc, flag, 0, 0);
+          let mut got: i64 = 0;
+          if need > 0 {
+            let mut cap: i64 = need;
+            if cap > 512 { cap = 512; }
+            got = ImmGetCompositionStringW(himc, flag, win_ime_w, cap);
+          }
+          let rel: i64 = ImmReleaseContext(hwnd, himc);
+          let mut outbuf: i64 = win_preedit;
+          if kind == 10 { outbuf = win_commit; }
+          let mut ulen: i64 = 0;
+          if got > 0 {
+            ulen = WideCharToMultiByte(65001, 0, win_ime_w, got / 2, outbuf, 768, 0, 0);
+          }
+          if ulen < 0 { ulen = 0; }
+          if kind == 9 {
+            let a0: i64 = store64(win_state, 27, ulen);
+          } else {
+            let a1: i64 = store64(win_state, 28, ulen);
+          }
+          let p: i64 = win_push_ev(kind, 0, 0, ulen, 0);
+        }
+      }
+      iter = iter + 1;
+    }
+    return 0;
+  }
+  if msg == 641 {
+    return DefWindowProcW(hwnd, msg, wp, lp & 2147483647);
+  }
   if msg == 16 {
     let p: i64 = win_push_ev(2, 0, 0, 0, 0);
+    if load64(win_state, 22) == 1 {
+      return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     return 0;
   }
   if msg == 2 {
@@ -165,8 +331,9 @@ fn win_wndproc(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
   if msg == 5 {
     let w: i64 = lp & 65535;
     let h: i64 = (lp >> 16) & 65535;
-    let a0: i64 = win_set(5, w);
-    let a1: i64 = win_set(6, h);
+    let a0: i64 = store64(win_state, 5, w);
+    let a1: i64 = store64(win_state, 6, h);
+    let lb: i64 = win_letterbox();
     let p: i64 = win_push_ev(7, 0, 0, 0, 0);
     return 0;
   }
@@ -179,31 +346,31 @@ fn win_wndproc(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
   }
   if msg == 20 { return 1; }
   if msg == 512 {
-    let p: i64 = win_push_ev(6, win_s16(lp), win_s16(lp >> 16), 0, 0);
+    let p: i64 = win_push_ev(6, load64(win_state, 31), load64(win_state, 32), 0, 0);
     return 0;
   }
   if msg == 513 {
-    let p: i64 = win_push_ev(4, win_s16(lp), win_s16(lp >> 16), 0, 1);
+    let p: i64 = win_push_ev(4, load64(win_state, 31), load64(win_state, 32), 0, 1);
     return 0;
   }
   if msg == 514 {
-    let p: i64 = win_push_ev(5, win_s16(lp), win_s16(lp >> 16), 0, 1);
+    let p: i64 = win_push_ev(5, load64(win_state, 31), load64(win_state, 32), 0, 1);
     return 0;
   }
   if msg == 516 {
-    let p: i64 = win_push_ev(4, win_s16(lp), win_s16(lp >> 16), 0, 3);
+    let p: i64 = win_push_ev(4, load64(win_state, 31), load64(win_state, 32), 0, 3);
     return 0;
   }
   if msg == 517 {
-    let p: i64 = win_push_ev(5, win_s16(lp), win_s16(lp >> 16), 0, 3);
+    let p: i64 = win_push_ev(5, load64(win_state, 31), load64(win_state, 32), 0, 3);
     return 0;
   }
   if msg == 519 {
-    let p: i64 = win_push_ev(4, win_s16(lp), win_s16(lp >> 16), 0, 2);
+    let p: i64 = win_push_ev(4, load64(win_state, 31), load64(win_state, 32), 0, 2);
     return 0;
   }
   if msg == 520 {
-    let p: i64 = win_push_ev(5, win_s16(lp), win_s16(lp >> 16), 0, 2);
+    let p: i64 = win_push_ev(5, load64(win_state, 31), load64(win_state, 32), 0, 2);
     return 0;
   }
   if msg == 522 {
@@ -211,10 +378,12 @@ fn win_wndproc(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
     let a0: i64 = store32(win_rect, 0, win_s16(lp));
     let a1: i64 = store32(win_rect, 4, win_s16(lp >> 16));
     let cv: i64 = ScreenToClient(hwnd, win_rect);
-    let p: i64 = win_push_ev(8, win_s16(load32(win_rect, 0)), win_s16(load32(win_rect, 4)), delta, 0);
+    let mm: i64 = win_map_xy(win_s16(load32(win_rect, 0)), win_s16(load32(win_rect, 4)));
+    let p: i64 = win_push_ev(8, load64(win_state, 31), load64(win_state, 32), delta, 0);
     return 0;
   }
   if msg == 256 {
+    if wp == 229 { return 0; }
     let p: i64 = win_push_ev(3, 0, 0, wp & 255, 1);
     return 0;
   }
@@ -230,13 +399,13 @@ fn win_wndproc(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
 }
 
 fn window_open(title: i64, w: i64, h: i64) -> i64 {
-  if win_get(0) != 0 { return 0; }
+  if load64(win_state, 0) != 0 { return 0; }
   if w < 1 { return 0; }
   if h < 1 { return 0; }
   let inst: i64 = GetModuleHandleW(0);
   if inst == 0 { return 0; }
-  let a0: i64 = win_set(1, inst);
-  if win_get(7) == 0 {
+  let a0: i64 = store64(win_state, 1, inst);
+  if load64(win_state, 7) == 0 {
     let b0: i64 = store32(win_wc, 0, 80);
     let b1: i64 = store32(win_wc, 4, 35);
     let b2: i64 = store64_byte(win_wc, 8, win_wndproc);
@@ -253,18 +422,42 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
     let b11: i64 = store64_byte(win_wc, 72, icon);
     let atom: i64 = RegisterClassExW(win_wc);
     if atom == 0 { return 0; }
-    let b12: i64 = win_set(7, 1);
+    let b12: i64 = store64(win_state, 7, 1);
   }
-  let fb: i64 = VirtualAlloc(0, w * h * 4, 12288, 4);
+  let memdc: i64 = CreateCompatibleDC(0);
+  if memdc == 0 { return 0; }
+  let m0: i64 = store64(win_state, 18, memdc);
+  let n0: i64 = store32(win_bmi, 0, 40);
+  let n1: i64 = store32(win_bmi, 4, w);
+  let n2: i64 = store32(win_bmi, 8, 0 - h);
+  let n3: i64 = store16(win_bmi, 12, 1);
+  let n4: i64 = store16(win_bmi, 14, 32);
+  let n5: i64 = store32(win_bmi, 16, 0);
+  let n6: i64 = store32(win_bmi, 20, w * h * 4);
+  let n7: i64 = store64(win_state, 2, 0);
+  let hbm: i64 = CreateDIBSection(memdc, win_bmi, 0, win_state + 16, 0, 0);
+  if hbm == 0 {
+    let dd: i64 = DeleteDC(memdc);
+    return 0;
+  }
+  let m1: i64 = store64(win_state, 19, hbm);
+  let prev: i64 = SelectObject(memdc, hbm);
+  let m2: i64 = store64(win_state, 20, prev);
+  let fb: i64 = load64(win_state, 2);
   if fb == 0 { return 0; }
-  let c0: i64 = win_set(2, fb);
-  let c1: i64 = win_set(3, w);
-  let c2: i64 = win_set(4, h);
-  let c3: i64 = win_set(5, w);
-  let c4: i64 = win_set(6, h);
-  let c5: i64 = win_set(8, 0);
-  let c6: i64 = win_set(9, 0);
-  let c7: i64 = win_set(17, 0);
+  let c1: i64 = store64(win_state, 3, w);
+  let c2: i64 = store64(win_state, 4, h);
+  let c3: i64 = store64(win_state, 5, w);
+  let c4: i64 = store64(win_state, 6, h);
+  let c5: i64 = store64(win_state, 8, 0);
+  let c6: i64 = store64(win_state, 9, 0);
+  let c7: i64 = store64(win_state, 17, 0);
+  let c12: i64 = store64(win_state, 21, 0);
+  let c13: i64 = store64(win_state, 22, 0);
+  let c14: i64 = store64(win_state, 27, 0);
+  let c15: i64 = store64(win_state, 28, 0);
+  let c16: i64 = store64(win_state, 29, 0);
+  let lb0: i64 = win_letterbox();
   let tw: i64 = MultiByteToWideChar(65001, 0, title, 0 - 1, win_title_w, 256);
   if tw == 0 {
     let d0: i64 = store16(win_title_w, 0, 0);
@@ -279,34 +472,37 @@ fn window_open(title: i64, w: i64, h: i64) -> i64 {
   if adj == 0 { outer_w = w; outer_h = h; }
   let hwnd: i64 = CreateWindowExW(0, wide("PirbabaGuiWindow"), win_title_w, 13565952, 100, 100, outer_w, outer_h, 0, 0, inst, 0);
   if hwnd == 0 {
-    let vf: i64 = VirtualFree(fb, 0, 32768);
-    let c8: i64 = win_set(2, 0);
+    let so: i64 = SelectObject(load64(win_state, 18), load64(win_state, 20));
+    let dob: i64 = DeleteObject(load64(win_state, 19));
+    let ddc: i64 = DeleteDC(load64(win_state, 18));
+    let c8: i64 = store64(win_state, 2, 0);
     return 0;
   }
-  let c9: i64 = win_set(0, hwnd);
+  let c9: i64 = store64(win_state, 0, hwnd);
   let sh: i64 = ShowWindow(hwnd, 5);
   let up: i64 = UpdateWindow(hwnd);
   let gr: i64 = GetClientRect(hwnd, win_rect);
   if gr != 0 {
     let cw: i64 = win_s16(load32(win_rect, 8)) - win_s16(load32(win_rect, 0));
     let ch: i64 = win_s16(load32(win_rect, 12)) - win_s16(load32(win_rect, 4));
-    if cw > 0 { let c10: i64 = win_set(5, cw); }
-    if ch > 0 { let c11: i64 = win_set(6, ch); }
+    if cw > 0 { let c10: i64 = store64(win_state, 5, cw); }
+    if ch > 0 { let c11: i64 = store64(win_state, 6, ch); }
   }
+  let lb1: i64 = win_letterbox();
   return 1;
 }
 fn window_is_open() -> i64 {
-  if win_get(0) != 0 { return 1; }
+  if load64(win_state, 0) != 0 { return 1; }
   return 0;
 }
 fn window_backend() -> i64 { return 3; }
-fn window_width() -> i64 { return win_get(5); }
-fn window_height() -> i64 { return win_get(6); }
-fn window_pixels() -> i64 { return win_get(2); }
+fn window_width() -> i64 { return load64(win_state, 5); }
+fn window_height() -> i64 { return load64(win_state, 6); }
+fn window_pixels() -> i64 { return load64(win_state, 2); }
 fn window_fill(color: i64) -> i64 {
-  let fb: i64 = win_get(2);
+  let fb: i64 = load64(win_state, 2);
   if fb == 0 { return 0; }
-  let n: i64 = win_get(3) * win_get(4);
+  let n: i64 = load64(win_state, 3) * load64(win_state, 4);
   let mut i: i64 = 0;
   while i < n {
     let a: i64 = store32(fb, i * 4, color);
@@ -315,10 +511,10 @@ fn window_fill(color: i64) -> i64 {
   return 1;
 }
 fn window_rect(x: i64, y: i64, w: i64, h: i64, color: i64) -> i64 {
-  let fb: i64 = win_get(2);
+  let fb: i64 = load64(win_state, 2);
   if fb == 0 { return 0; }
-  let fw: i64 = win_get(3);
-  let fh: i64 = win_get(4);
+  let fw: i64 = load64(win_state, 3);
+  let fh: i64 = load64(win_state, 4);
   let mut yy: i64 = y;
   while yy < y + h {
     if yy >= 0 {
@@ -339,26 +535,26 @@ fn window_rect(x: i64, y: i64, w: i64, h: i64, color: i64) -> i64 {
   return 1;
 }
 fn window_set_pixel(x: i64, y: i64, color: i64) -> i64 {
-  let fb: i64 = win_get(2);
+  let fb: i64 = load64(win_state, 2);
   if fb == 0 { return 0; }
   if x < 0 { return 0; }
   if y < 0 { return 0; }
-  if x >= win_get(3) { return 0; }
-  if y >= win_get(4) { return 0; }
-  let a: i64 = store32(fb, (y * win_get(3) + x) * 4, color);
+  if x >= load64(win_state, 3) { return 0; }
+  if y >= load64(win_state, 4) { return 0; }
+  let a: i64 = store32(fb, (y * load64(win_state, 3) + x) * 4, color);
   return 1;
 }
 fn window_pixel(x: i64, y: i64) -> i64 {
-  let fb: i64 = win_get(2);
+  let fb: i64 = load64(win_state, 2);
   if fb == 0 { return 0; }
   if x < 0 { return 0; }
   if y < 0 { return 0; }
-  if x >= win_get(3) { return 0; }
-  if y >= win_get(4) { return 0; }
-  return load32(fb, (y * win_get(3) + x) * 4);
+  if x >= load64(win_state, 3) { return 0; }
+  if y >= load64(win_state, 4) { return 0; }
+  return load32(fb, (y * load64(win_state, 3) + x) * 4);
 }
 fn window_present() -> i64 {
-  let hwnd: i64 = win_get(0);
+  let hwnd: i64 = load64(win_state, 0);
   if hwnd == 0 { return 0; }
   let dc: i64 = GetDC(hwnd);
   if dc == 0 { return 0; }
@@ -370,12 +566,13 @@ fn win_pump() -> i64 {
   let mut got_any: i64 = 0;
   let mut guard: i64 = 0;
   while guard < 32 {
+    if load64(win_state, 8) != load64(win_state, 9) { return got_any; }
     let got: i64 = PeekMessageW(win_msg, 0, 0, 0, 1);
     if got == 0 { return got_any; }
     got_any = 1;
     let kind: i64 = load32(win_msg, 8);
     if kind == 18 {
-      let a0: i64 = win_set(17, 1);
+      let a0: i64 = store64(win_state, 17, 1);
       let p: i64 = win_push_ev(2, 0, 0, 0, 0);
     } else {
       let t: i64 = TranslateMessage(win_msg);
@@ -386,41 +583,46 @@ fn win_pump() -> i64 {
   return got_any;
 }
 fn window_poll(timeout_ms: i64) -> i64 {
-  if win_pop_ev() == 1 { return win_get(10); }
+  if win_pop_ev() == 1 { return load64(win_state, 10); }
   let p1: i64 = win_pump();
-  if win_pop_ev() == 1 { return win_get(10); }
+  if win_pop_ev() == 1 { return load64(win_state, 10); }
   if timeout_ms > 0 {
-    if win_get(0) != 0 {
+    if load64(win_state, 0) != 0 {
       let mut ms: i64 = timeout_ms;
       if ms > 16 { ms = 16; }
       let s: i64 = Sleep(ms);
       let p2: i64 = win_pump();
-      if win_pop_ev() == 1 { return win_get(10); }
+      if win_pop_ev() == 1 { return load64(win_state, 10); }
     }
   }
-  let a0: i64 = win_set(10, 0);
+  let a0: i64 = store64(win_state, 10, 0);
   return 0;
 }
 fn window_event(field: i64) -> i64 {
   if field < 0 { return 0; }
   if field > 5 { return 0; }
-  return win_get(11 + field);
+  return load64(win_state, 11 + field);
 }
 fn window_close() -> i64 {
-  let hwnd: i64 = win_get(0);
+  let hwnd: i64 = load64(win_state, 0);
   if hwnd != 0 {
-    let a0: i64 = win_set(0, 0);
-    let d: i64 = DestroyWindow(hwnd);
+    let a0: i64 = store64(win_state, 0, 0);
+    let kt: i64 = KillTimer(hwnd, 1);
   }
-  let fb: i64 = win_get(2);
-  if fb != 0 {
-    let vf: i64 = VirtualFree(fb, 0, 32768);
-    let a1: i64 = win_set(2, 0);
+  if load64(win_state, 18) != 0 {
+    let so: i64 = SelectObject(load64(win_state, 18), load64(win_state, 20));
+    let dob: i64 = DeleteObject(load64(win_state, 19));
+    let ddc: i64 = DeleteDC(load64(win_state, 18));
+    let a1: i64 = store64(win_state, 18, 0);
+    let a2: i64 = store64(win_state, 2, 0);
+  }
+  if hwnd != 0 {
+    let d: i64 = DestroyWindow(hwnd);
   }
   return 1;
 }
 fn window_scale_milli() -> i64 {
-  let hwnd: i64 = win_get(0);
+  let hwnd: i64 = load64(win_state, 0);
   if hwnd == 0 { return 1000; }
   // Static import: exe floor is Windows 10 1607+. Dynamic
   // GetProcAddress + call_ptr would avoid that, but subset
@@ -431,7 +633,7 @@ fn window_scale_milli() -> i64 {
   return dpi * 1000 / 96;
 }
 fn window_clipboard_set(text: i64) -> i64 {
-  let hwnd: i64 = win_get(0);
+  let hwnd: i64 = load64(win_state, 0);
   let chars: i64 = MultiByteToWideChar(65001, 0, text, 0 - 1, 0, 0);
   if chars <= 0 { return 0; }
   let mem: i64 = GlobalAlloc(66, chars * 2);
@@ -459,7 +661,7 @@ fn window_clipboard_set(text: i64) -> i64 {
 }
 fn window_clipboard_get(out: i64, cap: i64) -> i64 {
   if cap < 1 { return 0; }
-  let hwnd: i64 = win_get(0);
+  let hwnd: i64 = load64(win_state, 0);
   if OpenClipboard(hwnd) == 0 { return 0; }
   let mem: i64 = GetClipboardData(13);
   if mem == 0 {
@@ -476,6 +678,86 @@ fn window_clipboard_get(out: i64, cap: i64) -> i64 {
   let c: i64 = CloseClipboard();
   if bytes <= 0 { return 0; }
   return bytes - 1;
+}
+
+fn window_ctl(op: i64, a: i64, b: i64) -> i64 {
+  let hwnd: i64 = load64(win_state, 0);
+  if op == 1 {
+    if hwnd == 0 { return 0; }
+    if a <= 0 {
+      let kt: i64 = KillTimer(hwnd, 1);
+      return 1;
+    }
+    let mut ms: i64 = a;
+    if ms < 10 { ms = 10; }
+    let r0: i64 = store64(win_state, 30, b);
+    let t: i64 = SetTimer(hwnd, 1, ms, 0);
+    if t == 0 { return 0; }
+    return 1;
+  }
+  if op == 2 { return GetTickCount64(); }
+  if op == 3 {
+    let mut id: i64 = 32512;
+    if a == 1 { id = 32649; }
+    if a == 2 { id = 32513; }
+    if a == 3 { id = 32515; }
+    if a == 4 { id = 32514; }
+    let cur: i64 = LoadCursorW(0, id);
+    if cur == 0 { return 0; }
+    let s0: i64 = store64(win_state, 21, cur);
+    let sc: i64 = SetCursor(cur);
+    return 1;
+  }
+  if op == 4 {
+    if hwnd == 0 { return 0; }
+    let tw: i64 = MultiByteToWideChar(65001, 0, a, 0 - 1, win_title_w, 256);
+    if tw == 0 { let z: i64 = store16(win_title_w, 0, 0); }
+    return SetWindowTextW(hwnd, win_title_w);
+  }
+  if op == 5 {
+    let prev: i64 = load64(win_state, 22);
+    let s0: i64 = store64(win_state, 22, a);
+    return prev;
+  }
+  if op == 6 {
+    if b < 1 { return 0; }
+    let mut src: i64 = win_preedit;
+    let mut len: i64 = load64(win_state, 27);
+    if load64(win_state, 10) == 10 {
+      src = win_commit;
+      len = load64(win_state, 28);
+    }
+    let mut n: i64 = len;
+    if n > b - 1 { n = b - 1; }
+    let mut i: i64 = 0;
+    while i < n {
+      let c: i64 = store8(a, i, load8(src, i));
+      i = i + 1;
+    }
+    let z: i64 = store8(a, n, 0);
+    return n;
+  }
+  if op == 7 {
+    if hwnd == 0 { return 0; }
+    let himc: i64 = ImmGetContext(hwnd);
+    if himc == 0 { return 0; }
+    let mut cx: i64 = a;
+    let mut cy: i64 = b;
+    if load64(win_state, 3) > 0 {
+      cx = load64(win_state, 23) + a * load64(win_state, 25) / load64(win_state, 3);
+    }
+    if load64(win_state, 4) > 0 {
+      cy = load64(win_state, 24) + b * load64(win_state, 26) / load64(win_state, 4);
+    }
+    let f0: i64 = store32(win_compform, 0, 2);
+    let f1: i64 = store32(win_compform, 4, cx);
+    let f2: i64 = store32(win_compform, 8, cy);
+    let ok: i64 = ImmSetCompositionWindow(himc, win_compform);
+    let rel: i64 = ImmReleaseContext(hwnd, himc);
+    return ok;
+  }
+  if op == 8 { return 1; }
+  return 0;
 }
 
 // ---- Bangla surface (1:1:1) ----
@@ -496,6 +778,7 @@ fn window_clipboard_get(out: i64, cap: i64) -> i64 {
 কাজ জানালা_মাপ_হাজারাংশ() -> সংখ্যা { ফেরত window_scale_milli(); }
 কাজ জানালা_ক্লিপবোর্ড_বসাও(text: সংখ্যা) -> সংখ্যা { ফেরত window_clipboard_set(text); }
 কাজ জানালা_ক্লিপবোর্ড_নাও(out: সংখ্যা, cap: সংখ্যা) -> সংখ্যা { ফেরত window_clipboard_get(out, cap); }
+কাজ জানালা_নিয়ন্ত্রণ(op: সংখ্যা, a: সংখ্যা, b: সংখ্যা) -> সংখ্যা { ফেরত window_ctl(op, a, b); }
 
 // ---- Banglish surface (1:1:1) ----
 kaj janala_kholo(title: songkhya, w: songkhya, h: songkhya) -> songkhya { ferot window_open(title, w, h); }
@@ -515,3 +798,4 @@ kaj janala_bondho() -> songkhya { ferot window_close(); }
 kaj janala_map_hajarangsho() -> songkhya { ferot window_scale_milli(); }
 kaj janala_clipboard_bosao(text: songkhya) -> songkhya { ferot window_clipboard_set(text); }
 kaj janala_clipboard_nao(out: songkhya, cap: songkhya) -> songkhya { ferot window_clipboard_get(out, cap); }
+kaj janala_niontron(op: songkhya, a: songkhya, b: songkhya) -> songkhya { ferot window_ctl(op, a, b); }

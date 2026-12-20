@@ -131,7 +131,7 @@ if command -v Xvfb >/dev/null 2>&1; then
 else
   echo "skip X11 window tests (no Xvfb)"
 fi
-# depth7 platform backends: splice module + example (subset has
+# depth8 platform backends: splice module + example (subset has
 # no mod), build PE/Mach-O, host-stub execute with recording
 # Win32/Cocoa stubs + injected input (tests/platform_verify.py).
 # NOT real Windows/macOS runs.
@@ -139,7 +139,7 @@ cat src/platform/win32.prr examples/win32_hello/main.prr > "$TMP/win32_hello.prr
 if "$PIRBABA" build --target windows "$TMP/win32_hello.prr" "$TMP/win32_hello.exe" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build win32_hello (PE, user32/gdi32 imports)"
 else fail=$((fail+1)); echo "FAIL build win32_hello"; cat "$TMP/out"; fi
-check "win32 backend host-stub (wndproc/present/clipboard/dpi)" 0 python3 tests/platform_verify.py pe "$TMP/win32_hello.exe" 42
+check "win32 backend host-stub (letterbox/ime/timer/focus)" 0 python3 tests/platform_verify.py pe "$TMP/win32_hello.exe" 42
 cat src/platform/win32.prr tests/platform_parity_win32.prr > "$TMP/win32_parity.prr"
 if "$PIRBABA" build --target windows "$TMP/win32_parity.prr" "$TMP/win32_parity.exe" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build win32 parity (Bangla/Banglish)"
@@ -149,11 +149,13 @@ cat src/platform/cocoa.prr examples/cocoa_hello/main.prr > "$TMP/cocoa_hello.prr
 if "$PIRBABA" build --target macos "$TMP/cocoa_hello.prr" "$TMP/cocoa_hello.macho" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build cocoa_hello (Mach-O, AppKit/libobjc binds)"
 else fail=$((fail+1)); echo "FAIL build cocoa_hello"; cat "$TMP/out"; fi
-check "cocoa backend host-stub (objc chain/present/events)" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_hello.macho" 42
+check "cocoa backend host-stub (delegate/ime/timer/focus)" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_hello.macho" 42
 cat src/platform/cocoa.prr tests/platform_parity_cocoa.prr > "$TMP/cocoa_parity.prr"
 if "$PIRBABA" build --target macos "$TMP/cocoa_parity.prr" "$TMP/cocoa_parity.macho" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build cocoa parity (Bangla/Banglish)"
 else fail=$((fail+1)); echo "FAIL build cocoa parity"; cat "$TMP/out"; fi
 check "cocoa parity + event translation host-stub" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_parity.macho" 42
+check "platform fn budget headroom (62/64 each)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('src/platform/win32.prr','src/platform/cocoa.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>62]"
+check "event kinds 11/12 trilingual consts" 0 grep -q "GUI_EV_TIMER: i64 = 12" src/lib.prr
 echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

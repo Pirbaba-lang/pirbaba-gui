@@ -1,7 +1,9 @@
 // Cocoa trilingual parity + event translation asserts.
 // Spliced after src/platform/cocoa.prr; host-stub injects
-// move/down/up/key/char/keyup/wheel, then resize, then close.
+// timer/move/down/up/key/keyup/wheel, delegate focus,
+// resize, NSTextInputClient preedit+commit, focus, close.
 স্থিতিশীল parity_clip: [u8; ১২৮];
+স্থিতিশীল parity_text: [u8; ১২৮];
 স্থিতিশীল parity_kinds: [u8; ২৫৬];
 স্থিতিশীল parity_fields: [u8; ১০২৪];
 কাজ মূল() -> সংখ্যা {
@@ -17,6 +19,13 @@
   ধরো clen: সংখ্যা = জানালা_ক্লিপবোর্ড_নাও(parity_clip, ১২৮);
   যদি clen != ১৬ { ফেরত ৬; }
   যদি janala_map_hajarangsho() != 2000 { ফেরত ৭; }
+  যদি জানালা_নিয়ন্ত্রণ(২, ০, ০) != 123456789 { ফেরত ৪০; }
+  যদি janala_niontron(1, 50, 0) != 1 { ফেরত 41; }
+  যদি জানালা_নিয়ন্ত্রণ(৩, ১, ০) != ১ { ফেরত ৪২; }
+  যদি janala_niontron(4, "Pirbaba Depth8", 0) != 1 { ফেরত 43; }
+  যদি জানালা_নিয়ন্ত্রণ(৫, ০, ০) != ১ { ফেরত ৪৪; }
+  যদি janala_niontron(7, 10, 10) != 1 { ফেরত 45; }
+  যদি জানালা_নিয়ন্ত্রণ(৮, ১, ০) != ১ { ফেরত ৪৬; }
   ধরো বদলানো n: সংখ্যা = ০;
   ধরো বদলানো polls: সংখ্যা = ০;
   ধরো বদলানো running: সংখ্যা = ১;
@@ -31,33 +40,47 @@
       ধরো a4: সংখ্যা = store64_byte(parity_fields, n * ৪৮ + ২৪, জানালা_ঘটনা(৩));
       ধরো a5: সংখ্যা = store64_byte(parity_fields, n * ৪৮ + ৩২, জানালা_ঘটনা(৪));
       ধরো a6: সংখ্যা = store64_byte(parity_fields, n * ৪৮ + ৪০, জানালা_ঘটনা(৫));
+      যদি kind == ১০ {
+        ধরো tlen: সংখ্যা = জানালা_নিয়ন্ত্রণ(৬, parity_text, ১২৮);
+        যদি tlen != ১৫ { ফেরত ৭০; }
+        যদি load8(parity_text, 11) != 178 { ফেরত 71; }
+      }
+      যদি kind == ৯ {
+        ধরো plen: সংখ্যা = janala_niontron(6, parity_text, 128);
+        যদি plen != 9 { ফেরত 72; }
+        যদি load8(parity_text, 2) != 172 { ফেরত 73; }
+      }
       n = n + ১;
       যদি kind == ২ { running = ০; }
     }
-    যদি polls > ৩০ { running = ০; }
+    যদি polls > ৪০ { running = ০; }
   }
-  যদি n != ৯ { ফেরত ১০; }
-  যদি load64_byte(parity_kinds, ০) != ৬ { ফেরত ১১; }
-  যদি load64_byte(parity_fields, ০) != ১০০ { ফেরত ১২; }
-  যদি load64_byte(parity_fields, ৮) != ৫০ { ফেরত ১৩; }
-  যদি load64_byte(parity_kinds, ৮) != ৪ { ফেরত ১৪; }
-  যদি load64_byte(parity_fields, ৪৮ + ২৪) != ১ { ফেরত ১৫; }
-  যদি load64_byte(parity_kinds, ১৬) != ৫ { ফেরত ১৬; }
-  যদি load64_byte(parity_kinds, ২৪) != ৩ { ফেরত ১৭; }
-  যদি load64_byte(parity_fields, ১৪৪ + ১৬) != ০ { ফেরত ১৮; }
-  যদি load64_byte(parity_fields, ১৪৪ + ২৪) != ১ { ফেরত ১৯; }
-  যদি load64_byte(parity_kinds, ৩২) != ৩ { ফেরত ২০; }
-  যদি load64_byte(parity_fields, ১৯২ + ১৬) != ৯৭ { ফেরত ২১; }
-  যদি load64_byte(parity_fields, ১৯২ + ২৪) != ২ { ফেরত ২২; }
-  যদি load64_byte(parity_kinds, ৪০) != ৩ { ফেরত ২৩; }
-  যদি load64_byte(parity_fields, ২৪০ + ২৪) != ০ { ফেরত ২৪; }
-  যদি load64_byte(parity_kinds, ৪৮) != ৮ { ফেরত ২৫; }
-  যদি load64_byte(parity_fields, ২৮৮ + ১৬) != ০ - ১২০ { ফেরত ২৬; }
-  যদি load64_byte(parity_kinds, ৫৬) != ৭ { ফেরত ২৭; }
-  যদি load64_byte(parity_fields, ৩৩৬ + ৩২) != ৬৪০ { ফেরত ২৮; }
-  যদি load64_byte(parity_fields, ৩৩৬ + ৪০) != ৪০০ { ফেরত ২৯; }
-  যদি load64_byte(parity_kinds, ৬৪) != ২ { ফেরত ৩০; }
+  যদি n != ১৩ { ফেরত ১০; }
+  যদি load64_byte(parity_kinds, ০) != ১২ { ফেরত ১১; }
+  যদি load64_byte(parity_kinds, ৮) != ৬ { ফেরত ১২; }
+  যদি load64_byte(parity_fields, ৪৮) != ১০০ { ফেরত ১৩; }
+  যদি load64_byte(parity_fields, ৫৬) != ৫০ { ফেরত ১৪; }
+  যদি load64_byte(parity_kinds, ১৬) != ৪ { ফেরত ১৫; }
+  যদি load64_byte(parity_kinds, ২৪) != ৫ { ফেরত ১৬; }
+  যদি load64_byte(parity_kinds, ৩২) != ৩ { ফেরত ১৭; }
+  যদি load64_byte(parity_fields, ১৯২ + ২৪) != ১ { ফেরত ১৮; }
+  যদি load64_byte(parity_kinds, ৪০) != ৩ { ফেরত ১৯; }
+  যদি load64_byte(parity_fields, ২৪০ + ২৪) != ০ { ফেরত ২০; }
+  যদি load64_byte(parity_kinds, ৪৮) != ৮ { ফেরত ২১; }
+  যদি load64_byte(parity_fields, ২৮৮ + ১৬) != ০ - ১২০ { ফেরত ২২; }
+  যদি load64_byte(parity_kinds, ৫৬) != ১১ { ফেরত ২৩; }
+  যদি load64_byte(parity_fields, ৩৩৬ + ২৪) != ১ { ফেরত ২৪; }
+  যদি load64_byte(parity_kinds, ৬৪) != ৭ { ফেরত ২৫; }
+  যদি load64_byte(parity_fields, ৩৮৪ + ৩২) != ৬৪০ { ফেরত ২৬; }
+  যদি load64_byte(parity_fields, ৩৮৪ + ৪০) != ৪০০ { ফেরত ২৭; }
+  যদি load64_byte(parity_kinds, ৭২) != ৯ { ফেরত ২৮; }
+  যদি load64_byte(parity_fields, ৪৩২ + ১৬) != ৯ { ফেরত ২৯; }
+  যদি load64_byte(parity_kinds, ৮০) != ১০ { ফেরত ৩০; }
+  যদি load64_byte(parity_fields, ৪৮০ + ১৬) != ১৫ { ফেরত ৩১; }
+  যদি load64_byte(parity_kinds, ৮৮) != ১১ { ফেরত ৩২; }
+  যদি load64_byte(parity_fields, ৫২৮ + ২৪) != ০ { ফেরত ৩৩; }
+  যদি load64_byte(parity_kinds, ৯৬) != ২ { ফেরত ৩৪; }
   ধরো c: সংখ্যা = janala_bondho();
-  যদি জানালা_খোলা_আছে() != ০ { ফেরত ৩১; }
+  যদি জানালা_খোলা_আছে() != ০ { ফেরত ৩৫; }
   ফেরত ৪২;
 }

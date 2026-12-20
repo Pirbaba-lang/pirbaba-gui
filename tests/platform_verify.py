@@ -79,6 +79,10 @@ class Win32Stub:
         self.empty_peeks = 0
         self.present = None
         self.title = None
+        self.title2 = None
+        self.dib = None
+        self.cursor_id = None
+        self.def_msgs = []
         self.dpi_proc_addr = 0   # filled by harness (trampoline)
         self.failure = None
 
@@ -169,6 +173,9 @@ class Win32Stub:
     def do_Sleep(self, ms, *r):
         return 0
 
+    def do_GetTickCount64(self, *r):
+        return 123456789
+
     def do_LoadLibraryW(self, name, *r):
         check(wide_at(name) == "user32.dll", "LoadLibraryW user32")
         return 0x5000
@@ -195,8 +202,10 @@ class Win32Stub:
         return 0xC001
 
     def do_LoadCursorW(self, inst, name, *r):
-        check(name == 32512, "IDC_ARROW")
-        return 0x6000
+        check(name in (32512, 32513, 32514, 32515, 32649),
+              "IDC_* %r" % name)
+        self.cursor_id = name
+        return 0x6000 + (name - 32512)
 
     def do_LoadIconW(self, inst, name, *r):
         check(name == 32512, "IDI_APPLICATION")
@@ -222,12 +231,20 @@ class Win32Stub:
         self.queue.append((self.hwnd, 5, 0, (320 << 16) | 480))
         # scripted input after creation
         self.queue += [
+            (self.hwnd, 7, 0, 0),                       # focus in
             (self.hwnd, 512, 0, (50 << 16) | 100),      # mouse move
             (self.hwnd, 513, 1, (50 << 16) | 100),      # L down
             (self.hwnd, 514, 0, (50 << 16) | 100),      # L up
             (self.hwnd, 256, 65, 0),                    # keydown A
             (self.hwnd, 522, ((-120) & 0xFFFF) << 16,
              (150 << 16) | 200),                        # wheel, screen
+            (self.hwnd, 275, 1, 0),                     # WM_TIMER id 1
+            (self.hwnd, 269, 0, 0),                     # IME start
+            (self.hwnd, 271, 0, 8),                     # IME preedit
+            (self.hwnd, 271, 0, 2048),                  # IME commit
+            (self.hwnd, 270, 0, 0),                     # IME end
+            (self.hwnd, 5, 0, (400 << 16) | 640),       # resize
+            (self.hwnd, 8, 0, 0),                       # focus out
             (self.hwnd, 16, 0, 0),                      # close
         ]
         return self.hwnd
@@ -245,7 +262,51 @@ class Win32Stub:
         return 1
 
     def do_DefWindowProcW(self, hwnd, msg, wp, lp, *r):
+        self.def_msgs.append(msg)
+        check(msg not in (269, 270, 271),
+              "IME msg %d leaked to DefWindowProc" % msg)
         return 0
+
+    def do_SetTimer(self, hwnd, tid, ms, proc, *r):
+        check(tid == 1 and ms >= 10 and proc == 0, "SetTimer args")
+        return tid
+
+    def do_KillTimer(self, hwnd, tid, *r):
+        return 1
+
+    def do_SetCursor(self, cursor, *r):
+        return 0
+
+    def do_SetWindowTextW(self, hwnd, title, *r):
+        self.title2 = wide_at(title)
+        return 1
+
+    # imm32
+    def do_ImmGetContext(self, hwnd, *r):
+        return 0x4001
+
+    def do_ImmReleaseContext(self, hwnd, himc, *r):
+        check(himc == 0x4001, "ImmReleaseContext pairing")
+        return 1
+
+    def do_ImmGetCompositionStringW(self, himc, flag, buf,
+                                     nbytes, *r):
+        check(himc == 0x4001, "ImmGetCompositionStringW himc")
+        text = {8: "বাং", 2048: "বাংলা"}.get(flag)
+        check(text is not None, "IME flag %r" % flag)
+        data = text.encode("utf-16-le")
+        if buf == 0:
+            return len(data)
+        check(nbytes >= len(data), "IME buffer size")
+        ctypes.memmove(buf, data, len(data))
+        return len(data)
+
+    def do_ImmSetCompositionWindow(self, himc, form, *r):
+        style, x, y = struct.unpack_from(
+            "<Iii", ctypes.string_at(form, 24))
+        check(style == 2, "CFS_POINT")
+        check((x, y) == (10, 10), "ime caret mapped %r" % ((x, y),))
+        return 1
 
     def do_PostQuitMessage(self, code, *r):
         self.queue.append((0, 18, code, 0))
@@ -346,6 +407,64 @@ class Win32Stub:
         self.present = (w, h, px(10, 10), px(40, 50), px(479, 319))
         return lines
 
+    def do_CreateCompatibleDC(self, dc, *r):
+        return 0x2002
+
+    def do_CreateDIBSection(self, dc, bmi, usage, bits,
+                            section, offset, *r):
+        check(dc == 0x2002 and usage == 0, "CreateDIBSection args")
+        hdr = ctypes.string_at(bmi, 40)
+        bisize, biw, bih = struct.unpack_from("<Iii", hdr, 0)
+        planes, bpp = struct.unpack_from("<HH", hdr, 12)
+        check(bisize == 40 and bih == -abs(bih) and bih != 0,
+              "DIB top-down header")
+        check(planes == 1 and bpp == 32, "DIB 32bpp")
+        w, h = biw, -bih
+        buf = ctypes.create_string_buffer(w * h * 4)
+        self.allocs.append(buf)
+        self.dib = (ctypes.addressof(buf), w, h)
+        ctypes.memmove(bits, struct.pack(
+            "<Q", ctypes.addressof(buf)), 8)
+        return 0x3001
+
+    def do_SelectObject(self, dc, obj, *r):
+        return 0x3000
+
+    def do_StretchBlt(self, dst, x, y, w, h, src, sx, sy, sw,
+                      sh, rop, *r):
+        check(dst == 0x2001 and src == 0x2002, "StretchBlt DCs")
+        check(rop == 13369376, "SRCCOPY")
+        check((sx, sy) == (0, 0), "StretchBlt src origin")
+        data, fw, fh = self.dib
+        check((sw, sh) == (fw, fh), "StretchBlt src dims")
+        px = lambda px_, py_: struct.unpack_from(
+            "<I", ctypes.string_at(data + (py_ * fw + px_) * 4, 4))[0]
+        self.present = (w, h, x, y, px(10, 10), px(40, 50),
+                        px(fw - 1, fh - 1))
+        return 1
+
+    def do_SetStretchBltMode(self, dc, mode, *r):
+        check(mode == 4, "HALFTONE")
+        return 3
+
+    def do_SetBrushOrgEx(self, dc, x, y, point, *r):
+        return 1
+
+    def do_PatBlt(self, dc, x, y, w, h, rop, *r):
+        check(rop == 66, "BLACKNESS")
+        return 1
+
+    def do_GdiFlush(self, *r):
+        return 1
+
+    def do_DeleteObject(self, obj, *r):
+        check(obj == 0x3001, "DeleteObject hbitmap")
+        return 1
+
+    def do_DeleteDC(self, dc, *r):
+        check(dc == 0x2002, "DeleteDC memdc")
+        return 1
+
 
 def win64_trampoline(page, off, ident, callback_addr):
     """Asm: Win64 entry -> SysV callback(id, a1..a12) -> ret."""
@@ -440,12 +559,14 @@ def verify_pe(path, expected):
             i += 1
         desc += 20
     dlls = sorted(set(dll for dll, _f, _s in imports))
-    check(dlls == ["gdi32.dll", "kernel32.dll", "user32.dll"],
+    check(dlls == ["gdi32.dll", "imm32.dll", "kernel32.dll",
+                   "user32.dll"],
           "import DLLs %r" % dlls)
     fnames = [f for _d, f, _s in imports]
     for needed in ("RegisterClassExW", "CreateWindowExW",
                    "PeekMessageW", "DispatchMessageW",
-                   "SetDIBitsToDevice", "ExitProcess"):
+                   "StretchBlt", "CreateDIBSection", "SetTimer",
+                   "ImmGetCompositionStringW", "ExitProcess"):
         check(needed in fnames, "import %s present" % needed)
 
     base = mmap_at(image_base, (size_image + 0xFFF) & ~0xFFF)
@@ -520,8 +641,12 @@ def verify_pe(path, expected):
     check(stub.title == "Hello Pirbaba GUI",
           "window title %r" % stub.title)
     check(stub.present is not None, "present called")
-    w, h, p_white, p_orange, p_bg = stub.present
-    check((w, h) == (480, 320), "present dims %dx%d" % (w, h))
+    w, h, dx, dy, p_white, p_orange, p_bg = stub.present
+    check((w, h) in ((480, 320), (600, 400)),
+          "present dest dims %dx%d" % (w, h))
+    if (w, h) == (600, 400):
+        check((dx, dy) == (20, 0),
+              "letterbox offset %r" % ((dx, dy),))
     check(p_white == 0xFFFFFFFF, "pixel(10,10) white %#x" % p_white)
     check(p_orange == 4294934528, "pixel(40,50) orange %#x" % p_orange)
     check(stub.clipboard_text == "pirbaba-win32-42",
@@ -529,8 +654,12 @@ def verify_pe(path, expected):
     for needed in ("BeginPaint", "EndPaint", "DestroyWindow",
                    "PostQuitMessage", "GetDpiForWindow",
                    "SetClipboardData", "GetClipboardData",
-                   "ScreenToClient", "VirtualAlloc", "VirtualFree"):
+                   "ScreenToClient", "CreateDIBSection",
+                   "StretchBlt", "DeleteObject", "DeleteDC"):
         check(needed in names, "call %s recorded" % needed)
+    check(names.index("DeleteObject") < names.index("DeleteDC")
+          < names.index("DestroyWindow"),
+          "DIB cleanup order")
     print("ok pe win32 host-stub: %d import calls, title=%r, "
           "present %dx%d pixels exact, clipboard exact, "
           "ExitProcess(%d) (not a Windows run)"
@@ -562,6 +691,11 @@ class CocoaStub:
         self.frame_w, self.frame_h = 480, 320
         self.visible = True
         self.empty_stage = 0
+        self.imps = {}          # (class name, sel name) -> addr
+        self.allocated = {}     # class name -> id
+        self.delegate = None
+        self.clock_calls = 0
+        self.title2 = None
         self.events = [
             dict(type=5, x=100.0, y=270.0),          # mouse moved
             dict(type=1, x=100.0, y=270.0),          # left down
@@ -609,7 +743,51 @@ class CocoaStub:
         return self.class_id(cstr_at(name).decode())
 
     def do_objc_getClass(self, name, *r):
-        return self.class_id(cstr_at(name).decode())
+        nm = cstr_at(name).decode()
+        if nm.startswith("PirbabaGui"):
+            return self.allocated.get(nm, 0)
+        return self.class_id(nm)
+
+    def do_objc_allocateClassPair(self, super_id, name, extra, *r):
+        nm = cstr_at(name).decode()
+        cid = self.class_id(nm)
+        self.objects[cid]["name"] = nm
+        self.allocated[nm] = cid
+        return cid
+
+    def do_objc_registerClassPair(self, cls, *r):
+        return 0
+
+    def do_class_addMethod(self, cls, sel, imp, types, *r):
+        cname = self.objects[cls].get("name", "?")
+        sname = self.sel_names[sel]
+        check(imp != 0, "IMP address for " + sname)
+        self.imps[(cname, sname)] = imp
+        return 1
+
+    def do_objc_getProtocol(self, name, *r):
+        check(cstr_at(name) == b"NSTextInputClient", "protocol")
+        return self.new_obj("Protocol")
+
+    def do_class_addProtocol(self, cls, proto, *r):
+        return 1
+
+    def do_clock_gettime(self, clk, ts, *r):
+        check(clk == 6, "Darwin CLOCK_MONOTONIC")
+        self.clock_calls += 1
+        total_ms = 123456789 + (self.clock_calls - 1) * 100
+        ctypes.memmove(ts, struct.pack(
+            "<qq", total_ms // 1000,
+            (total_ms % 1000) * 1000000), 16)
+        return 0
+
+    def call_imp(self, cname, sname, self_id, *args):
+        imp = self.imps.get((cname, sname))
+        check(imp is not None, "IMP registered %s %s" % (cname, sname))
+        fn = ctypes.CFUNCTYPE(ctypes.c_longlong,
+                              *([ctypes.c_longlong] * 6))(imp)
+        return fn(self_id, self.sel_id(sname),
+                  *(list(args) + [0] * 4)[:4])
 
     def do_sel_registerName(self, name, *r):
         return self.sel_id(cstr_at(name).decode())
@@ -673,6 +851,8 @@ class CocoaStub:
             return self.app
         if sel == "alloc":
             return self.new_obj(obj.get("name", "?"))
+        if sel == "init":
+            return self_id
         if sel == "stringWithUTF8String:":
             return self.nsstring(cstr_at(a[0]).decode())
         if sel == "UTF8String":
@@ -709,7 +889,35 @@ class CocoaStub:
             check(a[0] == 0, "NSApplicationActivationPolicyRegular")
             return 1
         if sel == "setTitle:":
-            self.title = self.string_value(a[0])
+            if self.title is None:
+                self.title = self.string_value(a[0])
+            else:
+                self.title2 = self.string_value(a[0])
+            return 0
+        if sel == "setDelegate:":
+            self.delegate = a[0]
+            return 0
+        if sel == "setContentView:":
+            self.view = a[0]
+            return 0
+        if sel in ("setAutoresizingMask:", "makeFirstResponder:"):
+            return 1
+        if sel == "inputContext":
+            return self.new_obj("NSTextInputContext")
+        if sel == "handleEvent:":
+            return 1
+        if sel == "isKindOfClass:":
+            want = self.objects[a[0]].get("name")
+            return 1 if cls == want else 0
+        if sel == "string":
+            return self.nsstring(obj.get("value", ""))
+        if sel == "array":
+            return self.new_obj("NSArray")
+        if sel in ("arrowCursor", "pointingHandCursor",
+                   "IBeamCursor", "crosshairCursor",
+                   "openHandCursor", "closedHandCursor"):
+            return self.new_obj("NSCursor", kind=sel)
+        if sel == "set" and cls == "NSCursor":
             return 0
         if sel in ("setReleasedWhenClosed:",
                    "setAcceptsMouseMovedEvents:", "setWantsLayer:",
@@ -722,8 +930,8 @@ class CocoaStub:
         if sel == "layer":
             return self.layer
         if sel == "setContentsGravity:":
-            check(self.string_value(a[0]) == "resize",
-                  "contentsGravity resize")
+            check(self.string_value(a[0]) == "resizeAspect",
+                  "contentsGravity resizeAspect")
             return 0
         if sel == "setContents:":
             check(self.objects[a[0]]["cls"] == "CGImage",
@@ -753,8 +961,28 @@ class CocoaStub:
             if self.empty_stage == 0:
                 self.empty_stage = 1
                 self.frame_w, self.frame_h = 640, 400
+                self.call_imp("PirbabaGuiDelegate",
+                              "windowDidBecomeKey:",
+                              self.delegate, self.window)
             elif self.empty_stage == 1:
                 self.empty_stage = 2
+                self.call_imp("PirbabaGuiView",
+                              "setMarkedText:selectedRange:"
+                              "replacementRange:",
+                              self.view, self.nsstring("বাং"),
+                              3, 0, (1 << 63) - 1)
+                self.call_imp("PirbabaGuiView",
+                              "insertText:replacementRange:",
+                              self.view, self.nsstring("বাংলা"),
+                              (1 << 63) - 1, 0)
+            elif self.empty_stage == 2:
+                self.empty_stage = 3
+                self.call_imp("PirbabaGuiDelegate",
+                              "windowDidResignKey:",
+                              self.delegate, self.window)
+                self.call_imp("PirbabaGuiDelegate",
+                              "windowWillClose:",
+                              self.delegate, self.window)
                 self.visible = False
             return 0
         if sel == "sendEvent:":
@@ -800,7 +1028,7 @@ class CocoaStub:
             self.objects[target]["cls"] = "NSWindow"
             inv["return_bytes"] = struct.pack("<q", target)
             return 0
-        if sel == "frame":
+        if sel in ("frame", "bounds"):
             inv["return_bytes"] = struct.pack(
                 "<4d", 0.0, 0.0, float(self.frame_w),
                 float(self.frame_h))
@@ -967,8 +1195,22 @@ def verify_macho(path, expected):
           "clipboard round-trip %r" % stub.clipboard_text)
     for needed in ("sharedApplication",
                    "nextEventMatchingMask:untilDate:inMode:dequeue:",
-                   "setContents:", "close"):
+                   "setContents:", "close", "setDelegate:",
+                   "setContentView:"):
         check(needed in stub.calls, "selector %s recorded" % needed)
+    for cname, sname in (
+            ("PirbabaGuiDelegate", "windowShouldClose:"),
+            ("PirbabaGuiDelegate", "windowWillClose:"),
+            ("PirbabaGuiDelegate", "windowDidBecomeKey:"),
+            ("PirbabaGuiView", "insertText:replacementRange:"),
+            ("PirbabaGuiView",
+             "setMarkedText:selectedRange:replacementRange:")):
+        check((cname, sname) in stub.imps,
+              "IMP %s %s registered" % (cname, sname))
+    veto = stub.call_imp("PirbabaGuiDelegate",
+                         "windowShouldClose:",
+                         stub.delegate, stub.window)
+    check(veto in (0, 1), "windowShouldClose: returns %r" % veto)
     print("ok macho cocoa host-stub: %d objc/C calls, title=%r, "
           "rect=%r scale=%s, present %dx%d pixels exact, "
           "clipboard exact, main=%d (not a macOS run)"

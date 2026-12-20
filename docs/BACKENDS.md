@@ -1,12 +1,12 @@
 # Window backends — what is real, what is host-stub proven
 
-Linux dispatch (`src/lib.prr`, gui 0.9.0): Wayland first when
+Linux dispatch (`src/lib.prr`, gui 0.10.0): Wayland first when
 `$WAYLAND_DISPLAY` resolves to a live socket, X11 fallback,
 headless otherwise. `window_backend(win)` reports the backend
 that actually opened; `gui_backend()` reports the preference;
 `backend_name` / `gui_platform` describe the build truthfully.
 
-Windows/macOS (depth7) are **separate subset modules**, not
+Windows/macOS (depth8) are **separate subset modules**, not
 part of the Linux library: `src/lib.prr` is Linux-syscall code
 and cannot compile for the PE/Mach-O subset, and the subset
 has no `mod`/`use`/`const`/`struct`/`static mut`. Each module
@@ -25,21 +25,30 @@ static buffers), trilingual EN = Bangla = Banglish 1:1:1:
 width/height/pixels/fill/rect/set_pixel/pixel/present`,
 `window_poll(timeout_ms)` → event kind (same numbers as Linux
 `GUI_EV_*`: 0 none, 1 expose, 2 close, 3 key, 4/5 mouse
-down/up, 6 move, 7 resize, 8 wheel), `window_event(field)`
+down/up, 6 move, 7 resize, 8 wheel, 9 text preedit,
+10 text commit, 11 focus, 12 timer), `window_event(field)`
 (0 x, 1 y, 2 key, 3 button, 4 w, 5 h), `window_close`,
-`window_scale_milli`, `window_clipboard_set/get`. The
-framebuffer is ARGB8888 sized at open; present crops to the
-client (no scaling). KEY button: 1 down, 0 up, 2 char.
+`window_scale_milli`, `window_clipboard_set/get`, and
+depth8 `window_ctl(op,a,b)` (one multiplexed fn instead of
+six named APIs, 64-fn cap): 1 timer_set(ms,repeat),
+2 now_ms, 3 cursor(kind), 4 title(utf8), 5 close_allow,
+6 text_get(out,cap), 7 ime_caret(x,y), 8 text_enable.
+The framebuffer is a fixed logical ARGB8888 canvas sized at
+open; present letterbox-scales it to the client (Win32
+`StretchBlt` HALFTONE from a DIB section, Cocoa layer
+gravity `resizeAspect`) and mouse coords are inverse-mapped
+to fb coords. KEY button: 1 down, 0 up, 2 char; FOCUS
+button 1 gained / 0 lost; TIMER key = 1.
 
 | Backend | Constant | State |
 |---|---|---|
 | Headless | `GUI_BACKEND_HEADLESS` (0) | real (canvas/PPM/PNG) |
 | X11 | `GUI_BACKEND_X11` (1) | real: raw protocol, unix socket, MIT-MAGIC-COOKIE-1 from `$XAUTHORITY` else `~/.Xauthority` (G2, commit `a96c6fe`), PutImage present, events, CLIPBOARD selection. TCP displays (`host:0`) unsupported. |
 | Wayland | `GUI_BACKEND_WAYLAND` (2) | real client: registry bind (`wl_compositor`/`wl_shm`/`xdg_wm_base`/`wl_seat` + depth4 `wl_data_device_manager`/`zwp_text_input_manager_v3`/`wp_fractional_scale_manager_v1`/`wp_viewporter`/`wl_output`, each optional), `wl_surface` + `xdg_surface`/`xdg_toplevel` (title/app_id, ack_configure, ping/pong), `wl_shm` pool via `memfd_create` + `SCM_RIGHTS` fd passing, ARGB8888 present, frame callback, pointer, keyboard (evdev→keysym subset), configure/close. Depth4: clipboard selection via `wl_data_device` (set with input serial, send served over fd, get via offer receive+pipe; no DnD, no primary selection), text-input-v3 IME (enable/cursor-rect, preedit/commit events + getters; delete-surrounding recorded not applied, surrounding text not sent), fractional scaling (`preferred_scale` → `window_scale_milli`, viewport destination = logical size, physical canvas; `wl_output` integer scale + `set_buffer_scale` fallback). Proven against the in-repo fake compositor (`tests/fake_wayland`, depth3 pixels/input + depth4 clipboard Bangla set/get, preedit/commit, 150% scale + destination check); **not yet run on a real compositor** — real-desktop verdict is the user's. No subsurface/decoration negotiation yet. |
-| Windows | `GUI_BACKEND_WINDOWS` (3) | **implemented subset module** `src/platform/win32.prr` (depth7): `RegisterClassExW` + wndproc (close/destroy/size/paint/erase, mouse move/down/up L/R/M, wheel with `ScreenToClient`, key down/up VK, `WM_CHAR`), `CreateWindowExW` wide title converted from UTF-8 (`MultiByteToWideChar`), `AdjustWindowRectEx` client sizing, present via `SetDIBitsToDevice` (12 params, top-down 32bpp `BITMAPINFO`; `StretchDIBits` needs 13 and exceeds the subset extern cap), `PeekMessageW`/`TranslateMessage`/`DispatchMessageW` pump into an event ring, clipboard `CF_UNICODETEXT` via `GlobalAlloc` (alloc+fill before open, system owns handle on success), DPI via static `GetDpiForWindow` import (**exe floor Windows 10 1607+**). Framebuffer via `VirtualAlloc`. Host-stub proven (below); **not yet run on real Windows**. |
-| macOS | `GUI_BACKEND_MACOS` (4) | **implemented subset module** `src/platform/cocoa.prr` (depth7): `NSApplication` + activation policy, `NSWindow` via `NSInvocation` `initWithContentRect:styleMask:backing:defer:` (the subset has no f64/struct-by-value; `NSInvocation` `setArgument:atIndex:`/`getReturnValue:` bridges every struct/double crossing — content rect, `frame`, `locationInWindow`, `backingScaleFactor`, `deltaY`, `setContentsScale:` — with IEEE754 bit conversion in i64 math), title/`makeKeyAndOrderFront:`/`activateIgnoringOtherApps:` direct `objc_msgSend`, present as `CALayer` contents `CGImage` (`CGBitmapContextCreate` over the framebuffer, alphaNoneSkipFirst+byteOrder32Little), `nextEventMatchingMask:untilDate:inMode:dequeue:` poll + `sendEvent:`, mouse/key/char/wheel translation (y flipped to top-left), resize by polling content-view `frame`, close detected via `isVisible` (no delegate subclass in subset; close cannot be vetoed), `NSPasteboard` clipboard. Host-stub proven (below); **not yet run on real macOS**. No signing/notarization. |
+| Windows | `GUI_BACKEND_WINDOWS` (3) | **implemented subset module** `src/platform/win32.prr` (depth8): wndproc close/destroy/size/paint/erase, mouse L/R/M + wheel (inverse letterbox mapping), VK key + `WM_CHAR` (`VK_PROCESSKEY` filtered), focus in/out, `WM_TIMER`, cursor via `WM_SETCURSOR`, IME via imm32 (`WM_IME_START/COMPOSITION/END` consumed, never `DefWindowProc`, so no duplicate commit; preedit/commit UTF-8 exact, candidate caret via `ImmSetCompositionWindow`), `CreateWindowExW` wide title, present `StretchBlt` (11 params, HALFTONE + `PatBlt` bars) from a cached `CreateDIBSection` framebuffer, pump stops dispatching once an event is queued (IME buffers stay valid until read), clipboard `CF_UNICODETEXT`, DPI static `GetDpiForWindow` (**exe floor Windows 10 1607+**), close vetoed by default (`window_ctl` 5 opts into OS destroy). Host-stub proven; **not yet run on real Windows**. |
+| macOS | `GUI_BACKEND_MACOS` (4) | **implemented subset module** `src/platform/cocoa.prr` (depth8): `NSApplication`, `NSWindow` via `NSInvocation` (struct/double bridge), runtime delegate subclass (`objc_allocateClassPair` + one multiplexed IMP: `windowShouldClose:` veto, `windowWillClose:`, `windowDidResize:`, become/resign key focus) and `NSView` subclass conforming to `NSTextInputClient` (`insertText:`/`setMarkedText:`/`unmarkText` preedit/commit, `keyDown:` → `inputContext handleEvent:` when text enabled; struct-return methods blocked, below), present `CALayer` contents `CGImage` gravity `resizeAspect`, `contentsScale` follows backing changes, poll-deadline timer (`clock_gettime` Darwin monotonic), cursor re-applied per poll, title, `NSPasteboard` clipboard. Host-stub proven (stub calls the real IMPs); **not yet run on real macOS**. No signing/notarization. |
 
-## Depth7 proof: host-stub execution
+## Depth8 proof: host-stub execution
 
 `tests/platform_verify.py` maps the PE32+/Mach-O image into
 the Linux test process, stubs every import with a recording
@@ -47,27 +56,32 @@ implementation, injects scripted input, and asserts the call
 sequence and arguments. The generated x86-64 code executes
 for real; the Windows loader/user32 and dyld/AppKit do not.
 
-- PE: import DLLs exactly `kernel32/user32/gdi32`; Win64→SysV
-  asm trampolines feed a Python Win32 stub (message queue,
-  synchronous `WM_CREATE`/`WM_PAINT`/`WM_DESTROY` dispatch
-  through the real wndproc thunk, clipboard, DIB present with
-  exact pixel checks, DPI 144 → scale 1500). Scripted
-  move/down/up/key/char/wheel/close translate to the event
-  ring in order (parity program asserts every field).
-- Mach-O: dylib load commands AppKit/Foundation/CoreGraphics/
-  libobjc/libSystem; bind opcodes decoded, GOT slots stubbed
-  with an `objc_msgSend` selector interpreter (NSInvocation
-  argument buffers read back: content rect exactly
-  `(0, 0, 480, 320)`, styleMask 15; `contentsScale` 2.0;
-  present pixels exact; clipboard exact). Scripted NSEvents
-  move/down/up/key/char/keyup/wheel, then resize 640×400,
-  then close — parity program asserts the full sequence.
+- PE: import DLLs exactly `kernel32/user32/gdi32/imm32`;
+  Win64→SysV asm trampolines feed a Python Win32 stub
+  (message queue, synchronous dispatch through the real
+  wndproc thunk, DIB-section present pixels exact, DPI 144
+  → scale 1500, IME stub serves বাং preedit / বাংলা commit
+  UTF-16, `DefWindowProc` leak of IME messages asserted
+  absent, DIB cleanup order asserted). Scripted focus/move/
+  down/up/key/char/wheel/timer/IME/resize-640×400 (present
+  letterbox 600×400 at dx=20)/focus/close — parity program
+  asserts every field and the Bangla UTF-8 bytes.
+- Mach-O: dylibs AppKit/Foundation/CoreGraphics/libobjc/
+  libSystem; `objc_msgSend` selector interpreter (content
+  rect `(0, 0, 480, 320)`, `contentsScale` 2.0, present
+  pixels/clipboard exact) plus runtime-class capture: the
+  stub records every `class_addMethod` IMP and **calls the
+  real IMPs** (become-key, `setMarkedText:` বাং,
+  `insertText:` বাংলা, resign-key, will-close, and
+  `windowShouldClose:` veto after the run). Parity asserts
+  timer/move/down/up/key/keyup/wheel/focus/resize/preedit/
+  commit/focus/close in order with fields.
 
 This is strong wiring proof, **not** a real-OS run: real
 Windows/macOS behaviour (loader, user32, AppKit, Retina,
 signing) remains unverified until run on those machines.
 
-## Compiler problems found by depth7 (for pirbaba-lang)
+## Compiler problems found by depth7/8 (for pirbaba-lang)
 
 1. **`call_ptr` arg1 shift on x86 subset targets (bug).**
    `call_ptr(p, a, b)` delivers the fn pointer itself as
@@ -92,12 +106,28 @@ signing) remains unverified until run on those machines.
    named getters for this reason. Raising the fn table (or
    `mod` support in the subset, which would also remove the
    splice step) is the unblock.
-3. Subset limits respected, not bugs: extern arity ≤ 12
-   (hence `SetDIBitsToDevice`, not `StretchDIBits`), internal
-   fn arity ≤ 6, static buffer ≤ 1 MiB each (framebuffer is
-   heap-allocated instead), no `const`/`struct`/`static mut`
-   (state slots in static buffers), `load32` zero-extends
-   (signed fields need explicit sign extension).
+3. **Struct/double returns from subset fns (IMP blocker).**
+   A Pirbaba fn used as an ObjC IMP cannot return
+   `NSRange` (rax+rdx) or `NSRect` (xmm0–3): the subset
+   emits no xmm code and sets rax only (probe: poisoned
+   rdx `0xDEADBEEF` came back as the range length). So
+   `selectedRange`/`markedRange` return `NSNotFound` in
+   rax with garbage length, `firstRectForCharacterRange:`
+   returns garbage doubles (candidate window misplaced on
+   a real Mac), `characterIndexForPoint:` ignores its
+   xmm point argument, and `setMarkedText:` loses its 7th
+   param (`replacementRange.length`, internal arity ≤ 6).
+   Fix: f64/struct-by-value in subset fn signatures (or a
+   return-pair/xmm intrinsic). IME is otherwise wired.
+4. Subset limits respected, not bugs: extern arity ≤ 12
+   (hence `StretchBlt`, not `StretchDIBits`), internal fn
+   arity ≤ 6, per-fn local count is capped (depth8
+   `window_open` overflowed it silently — same generic
+   error), static buffer ≤ 1 MiB each, no
+   `const`/`struct`/`static mut`, `load32` zero-extends.
+   Both platform modules sit at 62/64 fns (app gets `main`
+   + 1 helper) after inlining state accessors and merging
+   helpers to afford `window_ctl` + the Cocoa IMP.
 
 ## GPU path
 

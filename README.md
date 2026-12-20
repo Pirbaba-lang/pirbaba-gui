@@ -609,3 +609,33 @@ trilingual 1:1:1, parity programs
 - Tests: `sh tests/run.sh` — **64/64 local** (win32/cocoa
   build + host-stub + parity added, plus everything from
   depth6).
+
+## Depth8 slice (2026-12-20): backend depth
+
+User gate: "Backend depth chalao". Package version 0.10.0.
+Both platform modules at 62/64 subset fns; new surface is
+one multiplexed `window_ctl(op,a,b)` trilingual (timer,
+now_ms, cursor, title, close_allow, text_get, ime_caret,
+text_enable) plus event kinds 11 focus / 12 timer (consts
+added to `src/lib.prr` trilingual; Linux X11/Wayland focus
+emission is follow-up debt).
+
+- **Present scaling**: fb is a fixed logical canvas;
+  Win32 DIB-section + `StretchBlt` HALFTONE letterbox
+  (bars `PatBlt`), Cocoa `resizeAspect` gravity +
+  `contentsScale` tracking; mouse inverse-mapped both.
+- **Win32**: focus, `SetTimer`, cursor (`WM_SETCURSOR`),
+  title, close veto default, imm32 IME (preedit বাং /
+  commit বাংলা exact in stub, no `DefWindowProc` leak),
+  pump stops once an event queues so IME text stays valid.
+- **Cocoa**: runtime delegate subclass (shouldClose veto,
+  willClose, didResize, focus) + `NSView` subclass
+  `NSTextInputClient` (insertText/setMarkedText/unmark),
+  one multiplexed IMP; poll-deadline timer via
+  `clock_gettime`; cursor/title. Blocked honestly:
+  struct/double IMP returns (`selectedRange`,
+  `firstRect…`) and `setMarkedText:` 7th param — compiler
+  problem recorded in `docs/BACKENDS.md`.
+- **Proof**: host-stub only, extended scripted sequences
+  both platforms; stub calls the real Cocoa IMPs. Real
+  Windows/macOS runs still owed. Tests **66/66 local**.
