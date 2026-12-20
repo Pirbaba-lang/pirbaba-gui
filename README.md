@@ -490,3 +490,63 @@ asserts in bn/banglish tests. Example `examples/shaping`.
   default text path.
 - Tests: `sh tests/run.sh` — **54/54 local** (shaping build
   + corpus check added, plus everything from depth4).
+
+## Depth6 slice (2026-12-20): shaping depth — wider corpus, bidi, shaped el_text
+
+User gate: "Shaping depth chalao". Package version 0.8.0.
+6 new public functions, trilingual 1:1:1, parity asserts in
+bn/banglish tests. Examples `examples/shaping` (extended)
+and `examples/shaped_view` (new).
+
+- **Wider corpus vs HarfBuzz 8.3 oracle** (development-time
+  ctypes oracle, expectations hardcoded; glyph IDs,
+  advances and x/y offsets all match): ZWJ half-form
+  ক্‌য→[134,3,45], র্‌য→[46,65,3,45] (no reph), ক্‌ষ→[134,3,49],
+  ত্‌য→[66,45] khanda ta (font ligature consumes the ZWJ);
+  ZWNJ broken conjunct ক্‌‍ষ→[20,65,3,49] with visible
+  virama x_off −220; nukta য়/ড়/ঢ় precomposed ≡ decomposed
+  [70]/[68]/[69]; কাঁ→[20,5,54] candrabindu x_off −220,
+  কং/কঃ/অং spacing anusvara/visarga; words বিশ্ববিদ্যালয়,
+  বাংলাদেশ, প্রোগ্রামিং, কম্পিউটার, স্বাধীনতা, কৃষ্ণ, দুঃখ;
+  digits বাংলা ১২৩, ক 123; single-face Latin+Bangla
+  (Latin = .notdef in Noto Bengali, no font fallback).
+  Pipeline fixes this forced: basic features → reordering →
+  init/pres/abvs/blws/psts phase order (ি-matra width
+  variants, e.g. কম্পিউটার ি→494; word-initial-only e/ai
+  initial forms, বাংলাদেশ দে→61 vs দেশ→450), ZWJ after
+  virama unmasks the half form, ZWJ/ZWNJ block reph, and
+  ZWJ/ZWNJ surface as zero-advance invisible glyphs like
+  HarfBuzz instead of being dropped.
+- **Arabic joining + Hebrew**: joining-type form selection
+  (isol/fina/medi/init feature masks) + rlig/calt/liga;
+  السلام→[482,1565,448,249,449,3] incl. lam-alef split,
+  مرحبا, كتاب all match the Noto Naskh Arabic oracle;
+  שלום→[23,124,55,96] with vav kern x_off −10 matches
+  Noto Sans Hebrew. RTL runs return visual glyph order.
+- **Bidi + shaping**: `ttf_text_width_bidi` /
+  `ttf_draw_text_bidi` split strong-direction runs
+  (neutrals resolved to neighbours/base, ASCII and
+  Arabic-Indic digits form LTR runs), shape each run, and
+  place runs in visual order. Asserted: Bangla+Latin
+  digits width/draw, Arabic RTL base with digits placed
+  as an LTR run (width = run sum), Hebrew run shaping.
+- **Shaped `el_text`**: `el_text_ttf(el, path, size)` +
+  `el_text_ttf_size` opt a declarative text element into
+  shaped TTF rendering — layout width from shaped width,
+  greedy wrap on shaped word widths, paint via bidi shaped
+  drawing, RTL right-aligned, single-entry face cache.
+  Empty path or unloadable font falls back to the bitmap
+  path. Tree dump shape unchanged. `examples/shaped_view
+  --check` asserts rect widths, wrapped height and ink.
+- **Honest limits**: still measured corpus parity, not
+  full HarfBuzz/UAX#9 parity — no embeddings/overrides or
+  mirrored glyphs, one face per run (no font fallback/
+  itemization, missing glyphs stay .notdef), Arabic
+  joining covers the core block (presentation forms and
+  extended blocks untested, vocalized mark positioning
+  only via the GPOS subset), other Indic scripts untested,
+  no hinting, mark-to-ligature last component. Bitmap
+  font remains the default text path.
+- Tests: `sh tests/run.sh` — **56/56 local** (shaped_view
+  build + check and extended shaping corpus added, plus
+  everything from depth5).

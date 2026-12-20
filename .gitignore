@@ -18,3 +18,4 @@ examples/gpu_glx/gpu_glx
 examples/gpu_glx/*.pir.s
 examples/wayland_depth/wayland_depth
 examples/shaping/shaping
+examples/shaped_view/shaped_view

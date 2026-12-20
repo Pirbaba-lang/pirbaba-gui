@@ -264,6 +264,12 @@ kaj mul() -> songkhya {
   dhoro bhor5: songkhya = kyanbhas_bhorao(&tk5, rong_rgb(0, 0, 0));
   dhoro jyamiti5: ayotokhetro = ayotokhetro { x: 10, y: 60, w: 48, h: 0 };
   jodi ttf_lekha_anko_gothito(&tk5, &mukh5, &jyamiti5, "কি", rong_rgb(255, 255, 255)) <= 0 { ferot 80; }
+  // depth6: bidi shaping + shaped el_text
+  jodi ttf_lekha_chaora_dwimukhi(&mukh5, 48, "বাংলা 123") <= 0 { ferot 81; }
+  jodi ttf_lekha_anko_dwimukhi(&tk5, &mukh5, &jyamiti5, "বাংলা 123", rong_rgb(255, 255, 255)) <= 0 { ferot 82; }
+  dhoro lebel6: upadan = upadan_lekha("শিক্ষা");
+  dhoro lt6: songkhya = upadan_lekha_ttf(&lebel6, "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf", 32);
+  jodi upadan_lekha_ttf_map(&lebel6) != 32 { ferot 83; }
   dhoro mu5: songkhya = ttf_mukto(&bodlano mukh5);
   ferot 42;
 }

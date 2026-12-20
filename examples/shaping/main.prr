@@ -1,6 +1,6 @@
 use std;
 use gui;
-// Depth5 example: GSUB/GPOS Bangla shaping on the TTF path.
+// Depth5/6 example: GSUB/GPOS shaping on the TTF path.
 // Expected glyph IDs/advances/offsets are a HarfBuzz 8.3 oracle
 // corpus (development-time oracle only; no runtime dependency),
 // NotoSansBengali-Regular (upem 1000) + DejaVuSans (upem 2048).
@@ -37,7 +37,7 @@ fn check_word(face: &TtfFace, text: &str, want: &str) -> i64 {
   }
   println("");
   // parse want
-  let mut want_glyphs: [i64; 8] = [0,0,0,0,0,0,0,0];
+  let mut want_glyphs: [i64; 24] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
   let mut want_count: i64 = 0;
   let mut cur: i64 = 0;
   let mut tp: i64 = 0;
@@ -138,7 +138,146 @@ fn check() -> i64 {
   println_i64(ink_unshaped);
   if ink_unshaped <= 0 { return 43; }
   if ink_shaped == ink_unshaped { return 44; }
+  // ---- depth6 wider corpus (HarfBuzz 8.3 oracle) ----
+  // ZWJ half-form request; ZWJ/ZWNJ = zero-advance invisible
+  if check_word(&bn, "ক\u{9cd}\u{200d}য", "134,3,45") != 0 { return 50; }
+  if check_word(&bn, "র\u{9cd}\u{200d}য", "46,65,3,45") != 0 { return 51; }
+  if check_word(&bn, "ক\u{9cd}\u{200d}ষ", "134,3,49") != 0 { return 52; }
+  if check_word(&bn, "ত\u{9cd}\u{200d}য", "66,45") != 0 { return 53; }
+  // ZWNJ broken conjunct: full form + visible virama
+  if check_word(&bn, "ক\u{9cd}\u{200c}ষ", "20,65,3,49") != 0 { return 54; }
+  if check_word(&bn, "ক\u{9cd}\u{200c}য", "20,65,3,45") != 0 { return 55; }
+  if check_adv(&bn, "ক\u{9cd}\u{200c}ষ", 1, 0, 0-220) != 0 { return 56; }
+  if check_adv(&bn, "ক\u{9cd}\u{200d}য", 1, 0, 0) != 0 { return 57; }
+  // nukta precomposed == decomposed
+  if check_word(&bn, "\u{9df}", "70") != 0 { return 58; }
+  if check_word(&bn, "\u{9dc}", "68") != 0 { return 59; }
+  if check_word(&bn, "\u{9dd}", "69") != 0 { return 60; }
+  if check_word(&bn, "য\u{9bc}", "70") != 0 { return 61; }
+  if check_word(&bn, "ড\u{9bc}", "68") != 0 { return 62; }
+  // candrabindu / anusvara / visarga
+  if check_word(&bn, "কাঁ", "20,5,54") != 0 { return 63; }
+  if check_adv(&bn, "কাঁ", 1, 0, 0-220) != 0 { return 64; }
+  if check_word(&bn, "কং", "20,6") != 0 { return 65; }
+  if check_word(&bn, "কঃ", "20,7") != 0 { return 66; }
+  if check_word(&bn, "অং", "8,6") != 0 { return 67; }
+  // multi-syllable words (init word-initial, i-matra variants)
+  if check_word(&bn, "বিশ্ববিদ্যালয়",
+      "55,42,273,55,42,37,202,54,47,70") != 0 { return 68; }
+  if check_word(&bn, "বাংলাদেশ",
+      "42,54,6,47,54,61,37,48") != 0 { return 69; }
+  if check_word(&bn, "প্রোগ্রামিং",
+      "450,224,54,205,54,55,44,6") != 0 { return 70; }
+  if check_word(&bn, "কম্পিউটার",
+      "20,494,394,12,30,54,46") != 0 { return 71; }
+  if check_word(&bn, "স্বাধীনতা",
+      "275,54,38,56,39,35,54") != 0 { return 72; }
+  if check_word(&bn, "কৃষ্ণ", "20,59,425") != 0 { return 73; }
+  if check_word(&bn, "দুঃখ", "37,57,7,21") != 0 { return 74; }
+  if check_adv(&bn, "দুঃখ", 1, 0, 12) != 0 { return 75; }
+  // digits mixed; Latin in Bengali face = .notdef (no fallback)
+  if check_word(&bn, "বাংলা ১২৩",
+      "42,54,6,47,54,3,76,77,78") != 0 { return 76; }
+  if check_word(&bn, "ক 123", "20,3,602,603,604") != 0 { return 77; }
+  if check_word(&bn, "Hello বাংলা World",
+      "0,0,0,0,0,3,42,54,6,47,54,3,0,0,0,0,0") != 0 { return 78; }
+  // bidi + shaping: width equals run sum, numbers stay LTR
+  let bw: i64 = ttf_text_width_bidi(&bn, 40, "বাংলা 123");
+  let sw: i64 = ttf_text_width_shaped(&bn, 40, "বাংলা 123");
+  if bw != sw { return 79; }
+  if bw <= 0 { return 80; }
+  let mut cv3: Canvas = canvas_new(400, 140);
+  let f3: i64 = canvas_fill(&cv3, bg);
+  let drawn3: i64 = ttf_draw_text_bidi(&cv3, &bn, &geom,
+    "বাংলা 123 ক্ষ", color_rgb(255, 255, 255));
+  if drawn3 != ttf_text_width_bidi(&bn, 64, "বাংলা 123 ক্ষ") {
+    return 81;
+  }
+  if count_non_bg(&cv3, bg) < 200 { return 82; }
+  // shaped el_text in a declarative tree
+  let root: El = view_col();
+  let label: El = el_text("শিক্ষা স্ত্রী");
+  let lt: i64 = el_text_ttf(&label,
+    "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+    32);
+  if el_text_ttf_size(&label) != 32 { return 83; }
+  let lc: i64 = el_color(&label, color_rgb(255, 255, 255));
+  let ch1: i64 = el_child(&root, &label);
+  let laid: i64 = view_layout(&root, 400, 200);
+  let want_w: i64 = ttf_text_width_bidi(&bn, 32, "শিক্ষা স্ত্রী");
+  print("el_text ttf rect w=");
+  print_i64(el_rect_w(&label));
+  print(" want=");
+  println_i64(want_w);
+  if el_rect_w(&label) != want_w { return 84; }
+  let mut rt: ViewRuntime = runtime_new();
+  let mut cv4: Canvas = canvas_new(400, 200);
+  let f4: i64 = canvas_fill(&cv4, bg);
+  let pa: i64 = runtime_paint(&rt, &root, &cv4);
+  let ink_el: i64 = count_non_bg(&cv4, bg);
+  print("el_text ttf ink=");
+  println_i64(ink_el);
+  if ink_el < 100 { return 85; }
+  // wrapped shaped el_text is taller than one line
+  let root2: El = view_col();
+  let label2: El = el_text("বাংলাদেশ বিশ্ববিদ্যালয় কম্পিউটার");
+  let lt2: i64 = el_text_ttf(&label2,
+    "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+    32);
+  let wr: i64 = el_text_wrap(&label2, 160);
+  let ch2: i64 = el_child(&root2, &label2);
+  let laid2: i64 = view_layout(&root2, 400, 300);
+  print("el_text wrapped h=");
+  println_i64(el_rect_h(&label2));
+  if el_rect_h(&label2) <= 40 { return 86; }
+  let mut cv5: Canvas = canvas_new(400, 300);
+  let f5: i64 = canvas_fill(&cv5, bg);
+  let pa2: i64 = runtime_paint(&rt, &root2, &cv5);
+  if count_non_bg(&cv5, bg) < 100 { return 87; }
+  // missing font falls back to bitmap text (still paints)
+  let root3: El = view_col();
+  let label3: El = el_text("Fallback");
+  let lt3: i64 = el_text_ttf(&label3, "/no/such/font.ttf", 32);
+  let ch3: i64 = el_child(&root3, &label3);
+  let laid3: i64 = view_layout(&root3, 400, 200);
+  let mut cv6: Canvas = canvas_new(400, 200);
+  let f6: i64 = canvas_fill(&cv6, bg);
+  let pa3: i64 = runtime_paint(&rt, &root3, &cv6);
+  if count_non_bg(&cv6, bg) < 10 { return 88; }
   let fb: i64 = ttf_free(&mut bn);
+  // Arabic joining forms vs oracle (visual order)
+  let mut ar: TtfFace = ttf_load(
+    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf");
+  if ttf_units_per_em(&ar) != 1000 { return 89; }
+  if check_word(&ar, "السلام",
+      "482,1565,448,249,449,3") != 0 { return 90; }
+  if check_word(&ar, "مرحبا", "4,37,140,212,485") != 0 { return 91; }
+  if check_word(&ar, "كتاب", "35,4,55,374") != 0 { return 92; }
+  if check_adv(&ar, "السلام", 2, 610, 0) != 0 { return 93; }
+  // bidi: RTL base, digits form an LTR run placed left
+  let ar_w: i64 = ttf_text_width_bidi(&ar, 40, "مرحبا 123");
+  let ar_parts: i64 = ttf_text_width_shaped(&ar, 40, "مرحبا")
+    + ttf_text_width_shaped(&ar, 40, " 123");
+  print("arabic bidi width=");
+  print_i64(ar_w);
+  print(" parts=");
+  println_i64(ar_parts);
+  if ar_w != ar_parts { return 94; }
+  let mut cv7: Canvas = canvas_new(400, 140);
+  let f7: i64 = canvas_fill(&cv7, bg);
+  let drawn7: i64 = ttf_draw_text_bidi(&cv7, &ar, &geom,
+    "مرحبا 123", color_rgb(255, 255, 255));
+  if drawn7 != ttf_text_width_bidi(&ar, 64, "مرحبا 123") {
+    return 95;
+  }
+  if count_non_bg(&cv7, bg) < 100 { return 96; }
+  let far: i64 = ttf_free(&mut ar);
+  // Hebrew visual order + kern vs oracle
+  let mut he: TtfFace = ttf_load(
+    "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf");
+  if check_word(&he, "שלום", "23,124,55,96") != 0 { return 97; }
+  if check_adv(&he, "שלום", 1, 291, 0-10) != 0 { return 98; }
+  let fhe: i64 = ttf_free(&mut he);
   // Latin liga via DejaVu
   let mut dv: TtfFace = ttf_load(
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");

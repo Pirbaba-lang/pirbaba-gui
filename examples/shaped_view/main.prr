@@ -1,0 +1,71 @@
+use std;
+use gui;
+// Depth6 example: declarative el_text with shaped TTF rendering
+// (Bangla conjuncts), bidi run drawing, bitmap fallback.
+//   --check  headless layout + pixel asserts, exit 42
+fn count_non_bg(cv: &Canvas, bg: i64) -> i64 {
+  let mut n: i64 = 0;
+  let mut y: i64 = 0;
+  while y < canvas_height(cv) {
+    let mut x: i64 = 0;
+    while x < canvas_width(cv) {
+      if canvas_pixel(cv, x, y) != bg { n = n + 1; }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return n;
+}
+fn check() -> i64 {
+  let bg: i64 = color_rgb(16, 32, 48);
+  let root: El = view_col();
+  let fill: i64 = el_fill(&root, bg);
+  let gap: i64 = el_gap(&root, 8);
+  let title: El = el_text("শিক্ষা স্ত্রী ক্ষ");
+  let t1: i64 = el_text_ttf(&title,
+    "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+    36);
+  let c1: i64 = el_color(&title, color_rgb(255, 255, 255));
+  let body: El = el_text("বাংলাদেশ বিশ্ববিদ্যালয় কম্পিউটার প্রোগ্রামিং");
+  let t2: i64 = el_text_ttf(&body,
+    "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+    28);
+  let w2: i64 = el_text_wrap(&body, 260);
+  let c2: i64 = el_color(&body, color_rgb(220, 230, 240));
+  let plain: El = el_text("bitmap fallback");
+  let c3: i64 = el_color(&plain, color_rgb(180, 190, 200));
+  let a1: i64 = el_child(&root, &title);
+  let a2: i64 = el_child(&root, &body);
+  let a3: i64 = el_child(&root, &plain);
+  let laid: i64 = view_layout(&root, 480, 360);
+  print("title rect ");
+  print_i64(el_rect_w(&title));
+  print("x");
+  println_i64(el_rect_h(&title));
+  print("body wrapped h=");
+  println_i64(el_rect_h(&body));
+  if el_rect_w(&title) <= 0 { return 10; }
+  if el_rect_h(&body) <= 35 { return 11; }
+  // tree dump shape unchanged (kind/text lines only)
+  let mut tree: String = string_new();
+  let ti: i64 = string_init(&mut tree);
+  let tc: i64 = view_tree(&root, &mut tree);
+  let pr: i64 = print_string(&tree);
+  if string_len(&tree) < 40 { return 12; }
+  let mut rt: ViewRuntime = runtime_new();
+  let mut cv: Canvas = canvas_new(480, 360);
+  let f: i64 = canvas_fill(&cv, bg);
+  let pa: i64 = runtime_paint(&rt, &root, &cv);
+  let ink: i64 = count_non_bg(&cv, bg);
+  print("ink=");
+  println_i64(ink);
+  if ink < 500 { return 13; }
+  println("shaped_view check ok");
+  return 42;
+}
+fn main() -> i64 {
+  if args_count() > 1 {
+    if arg_eq(1, "--check") { return check(); }
+  }
+  return check();
+}

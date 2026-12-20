@@ -2216,12 +2216,17 @@ fn canvas_save_png_string(cv: &Canvas, path: &String) -> i64 {
 // 75 step 76 scroll dir 77 virtual item h 78 virtual total
 // 79 virtual first 80 retained scroll 81 drag action
 // 82 drop action 83 open 84 header 85 direction
+// 86 ttf path ptr 87 ttf path len 88 ttf size (depth6)
 struct El { priv st: i64 }
 static mut GUI_EL_LIVE: i64 = 0;
 struct ViewRuntime { priv st: i64 }
 struct Spring { priv st: i64 }
 decl fn gui_bidi_visual_bytes(ptr: i64, len: i64, out: i64) -> i64;
 decl fn gui_bidi_base(ptr: i64, len: i64) -> i64;
+decl fn gui_el_ttf_width(rec: i64) -> i64;
+decl fn gui_el_ttf_lines(rec: i64, max_w: i64) -> i64;
+decl fn gui_el_ttf_paint(cv: &Canvas, rec: i64, x: i64,
+  y: i64, w: i64, fg: i64) -> i64;
 decl fn gui_find_open_dialog(rec: i64) -> i64;
 decl fn gui_find_open_menu(rec: i64) -> i64;
 decl fn runtime_copy(rt: &mut ViewRuntime, root: &El) -> i64;
@@ -2287,6 +2292,14 @@ fn el_checked(e: &El, checked: i64) -> i64 { return gui_set(e.st, 20, checked); 
 fn el_focusable(e: &El, focusable: i64) -> i64 { return gui_set(e.st, 21, focusable); }
 fn el_motion(e: &El, motion: i64) -> i64 { return gui_set(e.st, 22, motion); }
 fn el_font_scale(e: &El, scale: i64) -> i64 { return gui_set(e.st, 23, scale); }
+// depth6: shaped TTF text for el_text (path + size px);
+// empty path or unloadable font falls back to bitmap.
+fn el_text_ttf(e: &El, path: &str, size: i64) -> i64 {
+  let a: i64 = gui_el_set_text_slot(e.st, 86, path);
+  let b: i64 = gui_set(e.st, 88, gui_max(1, size));
+  return 1;
+}
+fn el_text_ttf_size(e: &El) -> i64 { return gui_get(e.st, 88); }
 fn el_border(e: &El, color: i64) -> i64 { return gui_set(e.st, 24, color); }
 fn el_child(parent: &El, child: &El) -> i64 {
   let n: i64 = gui_get(parent.st, 26);
@@ -2557,6 +2570,8 @@ fn gui_el_free_rec(rec: i64) -> i64 {
     j = j + 1;
   }
   let frs: i64 = std_free(slots);
+  let ttfp: i64 = gui_get(rec, 86);
+  if ttfp != 0 { let fr5: i64 = std_free(ttfp); }
   let ph: i64 = gui_get(rec, 73);
   if ph != 0 { let fr2: i64 = std_free(ph); }
   let arr: i64 = gui_get(rec, 28);
@@ -2595,6 +2610,15 @@ fn gui_el_measure_w_raw(rec: i64) -> i64 {
   let kind: i64 = gui_get(rec, 0);
   let pad: i64 = gui_get(rec, 13);
   if kind == EL_TEXT {
+    let ttfw: i64 = gui_el_ttf_width(rec);
+    if ttfw >= 0 {
+      let tw9: i64 = ttfw + pad * 2;
+      if gui_get(rec, 61) == 1 {
+        let mw9: i64 = gui_el_text_wrap_w(rec);
+        if mw9 > 0 { if tw9 > mw9 { return mw9; } }
+      }
+      return tw9;
+    }
     let tw: i64 = gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
       gui_get(rec, 23)) + pad * 2;
     if gui_get(rec, 61) == 1 {
@@ -2694,6 +2718,17 @@ fn gui_el_measure_h_raw(rec: i64) -> i64 {
   let kind: i64 = gui_get(rec, 0);
   let pad: i64 = gui_get(rec, 13);
   if kind == EL_TEXT {
+    if gui_el_ttf_width(rec) >= 0 {
+      let lh: i64 = gui_get(rec, 88) * 5 / 4;
+      if gui_get(rec, 61) == 1 {
+        let mw8: i64 = gui_el_text_wrap_w(rec);
+        if mw8 > 0 {
+          let lines8: i64 = gui_el_ttf_lines(rec, mw8 - pad * 2);
+          return lines8 * lh + pad * 2;
+        }
+      }
+      return lh + pad * 2;
+    }
     if gui_get(rec, 61) == 1 {
       let mw: i64 = gui_el_text_wrap_w(rec);
       if mw > 0 {
@@ -2793,6 +2828,11 @@ fn gui_el_child_h(rec: i64, avail: i64, child_w: i64) -> i64 {
         if mw == 0 { mw = child_w; }
         if child_w > 0 { if mw > child_w { mw = child_w; } }
         let pad: i64 = gui_get(rec, 13);
+        if gui_el_ttf_width(rec) >= 0 {
+          let lines9: i64 = gui_el_ttf_lines(rec, mw - pad * 2);
+          return gui_el_clamp_h(rec,
+            lines9 * (gui_get(rec, 88) * 5 / 4) + pad * 2);
+        }
         let lines: i64 = gui_text_lines_bytes(gui_get(rec, 3),
           gui_get(rec, 4), gui_get(rec, 23), mw - pad * 2);
         return gui_el_clamp_h(rec, lines * 18 * gui_get(rec, 23) + pad * 2);
@@ -3301,6 +3341,13 @@ fn gui_el_paint(rec: i64, cv: &Canvas, rt: i64) -> i64 {
   if gui_get(rec, 59) == 1 { fg = color_rgb(120, 130, 145); }
   let pad: i64 = gui_get(rec, 13);
   if kind == EL_TEXT {
+    if gui_el_ttf_paint(cv, rec, x, y, w, fg) == 1 {
+      // shaped TTF painted; bitmap path skipped below via flag
+      let done9: i64 = gui_set(rec, 89, 1);
+    } else {
+      let done8: i64 = gui_set(rec, 89, 0);
+    }
+    if gui_get(rec, 89) == 0 {
     let old_scale: i64 = gui_get(cv.st, 3);
     let ss: i64 = gui_set(cv.st, 3, gui_get(rec, 23));
     if gui_get(rec, 61) == 1 {
@@ -3331,6 +3378,7 @@ fn gui_el_paint(rec: i64, cv: &Canvas, rt: i64) -> i64 {
       }
     }
     let rs: i64 = gui_set(cv.st, 3, old_scale);
+    }
   }
   if kind == EL_BUTTON {
     let tw: i64 = gui_text_width_bytes(gui_get(rec, 3), gui_get(rec, 4),
@@ -4858,8 +4906,10 @@ fn runtime_drag_y(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 22); }
 fn runtime_last_drop(rt: &ViewRuntime) -> i64 { return gui_get(rt.st, 23); }
 // ---- bidi: UAX#9 subset (strong runs, base direction) ----
 // Classes: 1 strong LTR, 2 strong RTL, 0 neutral/weak.
-// HONEST LIMIT: no explicit embeddings/overrides, no Arabic
-// joining/shaping, no mirrored glyphs; runs only.
+// HONEST LIMIT: no explicit embeddings/overrides, no mirrored
+// glyphs. depth6 adds run-level shaped drawing
+// (ttf_draw_text_bidi) with Arabic joining forms; see the
+// shaping section for its exact limits.
 fn gui_bidi_class(cp: i64) -> i64 {
   if cp >= 1424 { if cp <= 1535 { return 2; } }
   if cp >= 1536 { if cp <= 1791 {
@@ -8121,14 +8171,22 @@ fn ttf_draw_text(cv: &Canvas, face: &TtfFace, geom_in: &Rect,
 // (kern dist abvm blwm mark mkmk). Latin: ccmp locl liga clig
 // + kern/mark/mkmk. Measured against a HarfBuzz oracle corpus
 // in examples/shaping; NOT full HarfBuzz/Indic parity (no
-// syllable-mask feature scoping, no bidi, no hinting).
+// hinting). depth6: basic features -> reorder -> init/pres/
+// abvs/blws/psts (i-matra variants + word-initial e/ai forms),
+// ZWJ half-form request, ZWNJ broken conjunct, ZWJ/ZWNJ kept
+// as zero-advance invisible glyphs like HarfBuzz, Arabic
+// joining forms (isol/fina/medi/init + rlig) and Hebrew,
+// both returned in visual order, bidi run shaping/drawing,
+// shaped el_text. Single face per run: glyphs the face lacks
+// stay .notdef (no font fallback/itemization).
 struct TtfShapedRun { priv st: i64 }
 // run rec: 0 items 1 count 2 cap. Item stride 12 slots:
 // 0 glyph 1 cluster(byte) 2 x_adv 3 y_adv 4 x_off 5 y_off
 // 6 cp 7 syllable 8 lig_components 9 flags(1 reph 2 prebase)
-// 10 orig_glyph 11 reserved. Advances/offsets in font units.
+// 10 orig_glyph 11 word-initial flag / Arabic form code.
+// Advances/offsets in font units.
 // ctx rec: 0 face 1 buf 2 len 3 items 4 count 5 cap
-// 6 table_off 7 gdef_off 8 script(1 bengali 2 latin)
+// 6 table_off 7 gdef_off 8 script(1 beng 2 latn 3 arab 4 hebr)
 // 9 depth 10 applied(512) 11 match(64) 12 next_pos
 // 13 table_kind(0 GSUB 1 GPOS) 14 feat_idx(128) 15 feat_count
 decl fn gui_sh_apply_lookup(ctx: i64, lookup_idx: i64, pos: i64) -> i64;
@@ -9153,8 +9211,40 @@ fn gui_sh_apply_lookup_all(ctx: i64, lookup_idx: i64) -> i64 {
     let mut applied: i64 = 0;
     let syl_ref: i64 = gui_set(ctx, 18, gui_sh_item(ctx, pos, 7));
     let mut masked: i64 = 0;
-    if gui_get(ctx, 16) == 1 {
-      if gui_sh_is_base(ctx, pos) == 1 { masked = 1; }
+    let mode: i64 = gui_get(ctx, 16);
+    if mode == 1 {
+      // half: syllable base keeps full form, unless virama+ZWJ
+      // explicitly requests the half form
+      if gui_sh_is_base(ctx, pos) == 1 {
+        masked = 1;
+        if pos + 2 < gui_get(ctx, 4) {
+          if gui_sh_item(ctx, pos + 1, 6) == 2509 {
+            if gui_sh_item(ctx, pos + 2, 6) == 8205 { masked = 0; }
+          }
+        }
+      }
+    }
+    if mode == 2 {
+      // Bengali init (e/ai initial form): word-initial only
+      if gui_sh_item(ctx, pos, 11) != 1 { masked = 1; }
+    }
+    if mode == 3 {
+      // rphf: ZWJ/ZWNJ after the virama blocks reph
+      if gui_sh_item(ctx, pos, 6) == 2480 {
+        if pos + 2 < gui_get(ctx, 4) {
+          if gui_sh_item(ctx, pos + 1, 6) == 2509 {
+            if gui_sh_item(ctx, pos + 2, 6) == 8205 { masked = 1; }
+            if gui_sh_item(ctx, pos + 2, 6) == 8204 { masked = 1; }
+          }
+        }
+      }
+    }
+    if mode >= 4 {
+      // Arabic joining form stored in slot 11:
+      // 1 isol 2 fina 3 medi 4 init
+      let mut want: i64 = mode - 3;
+      if mode == 7 { want = 4; }
+      if gui_sh_item(ctx, pos, 11) != want { masked = 1; }
     }
     if masked == 0 {
       applied = gui_sh_apply_lookup(ctx, lookup_idx, pos);
@@ -9181,6 +9271,8 @@ fn gui_sh_load_langsys(ctx: i64, table: i64) -> i64 {
   let script_count: i64 = gui_ot16(ctx, script_list);
   let mut tags: &str = "latnDFLT";
   if gui_get(ctx, 8) == 1 { tags = "bng2bengDFLT"; }
+  if gui_get(ctx, 8) == 3 { tags = "arabDFLT"; }
+  if gui_get(ctx, 8) == 4 { tags = "hebrDFLT"; }
   let tag_count: i64 = tags.len() / 4;
   let mut ti: i64 = 0;
   while ti < tag_count {
@@ -9241,6 +9333,31 @@ fn gui_sh_apply_feature_lookups(ctx: i64, table: i64,
   }
   return total;
 }
+fn gui_sh_tag_is(tags: &str, at: i64, want: &str) -> i64 {
+  let mut i: i64 = 0;
+  let mut same: i64 = 1;
+  while i < 4 {
+    unsafe {
+      if load8(str_ptr(tags), at + i) != load8(str_ptr(want), i) {
+        same = 0;
+      }
+    }
+    i = i + 1;
+  }
+  return same;
+}
+fn gui_sh_feature_mode(ctx: i64, tags: &str, at: i64) -> i64 {
+  if gui_sh_tag_is(tags, at, "half") == 1 { return 1; }
+  if gui_sh_tag_is(tags, at, "rphf") == 1 { return 3; }
+  if gui_sh_tag_is(tags, at, "isol") == 1 { return 4; }
+  if gui_sh_tag_is(tags, at, "fina") == 1 { return 5; }
+  if gui_sh_tag_is(tags, at, "medi") == 1 { return 6; }
+  if gui_sh_tag_is(tags, at, "init") == 1 {
+    if gui_get(ctx, 8) == 3 { return 7; }
+    return 2;
+  }
+  return 0;
+}
 fn gui_sh_apply_features(ctx: i64, table: i64, kind: i64,
     order_tags: &str) -> i64 {
   if table <= 0 { return 0; }
@@ -9248,10 +9365,12 @@ fn gui_sh_apply_features(ctx: i64, table: i64, kind: i64,
   let k: i64 = gui_set(ctx, 13, kind);
   let langsys: i64 = gui_sh_load_langsys(ctx, table);
   if langsys == 0 { return 0; }
-  let mut i: i64 = 0;
-  while i < 512 {
-    let a: i64 = gui_set(gui_get(ctx, 10), i, 0);
-    i = i + 1;
+  if gui_get(ctx, 19) == 0 {
+    let mut i: i64 = 0;
+    while i < 512 {
+      let a: i64 = gui_set(gui_get(ctx, 10), i, 0);
+      i = i + 1;
+    }
   }
   let mut total: i64 = 0;
   let req: i64 = gui_ot16(ctx, langsys + 2);
@@ -9269,19 +9388,11 @@ fn gui_sh_apply_features(ctx: i64, table: i64, kind: i64,
       let feature_idx: i64 = gui_get(gui_get(ctx, 14), fi);
       let rec: i64 = feat_list + 2 + feature_idx * 6;
       if gui_ot_tag_at(ctx, rec, order_tags, ti * 4) {
-        let mut is_half: i64 = 0;
-        unsafe {
-          if load8(str_ptr(order_tags), ti * 4) == 104 {
-            if load8(str_ptr(order_tags), ti * 4 + 1) == 97 {
-              if load8(str_ptr(order_tags), ti * 4 + 2) == 108 {
-                if load8(str_ptr(order_tags), ti * 4 + 3) == 102 {
-                  is_half = 1;
-                }
-              }
-            }
-          }
-        }
-        let mm: i64 = gui_set(ctx, 16, is_half);
+        // feature mask mode: 1 half 2 bengali init 3 rphf
+        // 4 isol 5 fina 6 medi 7 arabic init
+        let mode: i64 = gui_sh_feature_mode(ctx, order_tags,
+          ti * 4);
+        let mm: i64 = gui_set(ctx, 16, mode);
         total = total + gui_sh_apply_feature_lookups(ctx, table,
           feature_idx);
         let mm2: i64 = gui_set(ctx, 16, 0);
@@ -9356,6 +9467,92 @@ fn gui_sh_reorder(ctx: i64) -> i64 {
   }
   return 1;
 }
+// Arabic joining type: 0 non-joining 1 right-joining
+// 2 dual-joining 3 transparent (marks). Subset: core block
+// letters; presentation forms and extended blocks untested.
+fn gui_ar_join(cp: i64) -> i64 {
+  if cp >= 1611 { if cp <= 1631 { return 3; } }
+  if cp == 1648 { return 3; }
+  if cp >= 1570 { if cp <= 1575 {
+    if cp == 1574 { return 2; }
+    return 1;
+  } }
+  if cp == 1577 { return 1; }
+  if cp >= 1583 { if cp <= 1586 { return 1; } }
+  if cp == 1608 { return 1; }
+  if cp == 1609 { return 1; }
+  if cp >= 1576 { if cp <= 1610 { return 2; } }
+  return 0;
+}
+fn gui_sh_arabic_forms(ctx: i64) -> i64 {
+  let count: i64 = gui_get(ctx, 4);
+  let mut i: i64 = 0;
+  while i < count {
+    let jt: i64 = gui_ar_join(gui_sh_item(ctx, i, 6));
+    if jt == 1 { let a: i64 = gui_sh_set(ctx, i, 11, 0); }
+    if jt == 2 { let b: i64 = gui_sh_set(ctx, i, 11, 0); }
+    if jt >= 1 {
+      if jt <= 2 {
+        // previous joining letter (skip transparent marks)
+        let mut prev_j: i64 = 0;
+        let mut p: i64 = i - 1;
+        while p >= 0 {
+          let pj: i64 = gui_ar_join(gui_sh_item(ctx, p, 6));
+          if pj == 3 { p = p - 1; }
+          else {
+            if pj == 2 { prev_j = 1; }
+            p = 0 - 1;
+          }
+        }
+        let mut next_j: i64 = 0;
+        if jt == 2 {
+          let mut q: i64 = i + 1;
+          while q < count {
+            let qj: i64 = gui_ar_join(gui_sh_item(ctx, q, 6));
+            if qj == 3 { q = q + 1; }
+            else {
+              if qj >= 1 { if qj <= 2 { next_j = 1; } }
+              q = count;
+            }
+          }
+        }
+        let mut form: i64 = 1;
+        if prev_j == 1 { if next_j == 1 { form = 3; } }
+        if prev_j == 1 { if next_j == 0 { form = 2; } }
+        if prev_j == 0 { if next_j == 1 { form = 4; } }
+        let c: i64 = gui_sh_set(ctx, i, 11, form);
+      }
+    }
+    i = i + 1;
+  }
+  return 1;
+}
+fn gui_sh_reverse(ctx: i64) -> i64 {
+  let count: i64 = gui_get(ctx, 4);
+  let tmp: i64 = gui_rec(12);
+  let mut i: i64 = 0;
+  while i < count / 2 {
+    let j: i64 = count - 1 - i;
+    let mut s1: i64 = 0;
+    while s1 < 12 {
+      let a: i64 = gui_set(tmp, s1, gui_sh_item(ctx, i, s1));
+      s1 = s1 + 1;
+    }
+    s1 = 0;
+    while s1 < 12 {
+      let b: i64 = gui_sh_set(ctx, i, s1, gui_sh_item(ctx, j, s1));
+      s1 = s1 + 1;
+    }
+    s1 = 0;
+    while s1 < 12 {
+      let c: i64 = gui_sh_set(ctx, j, s1, gui_get(tmp, s1));
+      s1 = s1 + 1;
+    }
+    i = i + 1;
+  }
+  let fr: i64 = std_free(tmp);
+  return 1;
+}
 fn ttf_shape(face: &TtfFace, text: &str) -> TtfShapedRun {
   let run: i64 = gui_rec(3);
   let cap: i64 = 1024;
@@ -9379,10 +9576,14 @@ fn ttf_shape(face: &TtfFace, text: &str) -> TtfShapedRun {
   let mut syllable: i64 = 0 - 1;
   let mut prev_cp: i64 = 0;
   let mut bengali: i64 = 0;
+  let mut arabic: i64 = 0;
+  let mut hebrew: i64 = 0;
   let mut i: i64 = 0;
   while i < text.len() {
     let cp: i64 = gui_utf8_cp(tp, i);
     if cp >= 2432 { if cp < 2560 { bengali = 1; } }
+    if cp >= 1536 { if cp <= 1791 { arabic = 1; } }
+    if cp >= 1424 { if cp <= 1535 { hebrew = 1; } }
     let mut join: i64 = 0;
     if syllable >= 0 {
       if gui_bn_mark(cp) { join = 1; }
@@ -9408,8 +9609,35 @@ fn ttf_shape(face: &TtfFace, text: &str) -> TtfShapedRun {
   }
   if bengali == 1 {
     let s8: i64 = gui_set(ctx, 8, 1);
+  } else if arabic == 1 {
+    let s8c: i64 = gui_set(ctx, 8, 3);
+    let af: i64 = gui_sh_arabic_forms(ctx);
+  } else if hebrew == 1 {
+    let s8d: i64 = gui_set(ctx, 8, 4);
   } else {
     let s8b: i64 = gui_set(ctx, 8, 2);
+  }
+  // word-initial syllable flag (slot 11) for Bengali init:
+  // first syllable, or syllable right after a space
+  if bengali == 1 {
+    let mut wi: i64 = 0;
+    let mut prev_syl: i64 = 0 - 1;
+    let mut word_initial: i64 = 1;
+    while wi < gui_get(ctx, 4) {
+      let syl9: i64 = gui_sh_item(ctx, wi, 7);
+      if syl9 != prev_syl {
+        if wi > 0 {
+          if gui_sh_item(ctx, wi - 1, 6) == 32 {
+            word_initial = 1;
+          } else {
+            word_initial = 0;
+          }
+        }
+        prev_syl = syl9;
+      }
+      let wf: i64 = gui_sh_set(ctx, wi, 11, word_initial);
+      wi = wi + 1;
+    }
   }
   // mark reph candidates: syllable-initial র + virama + consonant
   let count: i64 = gui_get(ctx, 4);
@@ -9437,27 +9665,38 @@ fn ttf_shape(face: &TtfFace, text: &str) -> TtfShapedRun {
     }
     j = j + 1;
   }
-  // GSUB on logical order
+  // GSUB on logical order. Bengali: basic features, then
+  // visual reordering, then init/pres/abvs/blws/psts on the
+  // reordered sequence (HarfBuzz Indic phase order; the
+  // i-matra width variants key on the following base glyph).
   let gsub: i64 = gui_get(face.st, 13);
-  if gsub > 0 {
-    if bengali == 1 {
-      let sm: i64 = gui_set(ctx, 17, 1);
+  if bengali == 1 {
+    let sm: i64 = gui_set(ctx, 17, 1);
+    if gsub > 0 {
       let t1: i64 = gui_sh_apply_features(ctx, gsub, 0,
-        "nuktakhnrphfblwfhalfpstfvatucjctinitpresabvsblwspsts");
-    } else {
-      let t2: i64 = gui_sh_apply_features(ctx, gsub, 0,
-        "ccmploclligaclig");
+        "nuktakhnrphfblwfhalfpstfvatucjct");
     }
-  }
-  let sm2: i64 = gui_set(ctx, 17, 0);
-  // visual reordering, then drop ZWJ/ZWNJ
-  let ro: i64 = gui_sh_reorder(ctx);
-  let mut k: i64 = 0;
-  while k < gui_get(ctx, 4) {
-    let cp2: i64 = gui_sh_item(ctx, k, 6);
-    if cp2 == 8204 { let d1: i64 = gui_sh_delete(ctx, k); }
-    else if cp2 == 8205 { let d2: i64 = gui_sh_delete(ctx, k); }
-    else { k = k + 1; }
+    let ro: i64 = gui_sh_reorder(ctx);
+    if gsub > 0 {
+      let keep: i64 = gui_set(ctx, 19, 1);
+      let t1b: i64 = gui_sh_apply_features(ctx, gsub, 0,
+        "initpresabvsblwspsts");
+      let keep2: i64 = gui_set(ctx, 19, 0);
+    }
+    let sm2: i64 = gui_set(ctx, 17, 0);
+  } else {
+    if gsub > 0 {
+      if arabic == 1 {
+        let t2a: i64 = gui_sh_apply_features(ctx, gsub, 0,
+          "ccmpisolfinamediinitrligcaltligaclig");
+      } else if hebrew == 1 {
+        let t2b: i64 = gui_sh_apply_features(ctx, gsub, 0,
+          "ccmploclligaclig");
+      } else {
+        let t2: i64 = gui_sh_apply_features(ctx, gsub, 0,
+          "ccmploclligaclig");
+      }
+    }
   }
   // cluster = syllable start byte (monotone graphemes)
   let count2: i64 = gui_get(ctx, 4);
@@ -9475,16 +9714,36 @@ fn ttf_shape(face: &TtfFace, text: &str) -> TtfShapedRun {
     }
     let mut m: i64 = start;
     while m < end {
-      let sc: i64 = gui_sh_set(ctx, m, 1, min_cluster);
+      if gui_sh_item(ctx, m, 6) != 8204 {
+        let sc: i64 = gui_sh_set(ctx, m, 1, min_cluster);
+      }
       m = m + 1;
     }
     start = end;
   }
-  // GPOS on visual order
+  // GPOS (Bengali: visual order after reordering; Arabic/
+  // Hebrew: logical order, reversed to visual afterwards so
+  // pair kerning lands on the same glyphs as HarfBuzz)
   let gpos: i64 = gui_get(face.st, 14);
   if gpos > 0 {
     let t3: i64 = gui_sh_apply_features(ctx, gpos, 1,
       "kerndistabvmblwmmarkmkmk");
+  }
+  if arabic == 1 { let rv: i64 = gui_sh_reverse(ctx); }
+  if hebrew == 1 { let rv2: i64 = gui_sh_reverse(ctx); }
+  // ZWJ/ZWNJ surface as zero-advance invisible glyphs
+  // (HarfBuzz behaviour), unless a ligature consumed them
+  let space_glyph: i64 = ttf_glyph_index(face, 32);
+  let mut z: i64 = 0;
+  while z < gui_get(ctx, 4) {
+    let zcp: i64 = gui_sh_item(ctx, z, 6);
+    if zcp == 8204 { let zg: i64 = gui_sh_set(ctx, z, 0, space_glyph); }
+    if zcp == 8205 { let zg2: i64 = gui_sh_set(ctx, z, 0, space_glyph); }
+    if zcp == 8204 { let za: i64 = gui_sh_set(ctx, z, 2, 0); }
+    if zcp == 8205 { let za2: i64 = gui_sh_set(ctx, z, 2, 0); }
+    if zcp == 8204 { let zo: i64 = gui_sh_set(ctx, z, 4, 0); }
+    if zcp == 8205 { let zo2: i64 = gui_sh_set(ctx, z, 4, 0); }
+    z = z + 1;
   }
   let rc: i64 = gui_set(run, 1, gui_get(ctx, 4));
   let f1: i64 = std_free(gui_get(ctx, 10));
@@ -9570,6 +9829,319 @@ fn ttf_draw_text_shaped(cv: &Canvas, face: &TtfFace,
   }
   let fr2: i64 = ttf_shaped_free(&mut run);
   return pen_units * size / upem;
+}
+
+// ---- depth6: bidi + shaping ----
+// Split text into strong-direction runs (neutrals and weak
+// digits resolved: same-direction neighbours join, otherwise
+// the base direction; ASCII/Arabic-Indic digits form LTR
+// runs so numbers stay left-to-right inside RTL text), shape
+// each run with the given face, and place runs in visual
+// order. RTL runs come out of ttf_shape already in visual
+// glyph order. Single face for every run: glyphs the face
+// lacks stay .notdef -- there is no font fallback.
+// run rec: 0 count 1 base dir, then start/end/dir per run
+// in LOGICAL order; caller reverses run order for RTL base.
+fn gui_bidi_class2(cp: i64) -> i64 {
+  if cp >= 48 { if cp <= 57 { return 1; } }
+  if cp >= 1632 { if cp <= 1641 { return 1; } }
+  if cp >= 1776 { if cp <= 1785 { return 1; } }
+  return gui_bidi_class(cp);
+}
+fn gui_bidi_runs_rec(ptr: i64, len: i64) -> i64 {
+  let rec: i64 = gui_rec(2 + 64 * 3);
+  let base: i64 = gui_bidi_base(ptr, len);
+  let bb: i64 = gui_set(rec, 1, base);
+  // per-codepoint resolved class table: start, class
+  let cap: i64 = len + 2;
+  let tab: i64 = gui_rec(cap * 2);
+  let mut n: i64 = 0;
+  let mut i: i64 = 0;
+  while i < len {
+    let cp: i64 = gui_utf8_cp(ptr, i);
+    let a: i64 = gui_set(tab, n * 2, i);
+    let b: i64 = gui_set(tab, n * 2 + 1, gui_bidi_class2(cp));
+    n = n + 1;
+    i = i + gui_utf8_len(ptr, i);
+  }
+  // resolve neutrals
+  let mut k: i64 = 0;
+  while k < n {
+    if gui_get(tab, k * 2 + 1) == 0 {
+      let mut prev_cls: i64 = 0;
+      let mut p: i64 = k - 1;
+      while p >= 0 {
+        if gui_get(tab, p * 2 + 1) != 0 {
+          prev_cls = gui_get(tab, p * 2 + 1);
+          p = 0 - 1;
+        } else { p = p - 1; }
+      }
+      let mut next_cls: i64 = 0;
+      let mut q: i64 = k + 1;
+      while q < n {
+        if gui_get(tab, q * 2 + 1) != 0 {
+          next_cls = gui_get(tab, q * 2 + 1);
+          q = n;
+        } else { q = q + 1; }
+      }
+      let mut cls: i64 = base;
+      if prev_cls != 0 {
+        if prev_cls == next_cls { cls = prev_cls; }
+      }
+      let c: i64 = gui_set(tab, k * 2 + 1, cls);
+    }
+    k = k + 1;
+  }
+  // merge into runs
+  let mut runs: i64 = 0;
+  k = 0;
+  while k < n {
+    let cls2: i64 = gui_get(tab, k * 2 + 1);
+    let start: i64 = gui_get(tab, k * 2);
+    let mut end: i64 = len;
+    let mut m: i64 = k + 1;
+    while m < n {
+      if gui_get(tab, m * 2 + 1) != cls2 {
+        end = gui_get(tab, m * 2);
+        m = n;
+      } else { m = m + 1; }
+    }
+    if runs < 64 {
+      let r0: i64 = gui_set(rec, 2 + runs * 3, start);
+      let r1: i64 = gui_set(rec, 2 + runs * 3 + 1, end);
+      let r2: i64 = gui_set(rec, 2 + runs * 3 + 2, cls2);
+      runs = runs + 1;
+    }
+    // advance k past this run
+    while k < n {
+      if gui_get(tab, k * 2) >= end { break; }
+      k = k + 1;
+    }
+  }
+  let rc: i64 = gui_set(rec, 0, runs);
+  let fr: i64 = std_free(tab);
+  return rec;
+}
+fn gui_str_slice(ptr: i64, start: i64, end: i64) -> String {
+  let mut out: String = string_new();
+  let oi: i64 = string_init(&mut out);
+  let mut i: i64 = start;
+  while i < end {
+    unsafe {
+      let p: bool = string_push_byte(&mut out, load8(ptr, i));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+fn ttf_text_width_bidi(face: &TtfFace, size: i64,
+    text: &str) -> i64 {
+  if face.st == 0 { return 0; }
+  let mut tp: i64 = 0;
+  unsafe { tp = str_ptr(text); }
+  let rec: i64 = gui_bidi_runs_rec(tp, text.len());
+  let mut total: i64 = 0;
+  let mut r: i64 = 0;
+  while r < gui_get(rec, 0) {
+    let sub: String = gui_str_slice(tp, gui_get(rec, 2 + r * 3),
+      gui_get(rec, 2 + r * 3 + 1));
+    total = total + ttf_text_width_shaped(face, size, string_as_str(&sub));
+    r = r + 1;
+  }
+  let fr: i64 = std_free(rec);
+  return total;
+}
+// geom: x = pen x, y = baseline y, w = size px. Returns the
+// drawn width in px. Runs are placed in visual order.
+fn ttf_draw_text_bidi(cv: &Canvas, face: &TtfFace,
+    geom_in: &Rect, text: &str, color: i64) -> i64 {
+  if face.st == 0 { return 0; }
+  let mut tp: i64 = 0;
+  unsafe { tp = str_ptr(text); }
+  let rec: i64 = gui_bidi_runs_rec(tp, text.len());
+  let runs: i64 = gui_get(rec, 0);
+  let base: i64 = gui_get(rec, 1);
+  let mut pen_x: i64 = geom_in.x;
+  let mut step: i64 = 0;
+  while step < runs {
+    let mut r: i64 = step;
+    if base == TEXT_DIR_RTL { r = runs - 1 - step; }
+    let sub: String = gui_str_slice(tp, gui_get(rec, 2 + r * 3),
+      gui_get(rec, 2 + r * 3 + 1));
+    let geom: Rect = Rect { x: pen_x, y: geom_in.y,
+      w: geom_in.w, h: 0 };
+    pen_x = pen_x + ttf_draw_text_shaped(cv, face, &geom,
+      string_as_str(&sub), color);
+    step = step + 1;
+  }
+  let fr: i64 = std_free(rec);
+  return pen_x - geom_in.x;
+}
+
+// ---- depth6: shaped el_text ----
+// Single-entry face cache keyed by path; a replaced face is
+// freed. Unloadable path caches as face 0 (bitmap fallback,
+// no repeated file reads).
+static mut GUI_EL_TTF_FACE: i64 = 0;
+static mut GUI_EL_TTF_PATH: i64 = 0;
+static mut GUI_EL_TTF_PLEN: i64 = 0;
+fn gui_el_ttf_face(rec: i64) -> i64 {
+  let path_ptr: i64 = gui_get(rec, 86);
+  let path_len: i64 = gui_get(rec, 87);
+  if path_ptr == 0 { return 0; }
+  if path_len == 0 { return 0; }
+  let mut cached: i64 = 0;
+  unsafe {
+    if GUI_EL_TTF_PATH != 0 {
+      if GUI_EL_TTF_PLEN == path_len {
+        cached = 1;
+        let mut i: i64 = 0;
+        while i < path_len {
+          if load8(GUI_EL_TTF_PATH, i) != load8(path_ptr, i) {
+            cached = 0;
+          }
+          i = i + 1;
+        }
+      }
+    }
+  }
+  if cached == 1 {
+    unsafe { return GUI_EL_TTF_FACE; }
+  }
+  let path: String = gui_str_slice(path_ptr, 0, path_len);
+  let mut face: TtfFace = ttf_load(string_as_str(&path));
+  let mut face_st: i64 = face.st;
+  if face_st != 0 {
+    if gui_get(face_st, 3) == 0 {
+      let fr: i64 = ttf_free(&mut face);
+      face_st = 0;
+    }
+  }
+  unsafe {
+    if GUI_EL_TTF_FACE != 0 {
+      let mut old: TtfFace = TtfFace { st: GUI_EL_TTF_FACE };
+      let fr2: i64 = ttf_free(&mut old);
+    }
+    if GUI_EL_TTF_PATH != 0 {
+      let fr3: i64 = std_free(GUI_EL_TTF_PATH);
+    }
+    GUI_EL_TTF_FACE = face_st;
+    GUI_EL_TTF_PLEN = path_len;
+    GUI_EL_TTF_PATH = gui_copy_text(string_as_str(&path));
+  }
+  return face_st;
+}
+fn gui_el_ttf_width(rec: i64) -> i64 {
+  let face_st: i64 = gui_el_ttf_face(rec);
+  if face_st == 0 { return 0 - 1; }
+  let face: TtfFace = TtfFace { st: face_st };
+  let text: String = gui_str_slice(gui_get(rec, 3), 0,
+    gui_get(rec, 4));
+  return ttf_text_width_bidi(&face, gui_get(rec, 88),
+    string_as_str(&text));
+}
+// greedy word wrap on shaped widths; returns line count
+fn gui_el_ttf_lines(rec: i64, max_w: i64) -> i64 {
+  let face_st: i64 = gui_el_ttf_face(rec);
+  if face_st == 0 { return 1; }
+  if max_w <= 0 { return 1; }
+  let face: TtfFace = TtfFace { st: face_st };
+  let size: i64 = gui_get(rec, 88);
+  let ptr: i64 = gui_get(rec, 3);
+  let len: i64 = gui_get(rec, 4);
+  let space_w: i64 = ttf_text_width_shaped(&face, size, " ");
+  let mut lines: i64 = 1;
+  let mut line_w: i64 = 0;
+  let mut i: i64 = 0;
+  while i < len {
+    let mut j: i64 = i;
+    while j < len {
+      let mut b: i64 = 0;
+      unsafe { b = load8(ptr, j); }
+      if b == 32 { break; }
+      if b == 10 { break; }
+      j = j + 1;
+    }
+    let word: String = gui_str_slice(ptr, i, j);
+    let ww: i64 = ttf_text_width_bidi(&face, size,
+      string_as_str(&word));
+    if line_w > 0 {
+      if line_w + space_w + ww > max_w {
+        lines = lines + 1;
+        line_w = ww;
+      } else {
+        line_w = line_w + space_w + ww;
+      }
+    } else {
+      line_w = ww;
+    }
+    i = j + 1;
+  }
+  return lines;
+}
+fn gui_el_ttf_paint(cv: &Canvas, rec: i64, x: i64, y: i64,
+    w: i64, fg: i64) -> i64 {
+  let face_st: i64 = gui_el_ttf_face(rec);
+  if face_st == 0 { return 0; }
+  let face: TtfFace = TtfFace { st: face_st };
+  let size: i64 = gui_get(rec, 88);
+  let pad: i64 = gui_get(rec, 13);
+  let ptr: i64 = gui_get(rec, 3);
+  let len: i64 = gui_get(rec, 4);
+  let lh: i64 = size * 5 / 4;
+  let baseline0: i64 = y + pad + size * 4 / 5;
+  if gui_get(rec, 61) == 0 {
+    let text: String = gui_str_slice(ptr, 0, len);
+    let tw: i64 = ttf_text_width_bidi(&face, size,
+      string_as_str(&text));
+    let mut dir: i64 = gui_get(rec, 85);
+    if dir == 0 { dir = gui_bidi_base(ptr, len); }
+    let mut tx: i64 = x + pad;
+    if dir == TEXT_DIR_RTL {
+      tx = x + w - pad - tw;
+      if tx < x + pad { tx = x + pad; }
+    }
+    let geom: Rect = Rect { x: tx, y: baseline0, w: size,
+      h: 0 };
+    let drawn: i64 = ttf_draw_text_bidi(cv, &face, &geom,
+      string_as_str(&text), fg);
+    return 1;
+  }
+  // wrapped: same greedy algorithm as gui_el_ttf_lines
+  let max_w: i64 = gui_max(0, w - pad * 2);
+  let space_w: i64 = ttf_text_width_shaped(&face, size, " ");
+  let mut line: i64 = 0;
+  let mut line_w: i64 = 0;
+  let mut i: i64 = 0;
+  while i < len {
+    let mut j: i64 = i;
+    while j < len {
+      let mut b: i64 = 0;
+      unsafe { b = load8(ptr, j); }
+      if b == 32 { break; }
+      if b == 10 { break; }
+      j = j + 1;
+    }
+    let word: String = gui_str_slice(ptr, i, j);
+    let ww: i64 = ttf_text_width_bidi(&face, size,
+      string_as_str(&word));
+    if line_w > 0 {
+      if line_w + space_w + ww > max_w {
+        line = line + 1;
+        line_w = 0;
+      }
+    }
+    let mut wx: i64 = x + pad + line_w;
+    if line_w > 0 { wx = wx + space_w; }
+    let geom2: Rect = Rect { x: wx,
+      y: baseline0 + line * lh, w: size, h: 0 };
+    let drawn2: i64 = ttf_draw_text_bidi(cv, &face, &geom2,
+      string_as_str(&word), fg);
+    if line_w > 0 { line_w = line_w + space_w + ww; }
+    else { line_w = ww; }
+    i = j + 1;
+  }
+  return 1;
 }
 
 // ---- depth3: GPU vertex batch (renderer front-end) ----
@@ -10502,6 +11074,18 @@ kaj janala_bondho(win: &bodlano janala) -> songkhya {
   ভুলে_যাও(tmp_e);
   ফেরত r;
 }
+কাজ উপাদান_লেখা_টিটিএফ(e: &উপাদান, path: &লেখা, size: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_text_ttf(&tmp_e, path, size);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
+কাজ উপাদান_লেখা_টিটিএফ_মাপ(e: &উপাদান) -> সংখ্যা {
+  ধরো বদলানো tmp_e: El = El { st: e.st };
+  ধরো r: সংখ্যা = el_text_ttf_size(&tmp_e);
+  ভুলে_যাও(tmp_e);
+  ফেরত r;
+}
 কাজ উপাদান_ধার(e: &উপাদান, v: সংখ্যা) -> সংখ্যা {
   ধরো বদলানো tmp_e: El = El { st: e.st };
   ধরো r: সংখ্যা = el_border(&tmp_e, v);
@@ -10869,6 +11453,18 @@ kaj upadan_goti(e: &upadan, v: songkhya) -> songkhya {
 kaj upadan_horof_map(e: &upadan, v: songkhya) -> songkhya {
   dhoro bodlano tmp_e: El = El { st: e.st };
   dhoro r: songkhya = el_font_scale(&tmp_e, v);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_lekha_ttf(e: &upadan, path: &lekha, size: songkhya) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_text_ttf(&tmp_e, path, size);
+  bhule_jao(tmp_e);
+  ferot r;
+}
+kaj upadan_lekha_ttf_map(e: &upadan) -> songkhya {
+  dhoro bodlano tmp_e: El = El { st: e.st };
+  dhoro r: songkhya = el_text_ttf_size(&tmp_e);
   bhule_jao(tmp_e);
   ferot r;
 }
@@ -12583,6 +13179,21 @@ kaj janala_clipboard_seba(win: &bodlano janala) -> songkhya {
   ভুলে_যাও(tmp_face);
   ফেরত r;
 }
+কাজ টিটিএফ_লেখা_চওড়া_দ্বিমুখী(face: &টিটিএফ_মুখ, size: সংখ্যা, text: &লেখা) -> সংখ্যা {
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো r: সংখ্যা = ttf_text_width_bidi(&tmp_face, size, text);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
+কাজ টিটিএফ_লেখা_আঁকো_দ্বিমুখী(cv: &ক্যানভাস, face: &টিটিএফ_মুখ, geom: &আয়তক্ষেত্র, text: &লেখা, color: সংখ্যা) -> সংখ্যা {
+  ধরো বদলানো tmp_cv: Canvas = Canvas { st: cv.st };
+  ধরো বদলানো tmp_face: TtfFace = TtfFace { st: face.st };
+  ধরো tmp_geom: Rect = Rect { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
+  ধরো r: সংখ্যা = ttf_draw_text_bidi(&tmp_cv, &tmp_face, &tmp_geom, text, color);
+  ভুলে_যাও(tmp_cv);
+  ভুলে_যাও(tmp_face);
+  ফেরত r;
+}
 কাজ জিপিইউ_গুচ্ছ_নতুন(cap: সংখ্যা) -> জিপিইউ_গুচ্ছ {
   ধরো বদলানো tmp_r: GpuBatch = gpu_batch_new(cap);
   ধরো st_r: সংখ্যা = tmp_r.st;
@@ -12778,6 +13389,21 @@ kaj ttf_lekha_anko_gothito(cv: &kyanbhas, face: &ttf_mukh, geom: &ayotokhetro, t
   dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
   dhoro tmp_geom: Rect = Rect { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
   dhoro r: songkhya = ttf_draw_text_shaped(&tmp_cv, &tmp_face, &tmp_geom, text, color);
+  bhule_jao(tmp_cv);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_lekha_chaora_dwimukhi(face: &ttf_mukh, size: songkhya, text: &lekha) -> songkhya {
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro r: songkhya = ttf_text_width_bidi(&tmp_face, size, text);
+  bhule_jao(tmp_face);
+  ferot r;
+}
+kaj ttf_lekha_anko_dwimukhi(cv: &kyanbhas, face: &ttf_mukh, geom: &ayotokhetro, text: &lekha, color: songkhya) -> songkhya {
+  dhoro bodlano tmp_cv: Canvas = Canvas { st: cv.st };
+  dhoro bodlano tmp_face: TtfFace = TtfFace { st: face.st };
+  dhoro tmp_geom: Rect = Rect { x: geom.x, y: geom.y, w: geom.w, h: geom.h };
+  dhoro r: songkhya = ttf_draw_text_bidi(&tmp_cv, &tmp_face, &tmp_geom, text, color);
   bhule_jao(tmp_cv);
   bhule_jao(tmp_face);
   ferot r;
