@@ -240,5 +240,23 @@ if (cd "$TMP/consumer_mac" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui_cocoa@0
   pass=$((pass+1)); echo "ok registry consumer gui_cocoa@0.14.2 add/fetch/build Mach-O"
 else fail=$((fail+1)); echo "FAIL registry consumer gui_cocoa"; fi
 check "registry search lists gui packages" 0 sh -c "PIRBABA_REGISTRY='$REG' '$PIRBABA' search gui | grep -q gui_win32"
+# Depth14: hosted registry (Pirbaba-lang/pirbaba-registry on GitHub
+# Pages). Network-gated so the suite stays offline-deterministic:
+# PIRBABA_HOSTED_CHECK=1 sh tests/run.sh  (needs open egress; the
+# pirbaba client has no proxy support yet, docs/PUBLISHING.md).
+if [ "${PIRBABA_HOSTED_CHECK:-0}" = 1 ]; then
+  HOSTED="https://pirbaba-lang.github.io/pirbaba-registry"
+  mkdir -p "$TMP/consumer_hosted"
+  cp examples/hello/main.prr "$TMP/consumer_hosted/"
+  printf '[package]\nname = "consumer_hosted"\nversion = "0.1.0"\nentry = "main.prr"\n' > "$TMP/consumer_hosted/pirbaba.toml"
+  if (cd "$TMP/consumer_hosted" && PIRBABA_REGISTRY="$HOSTED" "$PIRBABA" add gui@0.14.2 >/dev/null 2>&1 \
+      && PIRBABA_REGISTRY="$HOSTED" "$PIRBABA" fetch >/dev/null 2>&1 \
+      && grep -q 'version = "0.14.2"' pirbaba.lock \
+      && "$PIRBABA" build main.prr hello >/dev/null 2>&1); then
+    pass=$((pass+1)); echo "ok hosted registry consumer gui@0.14.2 add/fetch/lock/build"
+  else fail=$((fail+1)); echo "FAIL hosted registry consumer gui"; fi
+  check "hosted registry consumer hello run (xvfb)" 42 xvfb-run -a "$TMP/consumer_hosted/hello" --frames 20
+  check "hosted registry search lists gui packages" 0 sh -c "PIRBABA_REGISTRY='$HOSTED' '$PIRBABA' search gui | grep -q gui_win32"
+fi
 echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

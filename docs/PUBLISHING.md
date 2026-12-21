@@ -1,25 +1,54 @@
 # Publishing — where the packages live, how to consume them
 
-Depth13 (2026-12-21), user gate: "Package publish chalao".
+Depth13 (2026-12-21), user gate: "Package publish chalao";
+Depth14 (2026-12-21), user gate: "Hosted registry chalao".
 Published with pirbaba **0.12.0-dev** (the shared compiler
 binary at publish time; the 0.12.0 release was running in
 parallel in the creator chat).
 
-## Registry location (honest)
+## Registry location — hosted
 
-There is **no public Pirbaba registry server yet** — no
-registry repo in the Pirbaba-lang org, no hosted endpoint.
-Inventing one here would be fake. The publish path the
-project actually has is the compiler's local-directory
-registry (`<registry>/<name>/<version>/`, sha256 tree
-checksums, sparse index, immutable versions), so the
-published packages live in **`registry/` in this repo**
-(<https://github.com/Pirbaba-lang/pirbaba-gui>). A consumer
-clones the repo and points the compiler at that directory.
-When a real hosted registry exists, the same directory tree
-is what gets uploaded/served (`GET /index/<name>`,
-`/packages/<name>/<version>/...` per pirbaba-lang
-`LANGUAGE.md`).
+**`https://pirbaba-lang.github.io/pirbaba-registry`** —
+repo [Pirbaba-lang/pirbaba-registry](https://github.com/Pirbaba-lang/pirbaba-registry)
+(public, MIT), served by GitHub Pages. The Pirbaba HTTP
+registry protocol read path is plain GETs
+(`GET /index/<name>`, `/packages/<name>/<version>/meta`,
+`/packages/<name>/<version>/files[/<rel>]`,
+`/owners/<name>`, `/search/<query>`; pirbaba-lang
+`LANGUAGE.md`), so a static file tree is a conforming
+read-only registry. The registry repo root doubles as a
+local-directory registry (`<name>/<version>/` trees +
+`.pirbaba-index/`, source of truth); `index/`, `packages/`,
+`owners/`, `search/` are generated from it by
+`scripts/build_static.py` in that repo. The version file
+list is stored as `packages/<name>/<version>/files.html`
+and served at `GET .../files` via GitHub Pages pretty-URL
+serving (verified live: 200, no redirect), because a
+static tree cannot hold both a file `files` and a
+directory `files/`. `registry/` in this repo remains as
+an offline mirror for the test suite.
+
+Publishing is a git commit to the registry repo (the
+audit trail), not an HTTP PUT: no anonymous publish API.
+Static limits: `search` answers generated keyword tokens
+only (package names + description words; an arbitrary
+substring query 404s and the client reports "registry has
+no search endpoint"); Pages propagation can take a minute
+or two after push.
+
+Proof (2026-12-21): live Pages endpoints return 200
+(index/meta/files/lib/search/owners) and hosted bytes are
+sha256-identical to the local tree (9/9 sampled, incl.
+all three `src/lib.prr`). Consumer add/fetch/lock/build/
+run (Xvfb exit 42), Win32 PE and Cocoa Mach-O builds, and
+search/info were proven against the identical static tree
+served locally with Pages pretty-URL semantics. The
+pirbaba client's own HTTPS fetch of the hosted URL could
+not run from this VM: its egress is proxy-only (direct
+UDP DNS and TCP are blocked) and the registry client has
+no proxy support (compiler problem 4 below). Real-network
+client fetch is still owed — first run on an open network
+or the user's PC is the verdict.
 
 ## Published
 
@@ -48,14 +77,15 @@ against a registry copy with a tampered `src/lib.prr`
 **succeeded** — checksum verification on first add is not
 enforced by pirbaba 0.12.0-dev (compiler problem for
 pirbaba-lang; lock-pinned re-fetch behaviour still to
-measure). Treat the registry directory as trusted input,
-like a git clone: verify the repo commit you cloned.
+measure). Treat the registry as trusted input like a git
+clone until signing + first-add enforcement land.
 
 ## Consume
 
 ```sh
-git clone https://github.com/Pirbaba-lang/pirbaba-gui
-export PIRBABA_REGISTRY="$PWD/pirbaba-gui/registry"
+export PIRBABA_REGISTRY=https://pirbaba-lang.github.io/pirbaba-registry
+pirbaba search gui
+pirbaba info gui
 # Linux:
 pirbaba add gui@0.14.2
 pirbaba fetch
@@ -70,8 +100,10 @@ pirbaba fetch
 pirbaba build --target macos main.prr app         # use gui_cocoa;
 ```
 
-One backend per program. `pirbaba search gui` / `pirbaba
-info gui` work against the same registry directory.
+One backend per program. Offline: clone
+Pirbaba-lang/pirbaba-registry (or use `registry/` in this
+repo) and point `PIRBABA_REGISTRY` at that directory;
+`search`/`info` work against it too.
 
 ## Prebuilt `.prlib` — blocked, exact repros (for pirbaba-lang)
 
@@ -116,6 +148,17 @@ reproduced 2026-12-21 with pirbaba 0.12.0-dev:
    placing the raw DLL under `registry/.../prebuilt/` would
    be the wrong format, so we did not.)
 
+4. **Registry HTTPS client has no proxy support.**
+   `PIRBABA_REGISTRY=https://pirbaba-lang.github.io/pirbaba-registry
+   pirbaba search gui` in a proxy-only network (direct UDP
+   DNS/TCP blocked, `HTTPS_PROXY` set) fails "registry
+   request failed (unreachable?)": the client does raw DNS
+   A via resolv.conf + direct TCP and ignores
+   `HTTPS_PROXY`/`https_proxy` (HTTP CONNECT). Corporate/
+   sandboxed networks are exactly where a hosted registry
+   must work. Fix: honor `HTTPS_PROXY` with CONNECT +
+   optional Basic auth, TLS end-to-end unchanged.
+
 Until 1+2 are fixed, consumers compile the library source
 (fetch + build) — correct, checksum-verified, just not
 no-rebuild. Fix path on our side if the caps stay: split
@@ -134,7 +177,11 @@ PIRBABA=/path/to/pirbaba PIRBABA_HOME=/path/to/pirbaba-lang \
   sh scripts/publish.sh
 ```
 
-Versions are immutable — re-publishing 0.14.0 is rejected.
 The script stages clean trees (repo root would bundle
-examples/tests sources into `gui`) and source-publishes all
-three into `registry/`.
+examples/tests sources into `gui`), source-publishes all
+three into a clone of Pirbaba-lang/pirbaba-registry
+(`PIRBABA_REGISTRY_REPO`, default `~/workspace/pirbaba-registry`,
+cloned if missing) and into the `registry/` mirror here,
+regenerates the static HTTP tree there, and prints the
+commit/push commands (`PUSH=1` does them). Versions are
+immutable — re-publishing an existing version is rejected.

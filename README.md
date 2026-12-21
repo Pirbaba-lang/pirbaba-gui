@@ -7,19 +7,21 @@ its dashboard (chart, positions, P&L, risk panel) is the acceptance app.
 
 ## Install (published packages, 0.14.2)
 
-No public Pirbaba registry server exists yet; the published
-packages live in `registry/` in this repo. Clone and point
-the compiler at it (full detail + honest limits:
-`docs/PUBLISHING.md`):
+Hosted registry: **https://pirbaba-lang.github.io/pirbaba-registry**
+(repo: [Pirbaba-lang/pirbaba-registry](https://github.com/Pirbaba-lang/pirbaba-registry)).
+Full detail + honest limits: `docs/PUBLISHING.md`.
 
 ```sh
-git clone https://github.com/Pirbaba-lang/pirbaba-gui
-export PIRBABA_REGISTRY="$PWD/pirbaba-gui/registry"
+export PIRBABA_REGISTRY=https://pirbaba-lang.github.io/pirbaba-registry
+pirbaba search gui
 pirbaba add gui@0.14.2        # Linux: use gui;
 pirbaba add gui_win32@0.14.2  # Windows target: use gui_win32;
 pirbaba add gui_cocoa@0.14.2  # macOS target: use gui_cocoa;
 pirbaba fetch
 ```
+
+Offline: clone pirbaba-registry (or use `registry/` in this
+repo) and point `PIRBABA_REGISTRY` at that directory.
 
 Source packages, unsigned, MIT. Prebuilt `.prlib` blocked by
 compiler caps (exact repros in `docs/PUBLISHING.md`).
@@ -904,3 +906,29 @@ sets `PIRBABA_REGISTRY`, `pirbaba add gui@0.14.2` (or
   abort because the native artifact is required first even
   though `--target-lib windows|macos` builds standalone.
   No fake artifacts shipped.
+
+## Depth14 slice (2026-12-21): hosted registry
+
+User gate: "Hosted registry chalao". The Pirbaba HTTP
+registry read path is plain GETs (`/index/<name>`,
+`/packages/<name>/<version>/meta|files|files/<rel>`,
+`/owners/<name>`, `/search/<query>`), so the registry is a
+static tree on GitHub Pages:
+**https://pirbaba-lang.github.io/pirbaba-registry**
+(repo `Pirbaba-lang/pirbaba-registry`, MIT). gui/gui_win32/
+gui_cocoa 0.14.0-0.14.2 migrated byte-identical (checksums
+unchanged, `gui` 0.14.0 still yanked); publish = git commit
+to the registry repo + `scripts/build_static.py` there, no
+anonymous publish API. Detail: `docs/PUBLISHING.md`.
+
+- **Proof**: live Pages endpoints 200 (index/meta/files/
+  lib/search), hosted bytes sha256-identical to the local
+  tree (9/9 sampled); consumer add/fetch/build/run exit 42
+  + PE/Mach-O + search/info proven against the identical
+  static tree served locally. Pirbaba-client HTTPS fetch
+  from this VM is blocked by its proxy-only egress (the
+  client has no proxy support — compiler problem in
+  PUBLISHING.md); real-network client fetch still owed.
+- **Static limits**: search answers generated keyword
+  tokens only (arbitrary substring = 404), packages
+  unsigned source-only, Pages propagation delay after push.
