@@ -211,5 +211,34 @@ check "cocoa menu+dnd host-stub (NSMenu titles/action IMP/dragging IMPs/session)
 check "platform fn budget headroom (win32 179, cocoa 161, of 512)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('packages/gui_win32/src/lib.prr','packages/gui_cocoa/src/lib.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
 check "no splice cat in run.sh/docs/examples" 1 grep -rn "cat src/platfor[m]" tests/run.sh docs/BACKENDS.md README.md examples/win32_hello examples/cocoa_hello examples/platform_parity packages
 check "event kinds 11-17 trilingual consts" 0 grep -q "GUI_EV_MENU: i64 = 17" src/lib.prr
+# Depth13: published packages in ./registry, fresh consumers in $TMP.
+# Source packages only (prebuilt blocked, docs/PUBLISHING.md).
+REG="$PWD/registry"
+mkdir -p "$TMP/consumer_linux" "$TMP/consumer_win" "$TMP/consumer_mac"
+cp examples/hello/main.prr "$TMP/consumer_linux/"
+cp examples/win32_hello/main.prr "$TMP/consumer_win/"
+cp examples/cocoa_hello/main.prr "$TMP/consumer_mac/"
+for d in linux win mac; do
+  printf '[package]\nname = "consumer_%s"\nversion = "0.1.0"\nentry = "main.prr"\n' "$d" > "$TMP/consumer_$d/pirbaba.toml"
+done
+if (cd "$TMP/consumer_linux" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui@0.14.2 >/dev/null 2>&1 \
+    && PIRBABA_REGISTRY="$REG" "$PIRBABA" fetch >/dev/null 2>&1 \
+    && grep -q 'version = "0.14.2"' pirbaba.lock \
+    && "$PIRBABA" build main.prr hello >/dev/null 2>&1); then
+  pass=$((pass+1)); echo "ok registry consumer gui@0.14.2 add/fetch/lock/build"
+else fail=$((fail+1)); echo "FAIL registry consumer gui"; fi
+check "registry consumer hello run (xvfb)" 42 xvfb-run -a "$TMP/consumer_linux/hello" --frames 20
+if (cd "$TMP/consumer_win" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui_win32@0.14.2 >/dev/null 2>&1 \
+    && PIRBABA_REGISTRY="$REG" "$PIRBABA" fetch >/dev/null 2>&1 \
+    && "$PIRBABA" build --target windows main.prr app.exe >/dev/null 2>&1 \
+    && head -c 2 app.exe | grep -q MZ); then
+  pass=$((pass+1)); echo "ok registry consumer gui_win32@0.14.2 add/fetch/build PE"
+else fail=$((fail+1)); echo "FAIL registry consumer gui_win32"; fi
+if (cd "$TMP/consumer_mac" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui_cocoa@0.14.2 >/dev/null 2>&1 \
+    && PIRBABA_REGISTRY="$REG" "$PIRBABA" fetch >/dev/null 2>&1 \
+    && "$PIRBABA" build --target macos main.prr app >/dev/null 2>&1); then
+  pass=$((pass+1)); echo "ok registry consumer gui_cocoa@0.14.2 add/fetch/build Mach-O"
+else fail=$((fail+1)); echo "FAIL registry consumer gui_cocoa"; fi
+check "registry search lists gui packages" 0 sh -c "PIRBABA_REGISTRY='$REG' '$PIRBABA' search gui | grep -q gui_win32"
 echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

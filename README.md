@@ -5,6 +5,25 @@ GUI shortcut, not SDL FFI as the end state (FFI may be a probe, not the
 product). The trading bot's Pirbaba variant is the first real consumer;
 its dashboard (chart, positions, P&L, risk panel) is the acceptance app.
 
+## Install (published packages, 0.14.2)
+
+No public Pirbaba registry server exists yet; the published
+packages live in `registry/` in this repo. Clone and point
+the compiler at it (full detail + honest limits:
+`docs/PUBLISHING.md`):
+
+```sh
+git clone https://github.com/Pirbaba-lang/pirbaba-gui
+export PIRBABA_REGISTRY="$PWD/pirbaba-gui/registry"
+pirbaba add gui@0.14.2        # Linux: use gui;
+pirbaba add gui_win32@0.14.2  # Windows target: use gui_win32;
+pirbaba add gui_cocoa@0.14.2  # macOS target: use gui_cocoa;
+pirbaba fetch
+```
+
+Source packages, unsigned, MIT. Prebuilt `.prlib` blocked by
+compiler caps (exact repros in `docs/PUBLISHING.md`).
+
 ## Layers (core before breadth, each layer gated)
 
 1. Platform window: X11 first (socket protocol, no external lib), then
@@ -852,3 +871,36 @@ library consts too.
   blocker unchanged.
   Tests **88/88 local** (was 83; +fetch, +2 builds,
   +2 host-stub runs).
+
+## Depth13 slice (2026-12-21): package publish
+
+User gate: "Package publish chalao". Published with pirbaba
+0.12.0-dev (0.12.0 release running in parallel; compiler
+tree/binary untouched). No public registry server exists, so
+the honest publish path is the local-directory registry
+committed at `registry/` in this repo — consumer clones,
+sets `PIRBABA_REGISTRY`, `pirbaba add gui@0.14.2` (or
+`gui_win32`/`gui_cocoa`), `fetch`, build. Detail:
+`docs/PUBLISHING.md`; re-publish via `scripts/publish.sh`.
+
+- **Published**: `gui`, `gui_win32`, `gui_cocoa` 0.14.2 (0.14.1 code-identical, docs-only bump)
+  source packages, MIT, unsigned (no signing key yet).
+  0.14.0 published first, then `gui` 0.14.0 **yanked**:
+  `candles_draw` used move-out `vec_get_ref` on a `&Vec`,
+  rejected by the current compiler's stricter `&`/`&mut`
+  checking and silently zeroing candles before. Fixed with
+  a non-mutating read; lockstep bump to 0.14.1.
+- **Consumer proof** (outside the repo): fresh consumers
+  added/fetched all three from `registry/`; Linux hello
+  built and ran under Xvfb exit 42, Win32 consumer built
+  PE32+ exe, Cocoa consumer built Mach-O. Lock checksums
+  recorded. Measured limit: `add` against a tampered
+  registry copy succeeded — first-add checksum enforcement
+  is a compiler problem (see PUBLISHING.md).
+- **Prebuilt `.prlib` blocked** (compiler problems, exact
+  repros in PUBLISHING.md): `publish --prebuilt` segfaults
+  on library source > 256 KiB (gui is 583,531 bytes; also
+  538 fns > 512-entry table), and subset-only packages
+  abort because the native artifact is required first even
+  though `--target-lib windows|macos` builds standalone.
+  No fake artifacts shipped.

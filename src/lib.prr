@@ -1434,6 +1434,20 @@ fn text_input_ime(ti: &mut TextInput, ime: &mut Ime, ev: &GuiEvent) -> i64 {
 // ---------- candlestick chart ----------
 // Prices are i64 minor units (cents). Draws panel, gridlines,
 // wicks and bodies; up = close >= open.
+// Non-mutating candle read: vec_get_ref MOVES the element out
+// and zeroes the slot (CL25), so drawing must not use it.
+fn gui_candle_at(candles: &Vec<Candle>, i: i64, dst: &mut Candle) -> bool {
+  if i < 0 { return false; }
+  if i >= vec_len(candles) { return false; }
+  unsafe {
+    let data: i64 = vec_data_ptr(candles);
+    dst.o = load64(data, i * 4);
+    dst.h = load64(data, i * 4 + 1);
+    dst.l = load64(data, i * 4 + 2);
+    dst.c = load64(data, i * 4 + 3);
+  }
+  return true;
+}
 fn candles_draw(cv: &Canvas, area: &Rect, candles: &Vec<Candle>, th: &Theme) -> i64 {
   let n: i64 = vec_len(candles);
   let bg: i64 = canvas_rect(cv, area.x, area.y, area.w, area.h, th.panel);
@@ -1442,13 +1456,13 @@ fn candles_draw(cv: &Canvas, area: &Rect, candles: &Vec<Candle>, th: &Theme) -> 
   let mut lo: i64 = 0;
   let mut hi: i64 = 0;
   let mut c0: Candle = Candle { o: 0, h: 0, l: 0, c: 0 };
-  if vec_get_ref(candles, 0, &mut c0) == false { return 0; }
+  if gui_candle_at(candles, 0, &mut c0) == false { return 0; }
   lo = c0.l;
   hi = c0.h;
   let mut i: i64 = 0;
   while i < n {
     let mut c: Candle = Candle { o: 0, h: 0, l: 0, c: 0 };
-    if vec_get_ref(candles, i, &mut c) {
+    if gui_candle_at(candles, i, &mut c) {
       if c.l < lo { lo = c.l; }
       if c.h > hi { hi = c.h; }
     }
@@ -1471,7 +1485,7 @@ fn candles_draw(cv: &Canvas, area: &Rect, candles: &Vec<Candle>, th: &Theme) -> 
   let mut j: i64 = 0;
   while j < n {
     let mut c: Candle = Candle { o: 0, h: 0, l: 0, c: 0 };
-    if vec_get_ref(candles, j, &mut c) {
+    if gui_candle_at(candles, j, &mut c) {
       let cx: i64 = plot_x + j * slot + slot / 2;
       let y_hi: i64 = plot_y + (hi - c.h) * plot_h / (hi - lo);
       let y_lo: i64 = plot_y + (hi - c.l) * plot_h / (hi - lo);
@@ -11770,9 +11784,10 @@ fn gpu_batch_vertex_value(batch: &GpuBatch, vertex: i64, component: i64) -> i64 
   ধরো বদলানো i: সংখ্যা = ০;
   যতক্ষণ i < n {
     ধরো বদলানো c: মোমবাতি = মোমবাতি { o: ০, h: ০, l: ০, c: ০ };
-    যদি ভেক্টর_নাও_ধার(src, i, &বদলানো c) {
+    অনিরাপদ { ধরো তথ্য: সংখ্যা = ভেক্টর_তথ্য_ঠিকানা(src); c.o = gui_get(তথ্য, i * ৪); c.h = gui_get(তথ্য, i * ৪ + ১); c.l = gui_get(তথ্য, i * ৪ + ২); c.c = gui_get(তথ্য, i * ৪ + ৩); }
+    যদি সত্য {
       ধরো বদলানো ec: Candle = Candle { o: c.o, h: c.h, l: c.l, c: c.c };
-      ধরো p: সংখ্যা = vec_push_ref(dst, &ec);
+      ধরো p: সংখ্যা = vec_push_ref(dst, &mut ec);
     }
     i = i + ১;
   }
@@ -12069,9 +12084,10 @@ kaj gui_bl_copy_candles(src: &vektor<mombati>, dst: &bodlano Vec<Candle>) -> son
   dhoro bodlano i: songkhya = 0;
   jotokkhon i < n {
     dhoro bodlano c: mombati = mombati { o: 0, h: 0, l: 0, c: 0 };
-    jodi vektor_nao_dhar(src, i, &bodlano c) {
+    onirapod { dhoro tottho: songkhya = vektor_tottho_thikana(src); c.o = gui_get(tottho, i * 4); c.h = gui_get(tottho, i * 4 + 1); c.l = gui_get(tottho, i * 4 + 2); c.c = gui_get(tottho, i * 4 + 3); }
+    jodi sotto {
       dhoro bodlano ec: Candle = Candle { o: c.o, h: c.h, l: c.l, c: c.c };
-      dhoro p: songkhya = vec_push_ref(dst, &ec);
+      dhoro p: songkhya = vec_push_ref(dst, &mut ec);
     }
     i = i + 1;
   }

@@ -1,0 +1,124 @@
+# Publishing — where the packages live, how to consume them
+
+Depth13 (2026-12-21), user gate: "Package publish chalao".
+Published with pirbaba **0.12.0-dev** (the shared compiler
+binary at publish time; the 0.12.0 release was running in
+parallel in the creator chat).
+
+## Registry location (honest)
+
+There is **no public Pirbaba registry server yet** — no
+registry repo in the Pirbaba-lang org, no hosted endpoint.
+Inventing one here would be fake. The publish path the
+project actually has is the compiler's local-directory
+registry (`<registry>/<name>/<version>/`, sha256 tree
+checksums, sparse index, immutable versions), so the
+published packages live in **`registry/` in this repo**
+(<https://github.com/Pirbaba-lang/pirbaba-gui>). A consumer
+clones the repo and points the compiler at that directory.
+When a real hosted registry exists, the same directory tree
+is what gets uploaded/served (`GET /index/<name>`,
+`/packages/<name>/<version>/...` per pirbaba-lang
+`LANGUAGE.md`).
+
+## Published
+
+| package | version | form | licence |
+|---|---|---|---|
+| `gui` | 0.14.0 | source (`src/lib.prr`, README, docs) | MIT |
+| `gui_win32` | 0.14.0 | source (`src/lib.prr`, README) | MIT |
+| `gui_cocoa` | 0.14.0 | source (`src/lib.prr`, README) | MIT |
+
+Unsigned (no signing key configured for this project yet);
+integrity is the registry sha256 tree checksum recorded in
+the consumer's `pirbaba.lock`, verified on fetch — tampering
+with a registry file makes fetch reject (tested in
+`tests/run.sh`).
+
+## Consume
+
+```sh
+git clone https://github.com/Pirbaba-lang/pirbaba-gui
+export PIRBABA_REGISTRY="$PWD/pirbaba-gui/registry"
+# Linux:
+pirbaba add gui@0.14.0
+pirbaba fetch
+pirbaba build main.prr app        # use gui;
+# Windows target:
+pirbaba add gui_win32@0.14.0
+pirbaba fetch
+pirbaba build --target windows main.prr app.exe   # use gui_win32;
+# macOS target:
+pirbaba add gui_cocoa@0.14.0
+pirbaba fetch
+pirbaba build --target macos main.prr app         # use gui_cocoa;
+```
+
+One backend per program. `pirbaba search gui` / `pirbaba
+info gui` work against the same registry directory.
+
+## Prebuilt `.prlib` — blocked, exact repros (for pirbaba-lang)
+
+The user's main package target is publish-once reusable
+prebuilt binaries. gui 0.2.0 proved that path in 2026-12-20
+(native `.prlib`, broken-vendor-source consumer still built).
+At 0.14.0 it is blocked by three compiler problems, all
+reproduced 2026-12-21 with pirbaba 0.12.0-dev:
+
+1. **`publish --prebuilt` segfaults (exit 139) when the
+   library source exceeds 256 KiB.** gui `src/lib.prr` is
+   583,531 bytes. Minimal repro: a package whose
+   `src/lib.prr` is ~300 KB of `//` comment padding plus one
+   `pub fn` — `pirbaba publish --prebuilt --registry <dir>`
+   segfaults after copying the source tree; ~200 KB
+   publishes fine. Bisecting the real gui lib: prefix of
+   7,253 lines (262,110 bytes) errors cleanly, 7,254 lines
+   (262,156 bytes) segfaults — the 262,144-byte buffer in
+   `compiler/prebuilt.prr` (the `cli_read(path, buf,
+   262144)` scan) is the boundary. A clean diagnostic (or a
+   bigger/dynamic buffer) is needed; a segfault is never
+   acceptable. Note gui also has 538 top-level fns, above
+   the 512-entry prebuilt fn table (513 trivial fns →
+   clean "ineligible surface" error), so the table cap
+   needs raising too before gui can publish prebuilt.
+2. **Subset-only packages can never publish `--prebuilt`.**
+   `gui_win32`/`gui_cocoa` are subset code (externs, static
+   buffers); `publish --prebuilt` requires the native
+   (x86_64-linux) artifact to succeed first and aborts with
+   "source published but prebuilt build failed (ineligible
+   surface)" before trying the windows/macos targets —
+   even though `pirbaba build --target-lib windows
+   packages/gui_win32/src/lib.prr out` and `--target-lib
+   macos` for cocoa both build fine standalone. Publish
+   should publish the eligible non-native artifacts when
+   native is ineligible (or accept a target filter).
+3. `--target-lib` output named `.prlib` is a raw PE32+ DLL /
+   Mach-O dylib, not a `.prlib` container: `pirbaba inspect`
+   on it fails "`.prlib` verify failed, reason 1". Either
+   wrap it or document that target-lib artifacts are raw
+   toolchain libraries, not registry prebuilts. (Manually
+   placing the raw DLL under `registry/.../prebuilt/` would
+   be the wrong format, so we did not.)
+
+Until 1+2 are fixed, consumers compile the library source
+(fetch + build) — correct, checksum-verified, just not
+no-rebuild. Fix path on our side if the caps stay: split
+`src/lib.prr` into sibling modules under 256 KiB each and
+under 512 concrete fns total is impossible trilingually
+(46 fns/language platform-side is fine; Linux gui surface
+is the big one), so the compiler caps are the real fix.
+
+## Re-publish (next version)
+
+Bump `version` in `pirbaba.toml` +
+`packages/*/pirbaba.toml`, then:
+
+```sh
+PIRBABA=/path/to/pirbaba PIRBABA_HOME=/path/to/pirbaba-lang \
+  sh scripts/publish.sh
+```
+
+Versions are immutable — re-publishing 0.14.0 is rejected.
+The script stages clean trees (repo root would bundle
+examples/tests sources into `gui`) and source-publishes all
+three into `registry/`.

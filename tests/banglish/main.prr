@@ -17,9 +17,9 @@ kaj mul() -> songkhya {
   dhoro bodlano mom: vektor<mombati> = vektor_notun::<mombati>();
   dhoro vi: songkhya = vektor_shuru(&bodlano mom);
   dhoro bodlano m1: mombati = mombati { o: 100, h: 120, l: 90, c: 115 };
-  dhoro p1: songkhya = vektor_dhokao_dhar(&bodlano mom, &m1);
+  dhoro p1: songkhya = vektor_dhokao_dhar(&bodlano mom, &bodlano m1);
   dhoro bodlano m2: mombati = mombati { o: 115, h: 118, l: 95, c: 98 };
-  dhoro p2: songkhya = vektor_dhokao_dhar(&bodlano mom, &m2);
+  dhoro p2: songkhya = vektor_dhokao_dhar(&bodlano mom, &bodlano m2);
   dhoro elaka: ayotokhetro = ayotokhetro { x: 8, y: 90, w: 300, h: 100 };
   dhoro f: songkhya = mombati_anko(&k, &elaka, &mom, &th);
   jodi f != 2 { ferot 3; }

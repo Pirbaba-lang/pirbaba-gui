@@ -82,7 +82,7 @@ fn load_candles(candles: &mut Vec<Candle>) -> i64 {
     match ol { Some(v) => { candle.l = v; } None => { } }
     let oc: Option<i64> = sqlite_rows_int(&rows, j, 3);
     match oc { Some(v) => { candle.c = v; } None => { } }
-    let pushed: i64 = vec_push_ref(candles, &candle);
+    let pushed: i64 = vec_push_ref(candles, &mut candle);
     j = j + 1;
   }
   let closed: i64 = sqlite_close(&mut db);
