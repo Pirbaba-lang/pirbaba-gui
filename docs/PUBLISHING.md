@@ -4,6 +4,15 @@ Depth13 (2026-12-21), user gate: "Package publish chalao";
 Depth14 (2026-12-21), user gate: "Hosted registry chalao";
 Depth15 (2026-12-21), user gate: "Both" (signing key +
 real-machine verdict round).
+Depth16 (2026-12-21), user gate: "eitakei aro improve ar
+upgrade koro" — registry web UI (package cards +
+`p/<name>.html`, client-side search), trilingual search
+aliases (`janala`, `জানালা`, `ui`, ...), `build_static
+--check` integrity validation (pure-Pirbaba SHA-256 tree
+checksum recompute, signature form/pubkey vs `keys/`, no
+`.py`, byte-consistency), registry CI on push, and
+one-command `scripts/publish.prr` (dry-run/push) in the
+registry repo. All registry tooling is Pirbaba; no Python.
 Published with pirbaba **0.12.0-dev** (the shared compiler
 binary at publish time; the 0.12.0 release was running in
 parallel in the creator chat).
