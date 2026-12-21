@@ -131,7 +131,7 @@ caret), `runtime_focused` / `runtime_timer_count` getters.
 | Backend | Focus source | Timer source | Proof |
 |---|---|---|---|
 | Headless | none (never focused) | poll sleep to deadline | `focus_timer --check`: 50 ms repeat ≥3 fires, cancel stops, one-shot once, `now_ms` monotonic |
-| X11 | `FocusChangeMask` FocusIn/FocusOut, detail Ancestor/Nonlinear only (Virtual/Inferior/Pointer/PointerRoot/None ignored as internal/non-window), deduped; initial state from `GetInputFocus`, pre-reply packets queued not lost | poll timeout = min(caller, deadline) | Xvfb + second raw-protocol connection `SetInputFocus` to window then away (`tests/x11_focus.py`): in → out, ≥3 timers |
+| X11 | `FocusChangeMask` FocusIn/FocusOut, detail Ancestor/Nonlinear only (Virtual/Inferior/Pointer/PointerRoot/None ignored as internal/non-window), deduped; initial state from `GetInputFocus`, pre-reply packets queued not lost | poll timeout = min(caller, deadline) | Xvfb + second raw-protocol connection `SetInputFocus` to window then away (`tests/x11_focus.prr`): in → out, ≥3 timers |
 | Wayland | `wl_keyboard` enter/leave on our surface (authoritative, serial tracked); `xdg_toplevel` activated state corroborates and can drive focus if no keyboard enter arrives; pointer enter/leave is **not** focus | poll timeout = min(caller, deadline) | fake compositor activated configure + keyboard leave/enter: in → out → in, one event per transition |
 | Windows | `WM_SETFOCUS`/`WM_KILLFOCUS` | `SetTimer`/`WM_TIMER` via `window_timer_set` | host-stub scripted sequence |
 | macOS | become/resign key via delegate IMP | poll-deadline timer via `window_timer_set` | host-stub, stub calls real IMPs |
@@ -144,7 +144,7 @@ the app's poll cadence.
 
 ## Depth8 proof: host-stub execution
 
-`tests/platform_verify.py` maps the PE32+/Mach-O image into
+`tests/platform_verify_pe.prr + tests/platform_verify_macho.prr` maps the PE32+/Mach-O image into
 the Linux test process, stubs every import with a recording
 implementation, injects scripted input, and asserts the call
 sequence and arguments. The generated x86-64 code executes

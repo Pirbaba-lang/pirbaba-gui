@@ -16,6 +16,17 @@ GUI_ROOT="$PWD"
 PIRBABA="${PIRBABA:-pirbaba}"
 export PIRBABA_HOME="${PIRBABA_HOME:-$HOME/workspace/pirba}"
 REG_REPO="${PIRBABA_REGISTRY_REPO:-$HOME/workspace/pirbaba-registry}"
+# Signing (depth15): Ed25519 seed file outside any repo, never
+# printed. Default ~/workspace/.pirbaba/gui-signing.key (chmod 600).
+# Public key: e331d60d5b798deeb11de1b02d59dabb764071918b9af15bc8330dffea8ab709
+SIGN_SEED_FILE="${PIRBABA_SIGNING_SEED_FILE:-$HOME/workspace/.pirbaba/gui-signing.key}"
+if [ -f "$SIGN_SEED_FILE" ]; then
+  PIRBABA_ED25519_SEED=$(cat "$SIGN_SEED_FILE")
+  export PIRBABA_ED25519_SEED
+  echo "signing with seed file $SIGN_SEED_FILE (seed not printed)"
+else
+  echo "WARNING: no signing seed file at $SIGN_SEED_FILE — publishing UNSIGNED"
+fi
 if [ ! -d "$REG_REPO/.git" ]; then
   git clone https://github.com/Pirbaba-lang/pirbaba-registry "$REG_REPO"
 fi
@@ -40,14 +51,17 @@ done
 
 # Regenerate the static HTTP tree (index/packages/owners/search)
 # in the registry repo; GitHub Pages serves it verbatim.
-python3 "$REG_REPO/scripts/build_static.py"
+# Registry tooling is Pirbaba (scripts/build_static.prr there;
+# byte-identical output to the deleted Python version, depth15).
+"$PIRBABA" build "$REG_REPO/scripts/build_static.prr" "$TMP/build_static"
+"$TMP/build_static" "$REG_REPO"
 
 # Prebuilt .prlib is NOT published yet: `publish --prebuilt`
 # segfaults on gui (source > 256 KiB) and aborts on the
 # subset-only backends (native target required first).
 # Exact repros: docs/PUBLISHING.md. Re-run with --prebuilt
 # once pirbaba-lang fixes those, on a fresh version.
-echo "published source packages into $REG_REPO + ./registry mirror (unsigned, no prebuilt yet)"
+echo "published source packages into $REG_REPO + ./registry mirror (signed if seed file present, no prebuilt yet)"
 if [ "${PUSH:-0}" = 1 ]; then
   (cd "$REG_REPO" && git add -A && git commit -m "publish gui/gui_win32/gui_cocoa" && git push)
   echo "pushed; GitHub Pages redeploys https://pirbaba-lang.github.io/pirbaba-registry"

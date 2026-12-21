@@ -1,7 +1,9 @@
 # Publishing — where the packages live, how to consume them
 
 Depth13 (2026-12-21), user gate: "Package publish chalao";
-Depth14 (2026-12-21), user gate: "Hosted registry chalao".
+Depth14 (2026-12-21), user gate: "Hosted registry chalao";
+Depth15 (2026-12-21), user gate: "Both" (signing key +
+real-machine verdict round).
 Published with pirbaba **0.12.0-dev** (the shared compiler
 binary at publish time; the 0.12.0 release was running in
 parallel in the creator chat).
@@ -20,7 +22,7 @@ read-only registry. The registry repo root doubles as a
 local-directory registry (`<name>/<version>/` trees +
 `.pirbaba-index/`, source of truth); `index/`, `packages/`,
 `owners/`, `search/` are generated from it by
-`scripts/build_static.py` in that repo. The version file
+`scripts/build_static.prr` in that repo. The version file
 list is stored as `packages/<name>/<version>/files.html`
 and served at `GET .../files` via GitHub Pages pretty-URL
 serving (verified live: 200, no redirect), because a
@@ -54,9 +56,9 @@ or the user's PC is the verdict.
 
 | package | version | form | licence |
 |---|---|---|---|
-| `gui` | 0.14.2 | source (`src/lib.prr`, README, docs) | MIT |
-| `gui_win32` | 0.14.2 | source (`src/lib.prr`, README) | MIT |
-| `gui_cocoa` | 0.14.2 | source (`src/lib.prr`, README) | MIT |
+| `gui` | 0.14.3 | source (`src/lib.prr`, README, docs), Ed25519-signed | MIT |
+| `gui_win32` | 0.14.3 | source (`src/lib.prr`, README), Ed25519-signed | MIT |
+| `gui_cocoa` | 0.14.3 | source (`src/lib.prr`, README), Ed25519-signed | MIT |
 
 0.14.0 was published first, then **yanked for `gui`** the
 same day: its `candles_draw` used `vec_get_ref` (move-out
@@ -70,15 +72,55 @@ excluded from new resolution; existing locks still fetch.
 corrected integrity note inside the package snapshot);
 0.14.1 code is identical and remains fetchable.
 
-Unsigned (no signing key configured for this project yet).
+0.14.3 is a signing-only lockstep bump (code identical to
+0.14.2; versions are immutable, so signing existing 0.14.2
+in place was not done). **Ed25519-signed** with the project
+key. Public key:
+
+```
+e331d60d5b798deeb11de1b02d59dabb764071918b9af15bc8330dffea8ab709
+```
+
+Published in the registry repo at `keys/gui-signing.pub`
+(served at
+https://pirbaba-lang.github.io/pirbaba-registry/keys/gui-signing.pub)
+and in this repo's README. The private seed lives outside
+every repo (`~/workspace/.pirbaba/gui-signing.key`, chmod
+600 on the maintainer VM) and is never printed or
+committed — **backup of that file is owed by the owner**;
+losing it means a new key and a pubkey rotation notice.
+`scripts/publish.sh` signs automatically when the seed file
+is present. Signature form in registry metadata:
+`ed25519:<pubkey-hex>:<sig-hex>` over
+name/version/tree-checksum (`.pirbaba-signature` locally,
+`signature=` in HTTP meta, recorded in the lock).
+
+Consumer verification:
+
+```sh
+export PIRBABA_ED25519_PUBKEY=e331d60d5b798deeb11de1b02d59dabb764071918b9af15bc8330dffea8ab709
+pirbaba add gui@0.14.3   # wrong pubkey / tampered tree rejects
+```
+
 Integrity: sha256 tree checksum in the registry stamp and
 the consumer's `pirbaba.lock`. Measured 2026-12-21: `add`
 against a registry copy with a tampered `src/lib.prr`
-**succeeded** — checksum verification on first add is not
-enforced by pirbaba 0.12.0-dev (compiler problem for
-pirbaba-lang; lock-pinned re-fetch behaviour still to
-measure). Treat the registry as trusted input like a git
-clone until signing + first-add enforcement land.
+**succeeded** unsigned — checksum verification on first add
+is not enforced by pirbaba 0.12.0-dev (compiler problem for
+pirbaba-lang). Signed + trusted-pubkey is the enforced
+path. Depth15 consumer proof (2026-12-21, local registry):
+correct pubkey `add gui@0.14.3` prints "signature verified
+gui 0.14.3", fetch+build+hello Xvfb exit 42; wrong pubkey
+(all-zero) rejects "signature verification failed for gui
+(tampered or wrong key)" exit 1; tampered registry copy
+(appended `src/lib.prr`) rejects with the same error both
+with and without a pinned pubkey (embedded pubkey is
+verified). Older versions (<=0.14.2) remain unsigned.
+Registry tooling is Pirbaba from depth15:
+`scripts/build_static.prr` in the registry repo replaced
+`build_static.py` (deleted) with byte-identical static
+tree output (diff -r clean on index/packages/owners/
+search + identical stdout).
 
 ## Consume
 
@@ -87,15 +129,15 @@ export PIRBABA_REGISTRY=https://pirbaba-lang.github.io/pirbaba-registry
 pirbaba search gui
 pirbaba info gui
 # Linux:
-pirbaba add gui@0.14.2
+pirbaba add gui@0.14.3
 pirbaba fetch
 pirbaba build main.prr app        # use gui;
 # Windows target:
-pirbaba add gui_win32@0.14.2
+pirbaba add gui_win32@0.14.3
 pirbaba fetch
 pirbaba build --target windows main.prr app.exe   # use gui_win32;
 # macOS target:
-pirbaba add gui_cocoa@0.14.2
+pirbaba add gui_cocoa@0.14.3
 pirbaba fetch
 pirbaba build --target macos main.prr app         # use gui_cocoa;
 ```

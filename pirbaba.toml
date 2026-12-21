@@ -1,6 +1,6 @@
 [package]
 name = "gui"
-version = "0.14.2"
+version = "0.14.3"
 entry = "src/lib.prr"
 description = "Pirbaba GUI library: native X11/Wayland window, renderer, widgets, Bangla shaping; trilingual API"
 license = "MIT"

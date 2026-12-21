@@ -5,7 +5,7 @@ GUI shortcut, not SDL FFI as the end state (FFI may be a probe, not the
 product). The trading bot's Pirbaba variant is the first real consumer;
 its dashboard (chart, positions, P&L, risk panel) is the acceptance app.
 
-## Install (published packages, 0.14.2)
+## Install (published packages, 0.14.3)
 
 Hosted registry: **https://pirbaba-lang.github.io/pirbaba-registry**
 (repo: [Pirbaba-lang/pirbaba-registry](https://github.com/Pirbaba-lang/pirbaba-registry)).
@@ -14,17 +14,28 @@ Full detail + honest limits: `docs/PUBLISHING.md`.
 ```sh
 export PIRBABA_REGISTRY=https://pirbaba-lang.github.io/pirbaba-registry
 pirbaba search gui
-pirbaba add gui@0.14.2        # Linux: use gui;
-pirbaba add gui_win32@0.14.2  # Windows target: use gui_win32;
-pirbaba add gui_cocoa@0.14.2  # macOS target: use gui_cocoa;
+pirbaba add gui@0.14.3        # Linux: use gui;
+pirbaba add gui_win32@0.14.3  # Windows target: use gui_win32;
+pirbaba add gui_cocoa@0.14.3  # macOS target: use gui_cocoa;
 pirbaba fetch
 ```
 
 Offline: clone pirbaba-registry (or use `registry/` in this
 repo) and point `PIRBABA_REGISTRY` at that directory.
 
-Source packages, unsigned, MIT. Prebuilt `.prlib` blocked by
-compiler caps (exact repros in `docs/PUBLISHING.md`).
+Source packages, MIT, **Ed25519-signed from 0.14.3** (depth15).
+Project public key (verify with
+`PIRBABA_ED25519_PUBKEY=<hex> pirbaba add gui@0.14.3`):
+
+```
+e331d60d5b798deeb11de1b02d59dabb764071918b9af15bc8330dffea8ab709
+```
+
+Also published at
+https://pirbaba-lang.github.io/pirbaba-registry/keys/gui-signing.pub
+Prebuilt `.prlib` blocked by compiler caps (exact repros in
+`docs/PUBLISHING.md`). Real-machine verdict checklist:
+`docs/VERDICT.md`.
 
 ## Layers (core before breadth, each layer gated)
 
@@ -605,7 +616,7 @@ parity programs (now `examples/platform_parity/`).
   polling, close via `isVisible` (no delegate subclass;
   cannot veto), `NSPasteboard` clipboard.
 - **Proof**: host-stub execution in
-  `tests/platform_verify.py` — PE imports exactly
+  `tests/platform_verify_pe.prr + tests/platform_verify_macho.prr` — PE imports exactly
   kernel32/user32/gdi32, recording Win32 stub dispatches
   synchronous `WM_CREATE`/`WM_PAINT`/`WM_DESTROY` through
   the real wndproc thunk, injected move/down/up/key/char/
@@ -700,7 +711,7 @@ out, timer `key` = 1).
   ≥3 fires + cancel + one-shot + monotonic `now_ms`; fake
   Wayland compositor activated + keyboard leave/enter gives
   focus in → out → in; Xvfb second raw-protocol connection
-  (`tests/x11_focus.py`, no xdotool) `SetInputFocus` to the
+  (`tests/x11_focus.prr`, no xdotool) `SetInputFocus` to the
   window then away gives FocusIn → FocusOut plus ≥3 timer
   events. Platform host-stub tests re-verified green with
   compiler `3af1a211` (`call_ptr` fix, 512-fn cap, subset
@@ -918,7 +929,7 @@ static tree on GitHub Pages:
 (repo `Pirbaba-lang/pirbaba-registry`, MIT). gui/gui_win32/
 gui_cocoa 0.14.0-0.14.2 migrated byte-identical (checksums
 unchanged, `gui` 0.14.0 still yanked); publish = git commit
-to the registry repo + `scripts/build_static.py` there, no
+to the registry repo + `scripts/build_static.prr` there, no
 anonymous publish API. Detail: `docs/PUBLISHING.md`.
 
 - **Proof**: live Pages endpoints 200 (index/meta/files/

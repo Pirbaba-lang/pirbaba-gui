@@ -1,3 +1,4 @@
 0.14.0 1 sha256:5a61e79cbd5d948c4cf3bab035b5ddae12504eaddc85b5b81bda1089a54f4ea7 - Pirbaba GUI library: native X11/Wayland window, renderer, widgets, Bangla shaping; trilingual API
 0.14.1 0 sha256:e9e1a72bf6231985e841c6eefb7218de2b262bbad19834109d3e760ac1363bed - Pirbaba GUI library: native X11/Wayland window, renderer, widgets, Bangla shaping; trilingual API
 0.14.2 0 sha256:8cf05ca0a675c412a7595bc88131f7f95a5de296980e9366dfdb4d5e139e790b - Pirbaba GUI library: native X11/Wayland window, renderer, widgets, Bangla shaping; trilingual API
+0.14.3 0 sha256:f9dec06d8db7e4db98bd07a0a4702af99c133caca88283d5be7dabce941104d3 ed25519:e331d60d5b798deeb11de1b02d59dabb764071918b9af15bc8330dffea8ab709:6401e5ed57c980d0a1f56465459f62f86fc9d8a022f3f7243051a86e070d422d1de80c3776ce9319bf2c986fde89009965e540eb5f50f564ccabe3c8b18c7904 Pirbaba GUI library: native X11/Wayland window, renderer, widgets, Bangla shaping; trilingual API

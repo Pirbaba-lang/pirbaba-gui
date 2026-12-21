@@ -1,0 +1,7 @@
+# Pirbaba (.prr) is not in GitHub Linguist yet; this is
+# future-proofing so .prr counts as Pirbaba once it lands
+# (harmless until then). Test/publish shell scripts are
+# tooling, not the product language.
+*.prr linguist-language=Pirbaba
+tests/*.sh linguist-detectable=false
+scripts/*.sh linguist-detectable=false

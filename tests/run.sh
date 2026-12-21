@@ -149,12 +149,13 @@ if command -v Xvfb >/dev/null 2>&1; then
   if [ "$clip_srv" = 42 ]; then pass=$((pass+1)); echo "ok X11 clipboard server exit 42"
   else fail=$((fail+1)); echo "FAIL X11 clipboard server exit=$clip_srv want=42"; cat "$TMP/clip_serve.log"; fi
   # depth9 X11 focus: second raw-protocol connection
-  # SetInputFocus to our window then away (tests/x11_focus.py);
+  # SetInputFocus to our window then away (tests/x11_focus.prr);
   # client must see FocusIn -> FocusOut plus >=3 timer events
+  "$PIRBABA" build tests/x11_focus.prr "$TMP/x11_focus" >/dev/null 2>&1
   env DISPLAY=:97 timeout 15 examples/focus_timer/focus_timer --x11 >"$TMP/ft_x11.log" 2>&1 &
   FT_PID=$!
   i=0; while ! grep -q "x11 ready" "$TMP/ft_x11.log" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
-  check "x11 focus helper SetInputFocus (second connection)" 0 env DISPLAY=:97 timeout 15 python3 tests/x11_focus.py
+  check "x11 focus helper SetInputFocus (second connection)" 0 env DISPLAY=:97 timeout 15 "$TMP/x11_focus"
   ft_rc=0; wait $FT_PID 2>/dev/null || ft_rc=$?
   if [ "$ft_rc" = 42 ]; then pass=$((pass+1)); echo "ok X11 depth9 focus in/out + timer (Xvfb)"
   else fail=$((fail+1)); echo "FAIL X11 depth9 focus rc=$ft_rc want=42"; cat "$TMP/ft_x11.log"; fi
@@ -175,7 +176,10 @@ fi
 # mod/use path dependencies -- no cat splice anywhere.
 # Fetch vendors the package, build PE/Mach-O, host-stub
 # execute with recording Win32/Cocoa stubs + injected input
-# (tests/platform_verify.py). NOT real Windows/macOS runs.
+# (tests/platform_verify_pe.prr + platform_verify_macho.prr,
+# Pirbaba host-stub verifiers). NOT real Windows/macOS runs.
+"$PIRBABA" build tests/platform_verify_pe.prr "$TMP/platform_verify_pe" >/dev/null 2>&1
+"$PIRBABA" build tests/platform_verify_macho.prr "$TMP/platform_verify_macho" >/dev/null 2>&1
 fetch_pkg() { # dir
   (cd "$1" && rm -rf vendor pirbaba.lock && "$PIRBABA" fetch >/dev/null)
 }
@@ -186,29 +190,30 @@ done
 if "$PIRBABA" build --target windows examples/win32_hello/main.prr "$TMP/win32_hello.exe" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build win32_hello (PE, gui_win32 module)"
 else fail=$((fail+1)); echo "FAIL build win32_hello"; cat "$TMP/out"; fi
-check "win32 backend host-stub (letterbox/ime/timer/focus)" 0 python3 tests/platform_verify.py pe "$TMP/win32_hello.exe" 42
-check "win32 dynamic-DPI fallback host-stub (pre-1607)" 0 env PIRBABA_STUB_NO_DPI_PROC=1 python3 tests/platform_verify.py pe "$TMP/win32_hello.exe" 42
+check "win32 backend host-stub (letterbox/ime/timer/focus)" 0 "$TMP/platform_verify_pe" "$TMP/win32_hello.exe" 42
+check "win32 dynamic-DPI fallback host-stub (pre-1607)" 0 env PIRBABA_STUB_NO_DPI_PROC=1 "$TMP/platform_verify_pe" "$TMP/win32_hello.exe" 42
 if "$PIRBABA" build --target windows examples/platform_parity/win32.prr "$TMP/win32_parity.exe" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build win32 parity (Bangla/Banglish named API)"
 else fail=$((fail+1)); echo "FAIL build win32 parity"; cat "$TMP/out"; fi
-check "win32 parity + event translation host-stub" 0 python3 tests/platform_verify.py pe "$TMP/win32_parity.exe" 42
+check "win32 parity + event translation host-stub" 0 "$TMP/platform_verify_pe" "$TMP/win32_parity.exe" 42
 if "$PIRBABA" build --target macos examples/cocoa_hello/main.prr "$TMP/cocoa_hello.macho" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build cocoa_hello (Mach-O, gui_cocoa module)"
 else fail=$((fail+1)); echo "FAIL build cocoa_hello"; cat "$TMP/out"; fi
-check "cocoa backend host-stub (delegate/ime/timer/focus)" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_hello.macho" 42
+check "cocoa backend host-stub (delegate/ime/timer/focus)" 0 "$TMP/platform_verify_macho" "$TMP/cocoa_hello.macho" 42
 if "$PIRBABA" build --target macos examples/platform_parity/cocoa.prr "$TMP/cocoa_parity.macho" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build cocoa parity (Bangla/Banglish named API)"
 else fail=$((fail+1)); echo "FAIL build cocoa parity"; cat "$TMP/out"; fi
-check "cocoa parity + event translation host-stub" 0 python3 tests/platform_verify.py macho "$TMP/cocoa_parity.macho" 42
+check "cocoa parity + event translation host-stub" 0 "$TMP/platform_verify_macho" "$TMP/cocoa_parity.macho" 42
 if "$PIRBABA" build --target windows examples/platform_menu_dnd/win32.prr "$TMP/menu_dnd.exe" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build win32 menu+dnd (PE, OLE drop target)"
 else fail=$((fail+1)); echo "FAIL build win32 menu+dnd"; cat "$TMP/out"; fi
-check "win32 menu+dnd host-stub (menu labels/WM_COMMAND/OLE enter-drop/DoDragDrop payload)" 0 env PIRBABA_STUB_MENU_DND=1 python3 tests/platform_verify.py pe "$TMP/menu_dnd.exe" 42
+check "win32 menu+dnd host-stub (menu labels/WM_COMMAND/OLE enter-drop/DoDragDrop payload)" 0 env PIRBABA_STUB_MENU_DND=1 "$TMP/platform_verify_pe" "$TMP/menu_dnd.exe" 42
 if "$PIRBABA" build --target macos examples/platform_menu_dnd/cocoa.prr "$TMP/menu_dnd.macho" >"$TMP/out" 2>&1; then
   pass=$((pass+1)); echo "ok build cocoa menu+dnd (Mach-O, NSMenu/dragging)"
 else fail=$((fail+1)); echo "FAIL build cocoa menu+dnd"; cat "$TMP/out"; fi
-check "cocoa menu+dnd host-stub (NSMenu titles/action IMP/dragging IMPs/session)" 0 env PIRBABA_STUB_MENU_DND=1 python3 tests/platform_verify.py macho "$TMP/menu_dnd.macho" 42
-check "platform fn budget headroom (win32 179, cocoa 161, of 512)" 0 python3 -c "import re,sys; [sys.exit(1) for f in ('packages/gui_win32/src/lib.prr','packages/gui_cocoa/src/lib.prr') if len(re.findall(r'^(?:fn|কাজ|kaj) ',open(f).read(),re.M))>512]"
+check "cocoa menu+dnd host-stub (NSMenu titles/action IMP/dragging IMPs/session)" 0 env PIRBABA_STUB_MENU_DND=1 "$TMP/platform_verify_macho" "$TMP/menu_dnd.macho" 42
+fn_budget() { for f in packages/gui_win32/src/lib.prr packages/gui_cocoa/src/lib.prr; do n=$(grep -c -E '^(fn|কাজ|kaj) ' "$f"); echo "$f fns=$n"; [ "$n" -le 512 ] || return 1; done; }
+check "platform fn budget headroom (of 512)" 0 fn_budget
 check "no splice cat in run.sh/docs/examples" 1 grep -rn "cat src/platfor[m]" tests/run.sh docs/BACKENDS.md README.md examples/win32_hello examples/cocoa_hello examples/platform_parity packages
 check "event kinds 11-17 trilingual consts" 0 grep -q "GUI_EV_MENU: i64 = 17" src/lib.prr
 # Depth13: published packages in ./registry, fresh consumers in $TMP.
@@ -221,25 +226,43 @@ cp examples/cocoa_hello/main.prr "$TMP/consumer_mac/"
 for d in linux win mac; do
   printf '[package]\nname = "consumer_%s"\nversion = "0.1.0"\nentry = "main.prr"\n' "$d" > "$TMP/consumer_$d/pirbaba.toml"
 done
-if (cd "$TMP/consumer_linux" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui@0.14.2 >/dev/null 2>&1 \
+if (cd "$TMP/consumer_linux" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui@0.14.3 >/dev/null 2>&1 \
     && PIRBABA_REGISTRY="$REG" "$PIRBABA" fetch >/dev/null 2>&1 \
-    && grep -q 'version = "0.14.2"' pirbaba.lock \
+    && grep -q 'version = "0.14.3"' pirbaba.lock \
     && "$PIRBABA" build main.prr hello >/dev/null 2>&1); then
-  pass=$((pass+1)); echo "ok registry consumer gui@0.14.2 add/fetch/lock/build"
+  pass=$((pass+1)); echo "ok registry consumer gui@0.14.3 add/fetch/lock/build"
 else fail=$((fail+1)); echo "FAIL registry consumer gui"; fi
 check "registry consumer hello run (xvfb)" 42 xvfb-run -a "$TMP/consumer_linux/hello" --frames 20
-if (cd "$TMP/consumer_win" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui_win32@0.14.2 >/dev/null 2>&1 \
+if (cd "$TMP/consumer_win" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui_win32@0.14.3 >/dev/null 2>&1 \
     && PIRBABA_REGISTRY="$REG" "$PIRBABA" fetch >/dev/null 2>&1 \
     && "$PIRBABA" build --target windows main.prr app.exe >/dev/null 2>&1 \
     && head -c 2 app.exe | grep -q MZ); then
-  pass=$((pass+1)); echo "ok registry consumer gui_win32@0.14.2 add/fetch/build PE"
+  pass=$((pass+1)); echo "ok registry consumer gui_win32@0.14.3 add/fetch/build PE"
 else fail=$((fail+1)); echo "FAIL registry consumer gui_win32"; fi
-if (cd "$TMP/consumer_mac" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui_cocoa@0.14.2 >/dev/null 2>&1 \
+if (cd "$TMP/consumer_mac" && PIRBABA_REGISTRY="$REG" "$PIRBABA" add gui_cocoa@0.14.3 >/dev/null 2>&1 \
     && PIRBABA_REGISTRY="$REG" "$PIRBABA" fetch >/dev/null 2>&1 \
     && "$PIRBABA" build --target macos main.prr app >/dev/null 2>&1); then
-  pass=$((pass+1)); echo "ok registry consumer gui_cocoa@0.14.2 add/fetch/build Mach-O"
+  pass=$((pass+1)); echo "ok registry consumer gui_cocoa@0.14.3 add/fetch/build Mach-O"
 else fail=$((fail+1)); echo "FAIL registry consumer gui_cocoa"; fi
 check "registry search lists gui packages" 0 sh -c "PIRBABA_REGISTRY='$REG' '$PIRBABA' search gui | grep -q gui_win32"
+# Depth15: signed packages (Ed25519). Project pubkey is public;
+# private seed lives outside the repo (docs/PUBLISHING.md).
+GUI_PUBKEY="e331d60d5b798deeb11de1b02d59dabb764071918b9af15bc8330dffea8ab709"
+mkdir -p "$TMP/consumer_signed" "$TMP/consumer_wrongkey"
+cp examples/hello/main.prr "$TMP/consumer_signed/"
+cp examples/hello/main.prr "$TMP/consumer_wrongkey/"
+for d in signed wrongkey; do
+  printf '[package]\nname = "consumer_%s"\nversion = "0.1.0"\nentry = "main.prr"\n' "$d" > "$TMP/consumer_$d/pirbaba.toml"
+done
+if (cd "$TMP/consumer_signed" && PIRBABA_REGISTRY="$REG" PIRBABA_ED25519_PUBKEY="$GUI_PUBKEY" "$PIRBABA" add gui@0.14.3 >/dev/null 2>&1 \
+    && PIRBABA_REGISTRY="$REG" PIRBABA_ED25519_PUBKEY="$GUI_PUBKEY" "$PIRBABA" fetch >/dev/null 2>&1 \
+    && "$PIRBABA" build main.prr hello >/dev/null 2>&1); then
+  pass=$((pass+1)); echo "ok signed consumer verify-pubkey correct add/fetch/build"
+else fail=$((fail+1)); echo "FAIL signed consumer correct pubkey"; fi
+check "signed consumer hello run (xvfb)" 42 xvfb-run -a "$TMP/consumer_signed/hello" --frames 20
+if (cd "$TMP/consumer_wrongkey" && PIRBABA_REGISTRY="$REG" PIRBABA_ED25519_PUBKEY="0000000000000000000000000000000000000000000000000000000000000000" "$PIRBABA" add gui@0.14.3 >"$TMP/wrongkey.out" 2>&1); then
+  fail=$((fail+1)); echo "FAIL wrong pubkey accepted"
+else pass=$((pass+1)); echo "ok wrong pubkey rejected: $(head -n 1 "$TMP/wrongkey.out")"; fi
 # Depth14: hosted registry (Pirbaba-lang/pirbaba-registry on GitHub
 # Pages). Network-gated so the suite stays offline-deterministic:
 # PIRBABA_HOSTED_CHECK=1 sh tests/run.sh  (needs open egress; the
@@ -249,11 +272,11 @@ if [ "${PIRBABA_HOSTED_CHECK:-0}" = 1 ]; then
   mkdir -p "$TMP/consumer_hosted"
   cp examples/hello/main.prr "$TMP/consumer_hosted/"
   printf '[package]\nname = "consumer_hosted"\nversion = "0.1.0"\nentry = "main.prr"\n' > "$TMP/consumer_hosted/pirbaba.toml"
-  if (cd "$TMP/consumer_hosted" && PIRBABA_REGISTRY="$HOSTED" "$PIRBABA" add gui@0.14.2 >/dev/null 2>&1 \
+  if (cd "$TMP/consumer_hosted" && PIRBABA_REGISTRY="$HOSTED" "$PIRBABA" add gui@0.14.3 >/dev/null 2>&1 \
       && PIRBABA_REGISTRY="$HOSTED" "$PIRBABA" fetch >/dev/null 2>&1 \
-      && grep -q 'version = "0.14.2"' pirbaba.lock \
+      && grep -q 'version = "0.14.3"' pirbaba.lock \
       && "$PIRBABA" build main.prr hello >/dev/null 2>&1); then
-    pass=$((pass+1)); echo "ok hosted registry consumer gui@0.14.2 add/fetch/lock/build"
+    pass=$((pass+1)); echo "ok hosted registry consumer gui@0.14.3 add/fetch/lock/build"
   else fail=$((fail+1)); echo "FAIL hosted registry consumer gui"; fi
   check "hosted registry consumer hello run (xvfb)" 42 xvfb-run -a "$TMP/consumer_hosted/hello" --frames 20
   check "hosted registry search lists gui packages" 0 sh -c "PIRBABA_REGISTRY='$HOSTED' '$PIRBABA' search gui | grep -q gui_win32"

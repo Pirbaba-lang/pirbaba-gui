@@ -1,0 +1,2323 @@
+// Host-stub verification for the Win32 platform backend (PE half
+// of the former tests/platform_verify.py, rewritten in Pirbaba).
+//
+// Honest scope: this does NOT run anything on Windows. It maps
+// the PE32+ image into this Linux process, stubs every import
+// with a recording Pirbaba implementation of the Win32 call
+// (message queue, wndproc dispatch through the real callback
+// thunk, clipboard, DIB present, OLE drag/drop), injects
+// scripted input, and asserts the recorded call sequence +
+// arguments. The generated x86-64 code bytes execute for real;
+// the Windows loader/user32 are absent. Real-Windows runs
+// remain unverified.
+//
+// PE import stubs are asm trampolines converting Win64 calls
+// (rcx,rdx,r8,r9,stack) to a SysV Pirbaba callback
+// (id, a1..a11) plus a12 via a stub-page slot (Pirbaba caps
+// fns at 12 argument words, so id+a1..a12 does not compile;
+// the trampoline stores a12 to the slot and dispatch reads it
+// before any nested call can overwrite it). DispatchMessageW
+// calls the registered wndproc back through a SysV->Win64 asm
+// helper, so WM_* handling, TranslateMessage WM_CHAR
+// generation and the synchronous WM_CREATE/WM_PAINT/WM_DESTROY
+// paths all execute.
+//
+// Usage: platform_verify_pe <file.exe> <expected-exit>
+// Env: PIRBABA_STUB_MENU_DND, PIRBABA_STUB_NO_DPI_PROC,
+//      PIRBABA_STUB_DEBUG (non-empty = on, as in the Python).
+// Exit 0 on pass, nonzero with a FAIL message otherwise.
+use std;
+
+// All stub state lives in one heap block; G is its address.
+// (The dispatch callback is entered from asm with no closure,
+// so state must be reachable from a static.)
+static mut G: i64 = 0;
+
+// Scalar word indices into the state block.
+const S_WNDPROC: i64 = 0;
+const S_NEXT_GLOBAL: i64 = 1;
+const S_EMPTY_PEEKS: i64 = 2;
+const S_PRESENT: i64 = 3;
+const S_PRES_W: i64 = 4;
+const S_PRES_H: i64 = 5;
+const S_PRES_DX: i64 = 6;
+const S_PRES_DY: i64 = 7;
+const S_PRES_PW: i64 = 8;
+const S_PRES_PO: i64 = 9;
+const S_PRES_PB: i64 = 10;
+const S_DIB_PTR: i64 = 11;
+const S_DIB_W: i64 = 12;
+const S_DIB_H: i64 = 13;
+const S_CURSOR_ID: i64 = 14;
+const S_DPI_PROC: i64 = 15;
+const S_MENU_DND: i64 = 16;
+const S_MENU_ROOT: i64 = 17;
+const S_NEXT_MENU: i64 = 18;
+const S_DROP_TARGET: i64 = 19;
+const S_OLE_DONE: i64 = 20;
+const S_FAKE_DATA: i64 = 21;
+const S_RELEASED_MEDIUMS: i64 = 22;
+const S_TITLE_LEN: i64 = 23;
+const S_TITLE2_LEN: i64 = 24;
+const S_CLIP_LEN: i64 = 25;
+const S_DRAG_LEN: i64 = 26;
+const S_HELPER: i64 = 27;
+const S_COM5: i64 = 28;
+const S_STUB_PAGE: i64 = 29;
+const S_BASE: i64 = 30;
+const S_CALLS_N: i64 = 31;
+const S_QUEUE_N: i64 = 32;
+const S_GMEM_N: i64 = 33;
+const S_MAPP_N: i64 = 34;
+const S_MCHK_N: i64 = 35;
+const S_MENA_N: i64 = 36;
+const S_IMP_N: i64 = 37;
+const S_ID_N: i64 = 38;
+const S_DYN_N: i64 = 39;
+const S_DEBUG: i64 = 40;
+const S_NO_DPI: i64 = 41;
+const S_HDROP_ADDR: i64 = 42;
+const S_HDROP_N: i64 = 43;
+const S_DEF_N: i64 = 44;
+const S_BLOB_LEN: i64 = 45;
+const S_FILE_PTR: i64 = 46;
+const S_FILE_LEN: i64 = 47;
+const S_SECT_N: i64 = 48;
+const S_A12_SLOT: i64 = 49;
+const S_RESULT: i64 = 50;
+const S_HDROP1_LEN: i64 = 51;
+const S_HDROP2_LEN: i64 = 52;
+const S_ENTRY_RVA: i64 = 53;
+const S_IMAGE_BASE: i64 = 54;
+const S_SIZE_IMAGE: i64 = 55;
+const S_HDR_SIZE: i64 = 56;
+
+// Byte offsets of buffers/tables inside the state block.
+const B_TITLE: i64 = 4096;
+const B_TITLE2: i64 = 5120;
+const B_CLIP: i64 = 6144;
+const B_DRAG: i64 = 10240;
+const B_TMP: i64 = 12288;
+const B_TMP2: i64 = 16384;
+const B_QUEUE: i64 = 20480;
+const B_CALLS: i64 = 24576;
+const B_GMEM: i64 = 90112;
+const B_MAPP: i64 = 98304;
+const B_MCHK: i64 = 100864;
+const B_MENA: i64 = 102400;
+const B_IMP: i64 = 103936;
+const B_IDN: i64 = 114176;
+const B_DYN: i64 = 130560;
+const B_SECT: i64 = 131328;
+const B_DEF: i64 = 132608;
+const B_ARGS: i64 = 134656;
+const B_HDROP1: i64 = 135168;
+const B_HDROP2: i64 = 136192;
+const B_BLOB: i64 = 137216;
+const STATE_SIZE: i64 = 262144;
+
+fn gget() -> i64 { unsafe { return G; } }
+fn gw(idx: i64) -> i64 {
+  unsafe { return load64_byte(G + idx * 8, 0); }
+}
+fn sw(idx: i64, v: i64) -> i64 {
+  unsafe { store64_byte(G + idx * 8, 0, v); }
+  return v;
+}
+fn buf(off: i64) -> i64 { return gget() + off; }
+fn hwnd() -> i64 { return 4097; }
+
+// Raw memory accessors (byte offsets).
+fn rd8(p: i64, o: i64) -> i64 { unsafe { return load8(p, o); } }
+fn wr8(p: i64, o: i64, v: i64) -> i64 {
+  let mut b: i64 = v % 256;
+  if b < 0 { b = b + 256; }
+  unsafe { store8(p, o, b); }
+  return v;
+}
+fn rd16(p: i64, o: i64) -> i64 {
+  return rd8(p, o) + rd8(p, o + 1) * 256;
+}
+fn wr16(p: i64, o: i64, v: i64) -> i64 {
+  let mut u: i64 = v % 65536;
+  if u < 0 { u = u + 65536; }
+  let a: i64 = wr8(p, o, u);
+  let b: i64 = wr8(p, o + 1, u / 256);
+  return v;
+}
+fn rd32(p: i64, o: i64) -> i64 {
+  return rd16(p, o) + rd16(p, o + 2) * 65536;
+}
+fn wr32(p: i64, o: i64, v: i64) -> i64 {
+  let mut u: i64 = v % 4294967296;
+  if u < 0 { u = u + 4294967296; }
+  let a: i64 = wr16(p, o, u);
+  let b: i64 = wr16(p, o + 2, u / 65536);
+  return v;
+}
+fn rd64(p: i64, o: i64) -> i64 {
+  unsafe { return load64_byte(p, o); }
+}
+fn wr64(p: i64, o: i64, v: i64) -> i64 {
+  unsafe { store64_byte(p, o, v); }
+  return v;
+}
+fn s32(v: i64) -> i64 {
+  let mut u: i64 = v % 4294967296;
+  if u < 0 { u = u + 4294967296; }
+  if u >= 2147483648 { return u - 4294967296; }
+  return u;
+}
+fn mem_copy(dst: i64, src: i64, n: i64) -> i64 {
+  if n <= 0 { return 0; }
+  unsafe { return memcpy(dst, src, n); }
+}
+fn mem_zero(p: i64, n: i64) -> i64 {
+  let mut i: i64 = 0;
+  while i < n { let a: i64 = wr8(p, i, 0); i = i + 1; }
+  return n;
+}
+
+// Failure: print FAIL to stderr, exit nonzero at once. (The
+// Python caught check() failures inside the stub callback and
+// reported them after the app unwound; exiting directly keeps
+// the same assertion + message and cannot hang in app code.)
+fn fail_exit() -> i64 {
+  unsafe { let r: i64 = syscall(231, 1, 0, 0); }
+  return 1;
+}
+fn check(c: bool, msg: &str) -> i64 {
+  if c == false {
+    let a: i64 = eprint("FAIL: ");
+    let b: i64 = eprintln(msg);
+    let x: i64 = fail_exit();
+  }
+  return 1;
+}
+fn fmt_i64(dst: i64, x: i64) -> i64 {
+  let mut v: i64 = x;
+  let mut pos: i64 = 0;
+  if v == 0 { let a: i64 = wr8(dst, 0, 48); return 1; }
+  if v < 0 {
+    let a: i64 = wr8(dst, 0, 45);
+    pos = 1;
+    v = 0 - v;
+  }
+  let mut rev: i64 = 0;
+  let mut digits: i64 = 0;
+  while v > 0 {
+    rev = rev * 10 + v % 10;
+    digits = digits + 1;
+    v = v / 10;
+  }
+  let mut i: i64 = 0;
+  while i < digits {
+    let a: i64 = wr8(dst, pos + i, 48 + rev % 10);
+    rev = rev / 10;
+    i = i + 1;
+  }
+  return pos + digits;
+}
+fn eprint_i64(x: i64) -> i64 {
+  let tmp: i64 = std_alloc(32);
+  let n: i64 = fmt_i64(tmp, x);
+  return std_write_all(2, tmp, n);
+}
+fn print_hex(x: i64) -> i64 {
+  // Python debug prints hex(x & (2^64-1)); values here fit i64
+  // except sign-extended negatives, printed as unsigned.
+  let a: i64 = print("0x");
+  if x == 0 { return print("0"); }
+  let mut nib: i64 = 60;
+  let mut started: i64 = 0;
+  while nib >= 0 {
+    let d: i64 = (x >> nib) & 15;
+    if d != 0 { started = 1; }
+    if started == 1 {
+      let tmp: i64 = std_alloc(8);
+      if d < 10 { let w: i64 = wr8(tmp, 0, 48 + d); }
+      if d >= 10 { let w: i64 = wr8(tmp, 0, 87 + d); }
+      let s: i64 = std_write_all(1, tmp, 1);
+    }
+    nib = nib - 4;
+  }
+  return 0;
+}
+
+// Byte-string helpers over raw buffers.
+fn bytes_eq(p: i64, n: i64, lit: &str) -> i64 {
+  if n != lit.len() { return 0; }
+  let mut i: i64 = 0;
+  unsafe {
+    while i < n {
+      if load8(p, i) != load8(str_ptr(lit), i) { return 0; }
+      i = i + 1;
+    }
+  }
+  return 1;
+}
+fn lit_copy(dst: i64, lit: &str) -> i64 {
+  unsafe { let c: i64 = memcpy(dst, str_ptr(lit), lit.len()); }
+  return lit.len();
+}
+fn blob_add(p: i64, n: i64) -> i64 {
+  let off: i64 = gw(S_BLOB_LEN);
+  let c: i64 = check(off + n < 65000, "name blob overflow");
+  let m: i64 = mem_copy(buf(B_BLOB) + off, p, n);
+  let s: i64 = sw(S_BLOB_LEN, off + n);
+  return off;
+}
+fn blob_ptr(off: i64) -> i64 { return buf(B_BLOB) + off; }
+
+// UTF-8 / UTF-16 conversion (BMP + surrogate pairs).
+fn utf8_encode(cp: i64, dst: i64, pos: i64) -> i64 {
+  if cp < 128 {
+    let a: i64 = wr8(dst, pos, cp);
+    return pos + 1;
+  }
+  if cp < 2048 {
+    let a: i64 = wr8(dst, pos, 192 + cp / 64);
+    let b: i64 = wr8(dst, pos + 1, 128 + cp % 64);
+    return pos + 2;
+  }
+  if cp < 65536 {
+    let a: i64 = wr8(dst, pos, 224 + cp / 4096);
+    let b: i64 = wr8(dst, pos + 1, 128 + (cp / 64) % 64);
+    let c: i64 = wr8(dst, pos + 2, 128 + cp % 64);
+    return pos + 3;
+  }
+  let a: i64 = wr8(dst, pos, 240 + cp / 262144);
+  let b: i64 = wr8(dst, pos + 1, 128 + (cp / 4096) % 64);
+  let c: i64 = wr8(dst, pos + 2, 128 + (cp / 64) % 64);
+  let d: i64 = wr8(dst, pos + 3, 128 + cp % 64);
+  return pos + 4;
+}
+// Wide NUL-terminated string at addr -> UTF-8 in dst; returns
+// byte length. Mirrors wide_at(addr, limit=512).
+fn wide_to_utpf8(addr: i64, dst: i64) -> i64 {
+  let mut pos: i64 = 0;
+  let mut i: i64 = 0;
+  let mut go: i64 = 1;
+  while go == 1 {
+    if i >= 512 { go = 0; }
+    if go == 1 {
+      let u: i64 = rd16(addr, i * 2);
+      if u == 0 { go = 0; }
+      if go == 1 {
+        i = i + 1;
+        let mut cp: i64 = u;
+        if u >= 55296 {
+          if u < 56320 {
+            let u2: i64 = rd16(addr, i * 2);
+            if u2 >= 56320 {
+              if u2 < 57344 {
+                cp = 65536 + (u - 55296) * 1024 + (u2 - 56320);
+                i = i + 1;
+              }
+            }
+          }
+        }
+        pos = utf8_encode(cp, dst, pos);
+      }
+    }
+  }
+  return pos;
+}
+// Exactly `units` UTF-16 units at addr -> UTF-8 in dst.
+fn wide_units_to_utpf8(addr: i64, units: i64, dst: i64) -> i64 {
+  let mut pos: i64 = 0;
+  let mut i: i64 = 0;
+  while i < units {
+    let u: i64 = rd16(addr, i * 2);
+    i = i + 1;
+    let mut cp: i64 = u;
+    if u >= 55296 {
+      if u < 56320 {
+        if i < units {
+          let u2: i64 = rd16(addr, i * 2);
+          if u2 >= 56320 {
+            if u2 < 57344 {
+              cp = 65536 + (u - 55296) * 1024 + (u2 - 56320);
+              i = i + 1;
+            }
+          }
+        }
+      }
+    }
+    pos = utf8_encode(cp, dst, pos);
+  }
+  return pos;
+}
+// UTF-8 at src[0..n] -> UTF-16 units; if dst != 0 writes them
+// (caller checked capacity). Returns unit count.
+fn utf8_to_wide(src: i64, n: i64, dst: i64) -> i64 {
+  let mut units: i64 = 0;
+  let mut i: i64 = 0;
+  while i < n {
+    let (cp, adv) = utf8_decode_at(src, n, i);
+    if adv <= 0 { i = i + 1; }
+    if adv > 0 { i = i + adv; }
+    if cp < 65536 {
+      if dst != 0 { let w: i64 = wr16(dst, units * 2, cp); }
+      units = units + 1;
+    }
+    if cp >= 65536 {
+      let v: i64 = cp - 65536;
+      if dst != 0 {
+        let w: i64 = wr16(dst, units * 2, 55296 + v / 1024);
+        let w2: i64 = wr16(dst, units * 2 + 2, 56320 + v % 1024);
+      }
+      units = units + 2;
+    }
+  }
+  return units;
+}
+fn cstr_len(addr: i64) -> i64 {
+  let mut n: i64 = 0;
+  while rd8(addr, n) != 0 { n = n + 1; }
+  return n;
+}
+// wide_at(addr) == lit ?
+fn wide_eq(addr: i64, lit: &str) -> i64 {
+  let n: i64 = wide_to_utpf8(addr, buf(B_TMP));
+  return bytes_eq(buf(B_TMP), n, lit);
+}
+
+// Message queue: entries of 4 words (hwnd,msg,wparam,lparam).
+fn queue_push(h: i64, msg: i64, wp: i64, lp: i64) -> i64 {
+  let n: i64 = gw(S_QUEUE_N);
+  let c: i64 = check(n < 128, "message queue overflow");
+  let e: i64 = buf(B_QUEUE) + n * 32;
+  let a: i64 = wr64(e, 0, h);
+  let b: i64 = wr64(e, 8, msg);
+  let d: i64 = wr64(e, 16, wp);
+  let f: i64 = wr64(e, 24, lp);
+  let s: i64 = sw(S_QUEUE_N, n + 1);
+  return n;
+}
+fn queue_push_front(h: i64, msg: i64, wp: i64, lp: i64) -> i64 {
+  let n: i64 = gw(S_QUEUE_N);
+  let c: i64 = check(n < 128, "message queue overflow");
+  // overlapping shift: byte loop, not memcpy
+  let mut si: i64 = n * 32;
+  while si > 0 {
+    si = si - 1;
+    let sw8: i64 = wr8(buf(B_QUEUE) + 32, si,
+                       rd8(buf(B_QUEUE), si));
+  }
+  let e: i64 = buf(B_QUEUE);
+  let a: i64 = wr64(e, 0, h);
+  let b: i64 = wr64(e, 8, msg);
+  let d: i64 = wr64(e, 16, wp);
+  let f: i64 = wr64(e, 24, lp);
+  let s: i64 = sw(S_QUEUE_N, n + 1);
+  return 0;
+}
+// Pop front into B_ARGS words 12..15; returns 1, or 0 if empty.
+fn queue_pop() -> i64 {
+  let n: i64 = gw(S_QUEUE_N);
+  if n == 0 { return 0; }
+  let e: i64 = buf(B_QUEUE);
+  let a: i64 = wr64(buf(B_ARGS), 96, rd64(e, 0));
+  let b: i64 = wr64(buf(B_ARGS), 104, rd64(e, 8));
+  let d: i64 = wr64(buf(B_ARGS), 112, rd64(e, 16));
+  let f: i64 = wr64(buf(B_ARGS), 120, rd64(e, 24));
+  // overlapping shift: byte loop, not memcpy
+  let mut si: i64 = 0;
+  while si < (n - 1) * 32 {
+    let sw8: i64 = wr8(e, si, rd8(e + 32, si));
+    si = si + 1;
+  }
+  let s: i64 = sw(S_QUEUE_N, n - 1);
+  return 1;
+}
+
+// Recorded import calls: entries of (name_off, name_len).
+fn record_call(off: i64, len: i64) -> i64 {
+  let n: i64 = gw(S_CALLS_N);
+  let c: i64 = check(n < 4096, "call record overflow");
+  let e: i64 = buf(B_CALLS) + n * 16;
+  let a: i64 = wr64(e, 0, off);
+  let b: i64 = wr64(e, 8, len);
+  let s: i64 = sw(S_CALLS_N, n + 1);
+  return n;
+}
+fn call_index(lit: &str) -> i64 {
+  let n: i64 = gw(S_CALLS_N);
+  let mut i: i64 = 0;
+  while i < n {
+    let e: i64 = buf(B_CALLS) + i * 16;
+    if bytes_eq(blob_ptr(rd64(e, 0)), rd64(e, 8), lit) == 1 {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn check_called(lit: &str) -> i64 {
+  if call_index(lit) < 0 {
+    let a: i64 = eprint("FAIL: call ");
+    let b: i64 = eprint(lit);
+    let d: i64 = eprintln(" recorded");
+    let x: i64 = fail_exit();
+  }
+  return 1;
+}
+
+// GlobalAlloc handles: entries of (handle, buf, owned, size).
+fn gmem_add(handle: i64, p: i64, owned: i64, size: i64) -> i64 {
+  let n: i64 = gw(S_GMEM_N);
+  let c: i64 = check(n < 256, "global mem table overflow");
+  let e: i64 = buf(B_GMEM) + n * 32;
+  let a: i64 = wr64(e, 0, handle);
+  let b: i64 = wr64(e, 8, p);
+  let d: i64 = wr64(e, 16, owned);
+  let f: i64 = wr64(e, 24, size);
+  let s: i64 = sw(S_GMEM_N, n + 1);
+  return n;
+}
+fn gmem_find(handle: i64) -> i64 {
+  let n: i64 = gw(S_GMEM_N);
+  let mut i: i64 = 0;
+  while i < n {
+    if rd64(buf(B_GMEM) + i * 32, 0) == handle { return i; }
+    i = i + 1;
+  }
+  let a: i64 = eprint("FAIL: unknown global handle ");
+  let b: i64 = eprint_i64(handle);
+  let d: i64 = eprintln("");
+  let x: i64 = fail_exit();
+  return 0 - 1;
+}
+fn gmem_buf(handle: i64) -> i64 {
+  return rd64(buf(B_GMEM) + gmem_find(handle) * 32, 8);
+}
+fn gmem_owned(handle: i64) -> i64 {
+  return rd64(buf(B_GMEM) + gmem_find(handle) * 32, 16);
+}
+fn gmem_set_owned(handle: i64, v: i64) -> i64 {
+  let e: i64 = buf(B_GMEM) + gmem_find(handle) * 32;
+  return wr64(e, 16, v);
+}
+
+// Call the registered wndproc (Win64) via the asm helper.
+fn dispatch_wndproc(h: i64, msg: i64, wp: i64, lp: i64) -> i64 {
+  let c: i64 = check(gw(S_WNDPROC) != 0,
+                     "dispatch before RegisterClassExW");
+  unsafe {
+    return call_ptr5(gw(S_HELPER), gw(S_WNDPROC), h, msg, wp, lp);
+  }
+}
+// COM vtable call: slot fn(obj, args...) in Win64. n = number
+// of args after obj (0..4); missing args pass 0, as the Python
+// padded to 3 and used the 5-arg helper beyond that.
+fn com_call(obj: i64, slot: i64, n: i64,
+            a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+  let vtbl: i64 = rd64(obj, 0);
+  let fnp: i64 = rd64(vtbl, slot * 8);
+  let c: i64 = check(fnp != 0, "COM vtable slot empty");
+  if gw(S_DEBUG) == 1 {
+    let p1: i64 = print("com_call obj=");
+    let p2: i64 = print_hex(obj);
+    let p3: i64 = print(" vtbl=");
+    let p4: i64 = print_hex(vtbl);
+    let p5: i64 = print(" slot=");
+    let p6: i64 = print_i64(slot);
+    let p7: i64 = print(" fn=");
+    let p8: i64 = print_hex(fnp);
+    let p9: i64 = println("");
+  }
+  if n <= 3 {
+    unsafe {
+      return call_ptr5(gw(S_HELPER), fnp, obj, a1, a2, a3);
+    }
+  }
+  unsafe {
+    return call_ptr6(gw(S_COM5), fnp, obj, a1, a2, a3, a4);
+  }
+}
+
+// ---- kernel32 stubs ----
+fn do_GetModuleHandleW(name: i64) -> i64 {
+  if name != 0 {
+    let c: i64 = check(wide_eq(name, "user32.dll") == 1,
+                       "GetModuleHandleW name");
+  }
+  return 4194304;
+}
+fn do_VirtualAlloc(addr: i64, size: i64, kind: i64,
+                   protect: i64) -> i64 {
+  let c: i64 = check(s32(kind) == 12288, "VirtualAlloc kind");
+  let c2: i64 = check(s32(protect) == 4, "VirtualAlloc protect");
+  let p: i64 = std_alloc(size);
+  let z: i64 = mem_zero(p, size);
+  return p;
+}
+fn do_VirtualFree(addr: i64, size: i64, kind: i64) -> i64 {
+  let c: i64 = check(s32(kind) == 32768, "VirtualFree MEM_RELEASE");
+  return 1;
+}
+fn do_GlobalAlloc(flags: i64, size: i64) -> i64 {
+  let mut n: i64 = size;
+  if n < 1 { n = 1; }
+  let p: i64 = std_alloc(n);
+  let z: i64 = mem_zero(p, n);
+  let handle: i64 = gw(S_NEXT_GLOBAL);
+  let s: i64 = sw(S_NEXT_GLOBAL, handle + 16);
+  let a: i64 = gmem_add(handle, p, 0, n);
+  return handle;
+}
+fn do_GlobalLock(mem: i64) -> i64 { return gmem_buf(mem); }
+fn do_GlobalUnlock(mem: i64) -> i64 { return 1; }
+fn do_GlobalFree(mem: i64) -> i64 {
+  let c: i64 = check(gmem_owned(mem) == 0,
+    "GlobalFree on system-owned clipboard handle");
+  return 0;
+}
+fn do_MultiByteToWideChar(cp: i64, flags: i64, src: i64,
+    srclen: i64, dst: i64, dstcap: i64) -> i64 {
+  let c: i64 = check(s32(cp) == 65001, "MultiByteToWideChar CP_UTF8");
+  let sl: i64 = s32(srclen);
+  let mut n: i64 = sl;
+  let mut nul: i64 = 0;
+  if sl == 0 - 1 { n = cstr_len(src); nul = 1; }
+  let units: i64 = utf8_to_wide(src, n, 0) + nul;
+  if dst == 0 { return units; }
+  if units > s32(dstcap) { return 0; }
+  let w: i64 = utf8_to_wide(src, n, dst);
+  if nul == 1 { let z: i64 = wr16(dst, (units - 1) * 2, 0); }
+  return units;
+}
+fn do_WideCharToMultiByte(cp: i64, flags: i64, src: i64,
+    srclen: i64, dst: i64, dstcap: i64, def: i64,
+    used: i64) -> i64 {
+  let c: i64 = check(s32(cp) == 65001, "WideCharToMultiByte CP_UTF8");
+  let sl: i64 = s32(srclen);
+  let mut n: i64 = 0;
+  if sl == 0 - 1 {
+    n = wide_to_utpf8(src, buf(B_TMP2));
+    let z: i64 = wr8(buf(B_TMP2), n, 0);
+    n = n + 1;
+  }
+  if sl != 0 - 1 {
+    n = wide_units_to_utpf8(src, sl, buf(B_TMP2));
+  }
+  if dst == 0 { return n; }
+  if n > s32(dstcap) { return 0; }
+  let m: i64 = mem_copy(dst, buf(B_TMP2), n);
+  return n;
+}
+fn do_Sleep(ms: i64) -> i64 { return 0; }
+fn do_GetTickCount64() -> i64 { return 123456789; }
+fn do_LoadLibraryW(name: i64) -> i64 {
+  if wide_eq(name, "user32.dll") == 1 { return 20480; }
+  if wide_eq(name, "ole32.dll") == 1 { return 20736; }
+  if wide_eq(name, "shell32.dll") == 1 { return 20992; }
+  let n: i64 = wide_to_utpf8(name, buf(B_TMP));
+  let a: i64 = eprint("FAIL: LoadLibraryW ");
+  let b: i64 = std_write_all(2, buf(B_TMP), n);
+  let d: i64 = eprintln("");
+  let x: i64 = fail_exit();
+  return 0;
+}
+fn do_GetProcAddress(lib: i64, name: i64) -> i64 {
+  let nlen: i64 = cstr_len(name);
+  if lib == 4194304 {
+    let c: i64 = check(bytes_eq(name, nlen, "GetDpiForWindow") == 1,
+                       "GetProcAddress name");
+    if gw(S_NO_DPI) == 1 { return 0; }
+    return gw(S_DPI_PROC);
+  }
+  let mut libok: i64 = 0;
+  if lib == 20736 { libok = 1; }
+  if lib == 20992 { libok = 1; }
+  let c: i64 = check(libok == 1, "GetProcAddress lib");
+  let dn: i64 = gw(S_DYN_N);
+  let mut i: i64 = 0;
+  while i < dn {
+    let e: i64 = buf(B_DYN) + i * 24;
+    let off: i64 = rd64(e, 0);
+    let len: i64 = rd64(e, 8);
+    if len == nlen {
+      let mut same: i64 = 1;
+      let mut j: i64 = 0;
+      while j < nlen {
+        if rd8(blob_ptr(off), j) != rd8(name, j) { same = 0; }
+        j = j + 1;
+      }
+      if same == 1 { return rd64(e, 16); }
+    }
+    i = i + 1;
+  }
+  let a: i64 = eprint("FAIL: dynamic proc ");
+  let b: i64 = std_write_all(2, name, nlen);
+  let d: i64 = eprintln("");
+  let x: i64 = fail_exit();
+  return 0;
+}
+fn do_GetDpiForWindow(h: i64) -> i64 {
+  let c: i64 = check(h == hwnd(),
+                     "GetDpiForWindow hwnd (call_ptr arg1)");
+  return 144;
+}
+fn do_GetDeviceCaps(dc: i64, index: i64) -> i64 {
+  let c: i64 = check(s32(index) == 88, "GetDeviceCaps LOGPIXELSX");
+  return 144;
+}
+
+// ---- user32 stubs ----
+fn do_RegisterClassExW(wc: i64) -> i64 {
+  let c: i64 = check(rd32(wc, 0) == 80, "WNDCLASSEXW cbSize");
+  let c2: i64 = check(rd32(wc, 4) == 35,
+                      "class style CS_HREDRAW|VREDRAW|OWNDC");
+  let s: i64 = sw(S_WNDPROC, rd64(wc, 8));
+  let c3: i64 = check(gw(S_WNDPROC) != 0, "lpfnWndProc set");
+  let c4: i64 = check(wide_eq(rd64(wc, 64), "PirbabaGuiWindow") == 1,
+                      "class name");
+  return 49153;
+}
+fn do_LoadCursorW(inst: i64, name: i64) -> i64 {
+  let id: i64 = s32(name);
+  let mut ok: i64 = 0;
+  if id == 32512 { ok = 1; }
+  if id == 32513 { ok = 1; }
+  if id == 32514 { ok = 1; }
+  if id == 32515 { ok = 1; }
+  if id == 32649 { ok = 1; }
+  let c: i64 = check(ok == 1, "IDC_* id");
+  let s: i64 = sw(S_CURSOR_ID, id);
+  return 24576 + (id - 32512);
+}
+fn do_LoadIconW(inst: i64, name: i64) -> i64 {
+  let c: i64 = check(s32(name) == 32512, "IDI_APPLICATION");
+  return 24577;
+}
+fn do_AdjustWindowRectEx(rect: i64, style: i64, menu: i64,
+                        ex: i64) -> i64 {
+  let c: i64 = check(s32(style) == 13565952,
+                     "WS_OVERLAPPEDWINDOW style");
+  let left: i64 = s32(rd32(rect, 0));
+  let top: i64 = s32(rd32(rect, 4));
+  let right: i64 = s32(rd32(rect, 8));
+  let bottom: i64 = s32(rd32(rect, 12));
+  let a: i64 = wr32(rect, 0, left - 8);
+  let b: i64 = wr32(rect, 4, top - 31);
+  let d: i64 = wr32(rect, 8, right + 8);
+  let f: i64 = wr32(rect, 12, bottom + 8);
+  return 1;
+}
+fn do_CreateWindowExW(ex: i64, cls: i64, title: i64, style: i64,
+    x: i64, y: i64, w: i64, h: i64, parent: i64, menu: i64,
+    inst: i64, param: i64) -> i64 {
+  let c: i64 = check(s32(style) == 13565952, "CreateWindowExW style");
+  let c2: i64 = check(wide_eq(cls, "PirbabaGuiWindow") == 1,
+                      "create class");
+  let tn: i64 = wide_to_utpf8(title, buf(B_TITLE));
+  let s: i64 = sw(S_TITLE_LEN, tn);
+  if s32(w) != 496 {
+    let a: i64 = eprint("FAIL: outer size adjusted for frame: ");
+    let b: i64 = eprint_i64(s32(w));
+    let d: i64 = eprint("x");
+    let f: i64 = eprint_i64(s32(h));
+    let g: i64 = eprintln("");
+    let z: i64 = fail_exit();
+  }
+  let c3: i64 = check(s32(h) == 359, "outer height adjusted");
+  // synchronous WM_CREATE like real Windows
+  let r: i64 = dispatch_wndproc(hwnd(), 1, 0, 0);
+  let q: i64 = queue_push(hwnd(), 5, 0, 20972000);
+  if gw(S_MENU_DND) == 1 {
+    // WM_COMMAND menu choice id 2; OLE drag script runs on
+    // first empty PeekMessage (see do_PeekMessageW)
+    let q2: i64 = queue_push(hwnd(), 273, 2, 0);
+    return hwnd();
+  }
+  // scripted input after creation (lparam = (y<<16)|x)
+  let q1: i64 = queue_push(hwnd(), 7, 0, 0);
+  let q2: i64 = queue_push(hwnd(), 512, 0, 3276900);
+  let q3: i64 = queue_push(hwnd(), 513, 1, 3276900);
+  let q4: i64 = queue_push(hwnd(), 514, 0, 3276900);
+  let q5: i64 = queue_push(hwnd(), 256, 65, 0);
+  let q6: i64 = queue_push(hwnd(), 522, 4287102976, 9830600);
+  let q7: i64 = queue_push(hwnd(), 275, 1, 0);
+  let q8: i64 = queue_push(hwnd(), 269, 0, 0);
+  let q9: i64 = queue_push(hwnd(), 271, 0, 8);
+  let qa: i64 = queue_push(hwnd(), 271, 0, 2048);
+  let qb: i64 = queue_push(hwnd(), 270, 0, 0);
+  let qc: i64 = queue_push(hwnd(), 5, 0, 26215040);
+  let qd: i64 = queue_push(hwnd(), 8, 0, 0);
+  let qe: i64 = queue_push(hwnd(), 16, 0, 0);
+  return hwnd();
+}
+fn do_ShowWindow(h: i64, cmd: i64) -> i64 {
+  let c: i64 = check(s32(cmd) == 5, "SW_SHOW");
+  return 1;
+}
+fn do_UpdateWindow(h: i64) -> i64 {
+  let r: i64 = dispatch_wndproc(h, 15, 0, 0);
+  return 1;
+}
+fn do_DestroyWindow(h: i64) -> i64 {
+  let r: i64 = dispatch_wndproc(h, 2, 0, 0);
+  return 1;
+}
+fn do_DefWindowProcW(h: i64, msg: i64, wp: i64, lp: i64) -> i64 {
+  let n: i64 = gw(S_DEF_N);
+  if n < 256 {
+    let a: i64 = wr64(buf(B_DEF) + n * 8, 0, msg);
+    let s: i64 = sw(S_DEF_N, n + 1);
+  }
+  let m: i64 = s32(msg);
+  let mut bad: i64 = 0;
+  if m == 269 { bad = 1; }
+  if m == 270 { bad = 1; }
+  if m == 271 { bad = 1; }
+  let c: i64 = check(bad == 0, "IME msg leaked to DefWindowProc");
+  return 0;
+}
+fn do_SetTimer(h: i64, tid: i64, ms: i64, proc: i64) -> i64 {
+  let c: i64 = check(s32(tid) == 1, "SetTimer id");
+  let c2: i64 = check(s32(ms) >= 10, "SetTimer ms");
+  let c3: i64 = check(proc == 0, "SetTimer proc");
+  return tid;
+}
+fn do_KillTimer(h: i64, tid: i64) -> i64 { return 1; }
+fn do_SetCursor(cursor: i64) -> i64 { return 0; }
+fn do_SetWindowTextW(h: i64, title: i64) -> i64 {
+  let n: i64 = wide_to_utpf8(title, buf(B_TITLE2));
+  let s: i64 = sw(S_TITLE2_LEN, n);
+  return 1;
+}
+
+// ---- imm32 stubs ----
+fn do_ImmGetContext(h: i64) -> i64 { return 16385; }
+fn do_ImmReleaseContext(h: i64, himc: i64) -> i64 {
+  let c: i64 = check(himc == 16385, "ImmReleaseContext pairing");
+  return 1;
+}
+fn do_ImmGetCompositionStringW(himc: i64, flag: i64, b: i64,
+                               nbytes: i64) -> i64 {
+  let c: i64 = check(himc == 16385, "ImmGetCompositionStringW himc");
+  let f: i64 = s32(flag);
+  let mut units: i64 = 0;
+  if f == 8 {
+    units = utf8_to_wide(buf(B_TMP), lit_copy(buf(B_TMP), "বাং"), 0);
+  }
+  if f == 2048 {
+    units = utf8_to_wide(buf(B_TMP), lit_copy(buf(B_TMP), "বাংলা"), 0);
+  }
+  let c2: i64 = check(units != 0, "IME flag");
+  let n: i64 = units * 2;
+  if b == 0 { return n; }
+  let c3: i64 = check(s32(nbytes) >= n, "IME buffer size");
+  let w: i64 = utf8_to_wide(buf(B_TMP),
+                            cstr_len(buf(B_TMP)), b);
+  return n;
+}
+fn do_ImmSetCompositionWindow(himc: i64, form: i64) -> i64 {
+  let c: i64 = check(rd32(form, 0) == 2, "CFS_POINT");
+  let c2: i64 = check(s32(rd32(form, 4)) == 10, "ime caret x");
+  let c3: i64 = check(s32(rd32(form, 8)) == 10, "ime caret y");
+  return 1;
+}
+fn do_PostQuitMessage(code: i64) -> i64 {
+  let q: i64 = queue_push(0, 18, code, 0);
+  return 0;
+}
+fn do_PeekMessageW(msg: i64, h: i64, lo: i64, hi: i64,
+                   remove: i64) -> i64 {
+  let c: i64 = check(s32(remove) == 1, "PM_REMOVE");
+  if gw(S_QUEUE_N) == 0 {
+    if gw(S_MENU_DND) == 1 {
+      if gw(S_OLE_DONE) == 0 {
+        let s: i64 = sw(S_OLE_DONE, 1);
+        let r: i64 = run_ole_script();
+        return 0;
+      }
+    }
+    let s: i64 = sw(S_EMPTY_PEEKS, gw(S_EMPTY_PEEKS) + 1);
+    let c2: i64 = check(gw(S_EMPTY_PEEKS) < 200,
+                        "app never quit (empty PeekMessage guard)");
+    return 0;
+  }
+  let p: i64 = queue_pop();
+  let z: i64 = mem_zero(msg, 48);
+  let a: i64 = wr64(msg, 0, rd64(buf(B_ARGS), 96));
+  let b: i64 = wr32(msg, 8, rd64(buf(B_ARGS), 104));
+  let d: i64 = wr64(msg, 16, rd64(buf(B_ARGS), 112));
+  let f: i64 = wr64(msg, 24, rd64(buf(B_ARGS), 120));
+  return 1;
+}
+fn do_TranslateMessage(msg: i64) -> i64 {
+  let mmsg: i64 = rd32(msg, 8);
+  let mwp: i64 = rd64(msg, 16);
+  if mmsg == 256 {
+    if mwp >= 32 {
+      if mwp < 127 {
+        let q: i64 = queue_push_front(hwnd(), 258, mwp + 32, 0);
+      }
+    }
+  }
+  return 1;
+}
+fn do_DispatchMessageW(msg: i64) -> i64 {
+  let h: i64 = rd64(msg, 0);
+  let mmsg: i64 = rd32(msg, 8);
+  let wp: i64 = rd64(msg, 16);
+  let lp: i64 = rd64(msg, 24);
+  if mmsg == 18 { return 0; }
+  return dispatch_wndproc(h, mmsg, wp, lp);
+}
+fn do_GetDC(h: i64) -> i64 { return 8193; }
+fn do_ReleaseDC(h: i64, dc: i64) -> i64 {
+  let c: i64 = check(dc == 8193, "ReleaseDC pairing");
+  return 1;
+}
+fn do_BeginPaint(h: i64, ps: i64) -> i64 {
+  let a: i64 = wr64(ps, 0, 8193);
+  return 8193;
+}
+fn do_EndPaint(h: i64, ps: i64) -> i64 { return 1; }
+fn do_GetClientRect(h: i64, rect: i64) -> i64 {
+  let a: i64 = wr32(rect, 0, 0);
+  let b: i64 = wr32(rect, 4, 0);
+  let d: i64 = wr32(rect, 8, 480);
+  let f: i64 = wr32(rect, 12, 320);
+  return 1;
+}
+fn do_ScreenToClient(h: i64, point: i64) -> i64 {
+  let x: i64 = s32(rd32(point, 0));
+  let y: i64 = s32(rd32(point, 4));
+  let a: i64 = wr32(point, 0, x - 100);
+  let b: i64 = wr32(point, 4, y - 100);
+  return 1;
+}
+fn do_OpenClipboard(h: i64) -> i64 { return 1; }
+fn do_CloseClipboard() -> i64 { return 1; }
+fn do_EmptyClipboard() -> i64 {
+  let s: i64 = sw(S_CLIP_LEN, 0);
+  return 1;
+}
+fn do_SetClipboardData(fmt: i64, mem: i64) -> i64 {
+  let c: i64 = check(s32(fmt) == 13, "CF_UNICODETEXT");
+  let n: i64 = wide_to_utpf8(gmem_buf(mem), buf(B_CLIP));
+  let s: i64 = sw(S_CLIP_LEN, n);
+  let o: i64 = gmem_set_owned(mem, 1);
+  return mem;
+}
+fn do_GetClipboardData(fmt: i64) -> i64 {
+  let c: i64 = check(s32(fmt) == 13, "CF_UNICODETEXT get");
+  let units: i64 = utf8_to_wide(buf(B_CLIP), gw(S_CLIP_LEN), 0);
+  let p: i64 = std_alloc((units + 1) * 2);
+  let w: i64 = utf8_to_wide(buf(B_CLIP), gw(S_CLIP_LEN), p);
+  let z: i64 = wr16(p, units * 2, 0);
+  let handle: i64 = gw(S_NEXT_GLOBAL);
+  let s: i64 = sw(S_NEXT_GLOBAL, handle + 16);
+  let a: i64 = gmem_add(handle, p, 1, (units + 1) * 2);
+  return handle;
+}
+
+// ---- user32 menu stubs ----
+fn do_CreateMenu() -> i64 { return 32769; }
+fn do_CreatePopupMenu() -> i64 {
+  let m: i64 = gw(S_NEXT_MENU);
+  let s: i64 = sw(S_NEXT_MENU, m + 1);
+  return m;
+}
+fn do_AppendMenuW(menu: i64, flags: i64, mid: i64,
+                  label: i64) -> i64 {
+  let n: i64 = gw(S_MAPP_N);
+  let c: i64 = check(n < 64, "menu appends overflow");
+  let e: i64 = buf(B_MAPP) + n * 40;
+  let a: i64 = wr64(e, 0, menu);
+  let b: i64 = wr64(e, 8, s32(flags));
+  let d: i64 = wr64(e, 16, s32(mid));
+  if label == 0 {
+    let f: i64 = wr64(e, 24, 0);
+    let g: i64 = wr64(e, 32, 0 - 1);
+  }
+  if label != 0 {
+    let ln: i64 = wide_to_utpf8(label, buf(B_TMP));
+    let off: i64 = blob_add(buf(B_TMP), ln);
+    let f: i64 = wr64(e, 24, off);
+    let g: i64 = wr64(e, 32, ln);
+  }
+  let s: i64 = sw(S_MAPP_N, n + 1);
+  return 1;
+}
+fn do_SetMenu(h: i64, menu: i64) -> i64 {
+  let c: i64 = check(h == hwnd(), "SetMenu hwnd");
+  if menu != 0 { let s: i64 = sw(S_MENU_ROOT, menu); }
+  return 1;
+}
+fn do_DrawMenuBar(h: i64) -> i64 { return 1; }
+fn menu_flag_rec(which: i64, menu: i64, mid: i64,
+                 flags: i64) -> i64 {
+  let mut base: i64 = B_MCHK;
+  let mut cnt: i64 = S_MCHK_N;
+  if which == 1 { base = B_MENA; cnt = S_MENA_N; }
+  let n: i64 = gw(cnt);
+  let c: i64 = check(n < 64, "menu flag record overflow");
+  let e: i64 = buf(base) + n * 24;
+  let a: i64 = wr64(e, 0, menu);
+  let b: i64 = wr64(e, 8, s32(mid));
+  let d: i64 = wr64(e, 16, s32(flags));
+  let s: i64 = sw(cnt, n + 1);
+  if s32(mid) == 99 { return 0 - 1; }
+  return 0;
+}
+fn do_CheckMenuItem(menu: i64, mid: i64, flags: i64) -> i64 {
+  return menu_flag_rec(0, menu, mid, flags);
+}
+fn do_EnableMenuItem(menu: i64, mid: i64, flags: i64) -> i64 {
+  return menu_flag_rec(1, menu, mid, flags);
+}
+fn do_DestroyMenu(menu: i64) -> i64 { return 1; }
+
+// ---- ole32/shell32 stubs (dynamic via GetProcAddress) ----
+fn do_OleInitialize(reserved: i64) -> i64 { return 0; }
+fn do_OleUninitialize() -> i64 { return 0; }
+fn do_RegisterDragDrop(h: i64, target: i64) -> i64 {
+  let c: i64 = check(h == hwnd(), "RegisterDragDrop hwnd");
+  let c2: i64 = check(target != 0, "IDropTarget object");
+  let s: i64 = sw(S_DROP_TARGET, target);
+  return 0;
+}
+fn do_RevokeDragDrop(h: i64) -> i64 {
+  let c: i64 = check(h == hwnd(), "RevokeDragDrop hwnd");
+  return 0;
+}
+fn do_ReleaseStgMedium(medium: i64) -> i64 {
+  let c: i64 = check(rd32(medium, 0) == 1,
+                     "STGMEDIUM TYMED_HGLOBAL");
+  let mem: i64 = rd64(medium, 8);
+  let n: i64 = gw(S_GMEM_N);
+  let mut i: i64 = 0;
+  while i < n {
+    if rd64(buf(B_GMEM) + i * 32, 0) == mem {
+      let o: i64 = wr64(buf(B_GMEM) + i * 32, 16, 0);
+    }
+    i = i + 1;
+  }
+  let s: i64 = sw(S_RELEASED_MEDIUMS, gw(S_RELEASED_MEDIUMS) + 1);
+  return 0;
+}
+fn do_DragAcceptFiles(h: i64, accept: i64) -> i64 { return 0; }
+fn do_DragQueryFileW(hdrop: i64, index: i64, b: i64,
+                     cap: i64) -> i64 {
+  let c: i64 = check(hdrop == gw(S_HDROP_ADDR),
+                     "DragQueryFileW hdrop");
+  if s32(index) == 0 - 1 { return gw(S_HDROP_N); }
+  let idx: i64 = s32(index);
+  let mut src: i64 = buf(B_HDROP1);
+  let mut len: i64 = gw(S_HDROP1_LEN);
+  if idx == 1 { src = buf(B_HDROP2); len = gw(S_HDROP2_LEN); }
+  let c2: i64 = check(idx >= 0, "DragQueryFileW index");
+  let c3: i64 = check(idx < gw(S_HDROP_N), "DragQueryFileW index");
+  let units: i64 = utf8_to_wide(src, len, 0);
+  let c4: i64 = check(s32(cap) * 2 >= (units + 1) * 2,
+                      "DragQueryFileW cap");
+  let w: i64 = utf8_to_wide(src, len, b);
+  let z: i64 = wr16(b, units * 2, 0);
+  return units;
+}
+fn do_DragQueryPoint(hdrop: i64, point: i64) -> i64 {
+  let a: i64 = wr32(point, 0, 100);
+  let b: i64 = wr32(point, 4, 50);
+  return 1;
+}
+fn do_DragFinish(hdrop: i64) -> i64 { return 0; }
+fn make_formatetc(cf: i64) -> i64 {
+  let fmt: i64 = std_alloc(32);
+  let z: i64 = mem_zero(fmt, 32);
+  let a: i64 = wr16(fmt, 0, cf);
+  let b: i64 = wr32(fmt, 16, 1);
+  let d: i64 = wr32(fmt, 20, 0 - 1);
+  let f: i64 = wr32(fmt, 24, 1);
+  return fmt;
+}
+fn do_DoDragDrop(data: i64, source: i64, effects: i64,
+                 effect_out: i64) -> i64 {
+  let c: i64 = check(s32(effects) == 1,
+                     "DoDragDrop DROPEFFECT_COPY only");
+  // QueryInterface(IID_IDataObject) round-trip
+  let iid: i64 = std_alloc(16);
+  let z: i64 = mem_zero(iid, 16);
+  let i1: i64 = wr8(iid, 0, 14);
+  let i2: i64 = wr8(iid, 1, 1);
+  let i3: i64 = wr8(iid, 8, 192);
+  let i4: i64 = wr8(iid, 15, 70);
+  let ppv: i64 = std_alloc(8);
+  let z2: i64 = wr64(ppv, 0, 0);
+  let hr: i64 = com_call(data, 0, 2, iid, ppv, 0, 0);
+  let c2: i64 = check(hr == 0, "IDataObject QI hr");
+  let c3: i64 = check(rd64(ppv, 0) == data, "QI ppv");
+  // QueryGetData CF_UNICODETEXT/CF_TEXT ok, CF_HDROP refused
+  let f1: i64 = make_formatetc(13);
+  let h1: i64 = com_call(data, 5, 1, f1, 0, 0, 0);
+  let c4: i64 = check(h1 == 0, "QueryGetData cf 13 hr");
+  let f2: i64 = make_formatetc(1);
+  let h2: i64 = com_call(data, 5, 1, f2, 0, 0, 0);
+  let c5: i64 = check(h2 == 0, "QueryGetData cf 1 hr");
+  let f3: i64 = make_formatetc(15);
+  let h3: i64 = com_call(data, 5, 1, f3, 0, 0, 0);
+  let c6: i64 = check(h3 == 0 - 2147221404, "QueryGetData cf 15 hr");
+  // GetData CF_UNICODETEXT payload exact
+  let fmt: i64 = make_formatetc(13);
+  let stg: i64 = std_alloc(24);
+  let z3: i64 = mem_zero(stg, 24);
+  let hr2: i64 = com_call(data, 3, 2, fmt, stg, 0, 0);
+  let c7: i64 = check(hr2 == 0, "GetData hr");
+  let c8: i64 = check(rd32(stg, 0) == 1, "GetData TYMED_HGLOBAL");
+  let mem: i64 = rd64(stg, 8);
+  let dn: i64 = wide_to_utpf8(gmem_buf(mem), buf(B_DRAG));
+  let s: i64 = sw(S_DRAG_LEN, dn);
+  let c9: i64 = check(bytes_eq(buf(B_DRAG), dn, "টানা-লেখা-42") == 1,
+                      "drag payload");
+  // IDropSource behaviour
+  let q1: i64 = com_call(source, 3, 2, 0, 1, 0, 0);
+  let ca: i64 = check(q1 == 0, "QueryContinueDrag held");
+  let q2: i64 = com_call(source, 3, 2, 0, 0, 0, 0);
+  let cb: i64 = check(q2 == 262208, "QueryContinueDrag drop");
+  let q3: i64 = com_call(source, 3, 2, 1, 1, 0, 0);
+  let cc: i64 = check(q3 == 262209, "QueryContinueDrag cancel");
+  let q4: i64 = com_call(source, 4, 1, 1, 0, 0, 0);
+  let cd: i64 = check(q4 == 262210, "GiveFeedback default cursors");
+  let w: i64 = wr32(effect_out, 0, 1);
+  return 262208;
+}
+
+// Fake incoming IDataObject (harness-built vtable).
+fn do_FakeData_QueryInterface(this: i64, iid: i64,
+                              ppv: i64) -> i64 {
+  let a: i64 = wr64(ppv, 0, this);
+  return 0;
+}
+fn do_FakeData_AddRef(this: i64) -> i64 { return 2; }
+fn do_FakeData_Release(this: i64) -> i64 { return 1; }
+fn do_FakeData_QueryGetData(this: i64, fmt: i64) -> i64 {
+  let cf: i64 = rd16(fmt, 0);
+  if cf == 13 { return 0; }
+  if cf == 15 { return 0; }
+  return 0 - 2147221404;
+}
+fn do_FakeData_GetData(this: i64, fmt: i64, stg: i64) -> i64 {
+  let cf: i64 = rd16(fmt, 0);
+  let mut ok: i64 = 0;
+  if cf == 13 { ok = 1; }
+  if cf == 15 { ok = 1; }
+  let c: i64 = check(ok == 1, "fake GetData cf");
+  let mut p: i64 = 0;
+  let mut size: i64 = 64;
+  if cf == 13 {
+    let ln: i64 = lit_copy(buf(B_TMP), "ফেলা-বাংলা-42");
+    let units: i64 = utf8_to_wide(buf(B_TMP), ln, 0);
+    size = (units + 1) * 2;
+    p = std_alloc(size);
+    let w: i64 = utf8_to_wide(buf(B_TMP), ln, p);
+    let z: i64 = wr16(p, units * 2, 0);
+  }
+  if cf == 15 {
+    p = std_alloc(64);
+    let z: i64 = mem_zero(p, 64);
+    let l1: i64 = lit_copy(buf(B_HDROP1), "C:\\pirbaba\\বাংলা.txt");
+    let s1: i64 = sw(S_HDROP1_LEN, l1);
+    let l2: i64 = lit_copy(buf(B_HDROP2), "D:\\note.txt");
+    let s2: i64 = sw(S_HDROP2_LEN, l2);
+    let s3: i64 = sw(S_HDROP_ADDR, p);
+    let s4: i64 = sw(S_HDROP_N, 2);
+  }
+  let handle: i64 = gw(S_NEXT_GLOBAL);
+  let s: i64 = sw(S_NEXT_GLOBAL, handle + 16);
+  let a: i64 = gmem_add(handle, p, 1, size);
+  let b: i64 = wr32(stg, 0, 1);
+  let d: i64 = wr32(stg, 4, 0);
+  let f: i64 = wr64(stg, 8, handle);
+  let g: i64 = wr64(stg, 16, 0);
+  return 0;
+}
+fn do_FakeData_NotImpl() -> i64 { return 0 - 2147467263; }
+
+fn run_ole_script() -> i64 {
+  let c: i64 = check(gw(S_DROP_TARGET) != 0,
+                     "OLE script before Register");
+  let c2: i64 = check(gw(S_FAKE_DATA) != 0,
+                      "fake IDataObject built");
+  let target: i64 = gw(S_DROP_TARGET);
+  let iid: i64 = std_alloc(16);
+  let z: i64 = mem_zero(iid, 16);
+  let i1: i64 = wr8(iid, 0, 34);
+  let i2: i64 = wr8(iid, 1, 1);
+  let i3: i64 = wr8(iid, 8, 192);
+  let i4: i64 = wr8(iid, 15, 70);
+  let ppv: i64 = std_alloc(8);
+  let z2: i64 = wr64(ppv, 0, 0);
+  let hr: i64 = com_call(target, 0, 2, iid, ppv, 0, 0);
+  let c3: i64 = check(hr == 0, "IDropTarget QI hr");
+  let c4: i64 = check(rd64(ppv, 0) == target, "QI ppv");
+  let effect: i64 = std_alloc(4);
+  let z3: i64 = wr32(effect, 0, 0);
+  let pt: i64 = 644245094600;
+  let h1: i64 = com_call(target, 3, 4, gw(S_FAKE_DATA), 1, pt,
+                         effect);
+  let c5: i64 = check(h1 == 0, "DragEnter hr");
+  let c6: i64 = check(rd32(effect, 0) == 1, "DragEnter effect copy");
+  let h2: i64 = com_call(target, 4, 3, 1, pt, effect, 0);
+  let c7: i64 = check(h2 == 0, "DragOver hr");
+  let c8: i64 = check(rd32(effect, 0) == 1, "DragOver effect copy");
+  let h3: i64 = com_call(target, 6, 4, gw(S_FAKE_DATA), 1, pt,
+                         effect);
+  let c9: i64 = check(h3 == 0, "Drop hr");
+  let ca: i64 = check(rd32(effect, 0) == 1, "Drop effect copy");
+  return 0;
+}
+
+// ---- gdi32 stubs ----
+fn present_store(w: i64, h: i64, dx: i64, dy: i64,
+                 pw: i64, po: i64, pb: i64) -> i64 {
+  let s: i64 = sw(S_PRESENT, 1);
+  let a: i64 = sw(S_PRES_W, w);
+  let b: i64 = sw(S_PRES_H, h);
+  let d: i64 = sw(S_PRES_DX, dx);
+  let f: i64 = sw(S_PRES_DY, dy);
+  let g: i64 = sw(S_PRES_PW, pw);
+  let i: i64 = sw(S_PRES_PO, po);
+  let j: i64 = sw(S_PRES_PB, pb);
+  return 1;
+}
+fn do_SetDIBitsToDevice(dc: i64, x: i64, y: i64, w: i64, h: i64,
+    sx: i64, sy: i64, start: i64, lines: i64, bits: i64,
+    bmi: i64, usage: i64) -> i64 {
+  let c: i64 = check(dc == 8193, "present DC");
+  let c2: i64 = check(s32(x) == 0, "present origin x");
+  let c3: i64 = check(s32(y) == 0, "present origin y");
+  let c4: i64 = check(s32(sx) == 0, "present src x");
+  let c5: i64 = check(s32(sy) == 0, "present src y");
+  let c6: i64 = check(s32(start) == 0, "present start scan");
+  let c7: i64 = check(s32(usage) == 0, "DIB_RGB_COLORS");
+  let ww: i64 = s32(w);
+  let hh: i64 = s32(h);
+  let c8: i64 = check(rd32(bmi, 0) == 40, "BITMAPINFOHEADER size");
+  let c9: i64 = check(s32(rd32(bmi, 4)) == ww, "BITMAPINFOHEADER w");
+  let ca: i64 = check(s32(rd32(bmi, 8)) == 0 - hh,
+                      "BITMAPINFOHEADER top-down");
+  let cb: i64 = check(rd16(bmi, 12) == 1, "DIB planes");
+  let cc: i64 = check(rd16(bmi, 14) == 32, "DIB 32bpp");
+  let cd: i64 = check(rd32(bmi, 16) == 0, "BI_RGB");
+  let pw: i64 = rd32(bits, (10 * ww + 10) * 4);
+  let po: i64 = rd32(bits, (50 * ww + 40) * 4);
+  let pb: i64 = rd32(bits, (319 * ww + 479) * 4);
+  let ps: i64 = present_store(ww, hh, 0, 0, pw, po, pb);
+  return lines;
+}
+fn do_CreateCompatibleDC(dc: i64) -> i64 { return 8194; }
+fn do_CreateDIBSection(dc: i64, bmi: i64, usage: i64, bits: i64,
+                       section: i64, offset: i64) -> i64 {
+  let c: i64 = check(dc == 8194, "CreateDIBSection dc");
+  let c2: i64 = check(s32(usage) == 0, "CreateDIBSection usage");
+  let bih: i64 = s32(rd32(bmi, 8));
+  let c3: i64 = check(rd32(bmi, 0) == 40, "DIB header size");
+  let c4: i64 = check(bih != 0, "DIB height nonzero");
+  let mut absh: i64 = bih;
+  if absh < 0 { absh = 0 - absh; }
+  let c5: i64 = check(bih == 0 - absh, "DIB top-down header");
+  let c6: i64 = check(rd16(bmi, 12) == 1, "DIB planes");
+  let c7: i64 = check(rd16(bmi, 14) == 32, "DIB 32bpp");
+  let w: i64 = s32(rd32(bmi, 4));
+  let h: i64 = 0 - bih;
+  let p: i64 = std_alloc(w * h * 4);
+  let z: i64 = mem_zero(p, w * h * 4);
+  let s1: i64 = sw(S_DIB_PTR, p);
+  let s2: i64 = sw(S_DIB_W, w);
+  let s3: i64 = sw(S_DIB_H, h);
+  let a: i64 = wr64(bits, 0, p);
+  return 12289;
+}
+fn do_SelectObject(dc: i64, obj: i64) -> i64 { return 12288; }
+fn do_StretchBlt(dst: i64, x: i64, y: i64, w: i64, h: i64,
+    src: i64, sx: i64, sy: i64, swd: i64, sh: i64,
+    rop: i64) -> i64 {
+  let c: i64 = check(dst == 8193, "StretchBlt dst DC");
+  let c2: i64 = check(src == 8194, "StretchBlt src DC");
+  let c3: i64 = check(s32(rop) == 13369376, "SRCCOPY");
+  let c4: i64 = check(s32(sx) == 0, "StretchBlt src origin x");
+  let c5: i64 = check(s32(sy) == 0, "StretchBlt src origin y");
+  let fw: i64 = gw(S_DIB_W);
+  let fh: i64 = gw(S_DIB_H);
+  let c6: i64 = check(s32(swd) == fw, "StretchBlt src width");
+  let c7: i64 = check(s32(sh) == fh, "StretchBlt src height");
+  let data: i64 = gw(S_DIB_PTR);
+  let pw: i64 = rd32(data, (10 * fw + 10) * 4);
+  let po: i64 = rd32(data, (50 * fw + 40) * 4);
+  let pb: i64 = rd32(data, ((fh - 1) * fw + (fw - 1)) * 4);
+  let ps: i64 = present_store(s32(w), s32(h), s32(x), s32(y),
+                              pw, po, pb);
+  return 1;
+}
+fn do_SetStretchBltMode(dc: i64, mode: i64) -> i64 {
+  let c: i64 = check(s32(mode) == 4, "HALFTONE");
+  return 3;
+}
+fn do_SetBrushOrgEx(dc: i64, x: i64, y: i64, point: i64) -> i64 {
+  return 1;
+}
+fn do_PatBlt(dc: i64, x: i64, y: i64, w: i64, h: i64,
+             rop: i64) -> i64 {
+  let c: i64 = check(s32(rop) == 66, "BLACKNESS");
+  return 1;
+}
+fn do_GdiFlush() -> i64 { return 1; }
+fn do_DeleteObject(obj: i64) -> i64 {
+  let c: i64 = check(obj == 12289, "DeleteObject hbitmap");
+  return 1;
+}
+fn do_DeleteDC(dc: i64) -> i64 {
+  let c: i64 = check(dc == 8194, "DeleteDC memdc");
+  return 1;
+}
+
+// Dispatch: name -> do_* stub. Args were copied to B_ARGS
+// by dispatch_entry; copy to locals first so nested
+// stub calls (wndproc/COM re-entry) cannot clobber them.
+fn handle_call(off: i64, len: i64) -> i64 {
+  let a1: i64 = rd64(buf(B_ARGS), 0);
+  let a2: i64 = rd64(buf(B_ARGS), 8);
+  let a3: i64 = rd64(buf(B_ARGS), 16);
+  let a4: i64 = rd64(buf(B_ARGS), 24);
+  let a5: i64 = rd64(buf(B_ARGS), 32);
+  let a6: i64 = rd64(buf(B_ARGS), 40);
+  let a7: i64 = rd64(buf(B_ARGS), 48);
+  let a8: i64 = rd64(buf(B_ARGS), 56);
+  let a9: i64 = rd64(buf(B_ARGS), 64);
+  let a10: i64 = rd64(buf(B_ARGS), 72);
+  let a11: i64 = rd64(buf(B_ARGS), 80);
+  let a12: i64 = rd64(buf(B_ARGS), 88);
+  if bytes_eq(blob_ptr(off), len, "GetModuleHandleW") == 1 {
+    return do_GetModuleHandleW(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "VirtualAlloc") == 1 {
+    return do_VirtualAlloc(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "VirtualFree") == 1 {
+    return do_VirtualFree(a1, a2, a3);
+  }
+  if bytes_eq(blob_ptr(off), len, "GlobalAlloc") == 1 {
+    return do_GlobalAlloc(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "GlobalLock") == 1 {
+    return do_GlobalLock(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "GlobalUnlock") == 1 {
+    return do_GlobalUnlock(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "GlobalFree") == 1 {
+    return do_GlobalFree(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "MultiByteToWideChar") == 1 {
+    return do_MultiByteToWideChar(a1, a2, a3, a4, a5, a6);
+  }
+  if bytes_eq(blob_ptr(off), len, "WideCharToMultiByte") == 1 {
+    return do_WideCharToMultiByte(a1, a2, a3, a4, a5, a6, a7, a8);
+  }
+  if bytes_eq(blob_ptr(off), len, "Sleep") == 1 {
+    return do_Sleep(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "GetTickCount64") == 1 {
+    return do_GetTickCount64();
+  }
+  if bytes_eq(blob_ptr(off), len, "LoadLibraryW") == 1 {
+    return do_LoadLibraryW(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "GetProcAddress") == 1 {
+    return do_GetProcAddress(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "GetDpiForWindow") == 1 {
+    return do_GetDpiForWindow(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "GetDeviceCaps") == 1 {
+    return do_GetDeviceCaps(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "RegisterClassExW") == 1 {
+    return do_RegisterClassExW(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "LoadCursorW") == 1 {
+    return do_LoadCursorW(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "LoadIconW") == 1 {
+    return do_LoadIconW(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "AdjustWindowRectEx") == 1 {
+    return do_AdjustWindowRectEx(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "CreateWindowExW") == 1 {
+    return do_CreateWindowExW(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+  }
+  if bytes_eq(blob_ptr(off), len, "ShowWindow") == 1 {
+    return do_ShowWindow(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "UpdateWindow") == 1 {
+    return do_UpdateWindow(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "DestroyWindow") == 1 {
+    return do_DestroyWindow(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "DefWindowProcW") == 1 {
+    return do_DefWindowProcW(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "SetTimer") == 1 {
+    return do_SetTimer(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "KillTimer") == 1 {
+    return do_KillTimer(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "SetCursor") == 1 {
+    return do_SetCursor(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "SetWindowTextW") == 1 {
+    return do_SetWindowTextW(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "PostQuitMessage") == 1 {
+    return do_PostQuitMessage(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "PeekMessageW") == 1 {
+    return do_PeekMessageW(a1, a2, a3, a4, a5);
+  }
+  if bytes_eq(blob_ptr(off), len, "TranslateMessage") == 1 {
+    return do_TranslateMessage(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "DispatchMessageW") == 1 {
+    return do_DispatchMessageW(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "GetDC") == 1 {
+    return do_GetDC(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "ReleaseDC") == 1 {
+    return do_ReleaseDC(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "BeginPaint") == 1 {
+    return do_BeginPaint(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "EndPaint") == 1 {
+    return do_EndPaint(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "GetClientRect") == 1 {
+    return do_GetClientRect(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "ScreenToClient") == 1 {
+    return do_ScreenToClient(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "OpenClipboard") == 1 {
+    return do_OpenClipboard(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "CloseClipboard") == 1 {
+    return do_CloseClipboard();
+  }
+  if bytes_eq(blob_ptr(off), len, "EmptyClipboard") == 1 {
+    return do_EmptyClipboard();
+  }
+  if bytes_eq(blob_ptr(off), len, "SetClipboardData") == 1 {
+    return do_SetClipboardData(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "GetClipboardData") == 1 {
+    return do_GetClipboardData(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "CreateMenu") == 1 {
+    return do_CreateMenu();
+  }
+  if bytes_eq(blob_ptr(off), len, "CreatePopupMenu") == 1 {
+    return do_CreatePopupMenu();
+  }
+  if bytes_eq(blob_ptr(off), len, "AppendMenuW") == 1 {
+    return do_AppendMenuW(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "SetMenu") == 1 {
+    return do_SetMenu(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "DrawMenuBar") == 1 {
+    return do_DrawMenuBar(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "CheckMenuItem") == 1 {
+    return do_CheckMenuItem(a1, a2, a3);
+  }
+  if bytes_eq(blob_ptr(off), len, "EnableMenuItem") == 1 {
+    return do_EnableMenuItem(a1, a2, a3);
+  }
+  if bytes_eq(blob_ptr(off), len, "DestroyMenu") == 1 {
+    return do_DestroyMenu(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "ImmGetContext") == 1 {
+    return do_ImmGetContext(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "ImmReleaseContext") == 1 {
+    return do_ImmReleaseContext(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "ImmGetCompositionStringW") == 1 {
+    return do_ImmGetCompositionStringW(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "ImmSetCompositionWindow") == 1 {
+    return do_ImmSetCompositionWindow(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "OleInitialize") == 1 {
+    return do_OleInitialize(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "OleUninitialize") == 1 {
+    return do_OleUninitialize();
+  }
+  if bytes_eq(blob_ptr(off), len, "RegisterDragDrop") == 1 {
+    return do_RegisterDragDrop(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "RevokeDragDrop") == 1 {
+    return do_RevokeDragDrop(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "DoDragDrop") == 1 {
+    return do_DoDragDrop(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "ReleaseStgMedium") == 1 {
+    return do_ReleaseStgMedium(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "DragAcceptFiles") == 1 {
+    return do_DragAcceptFiles(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "DragQueryFileW") == 1 {
+    return do_DragQueryFileW(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "DragQueryPoint") == 1 {
+    return do_DragQueryPoint(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "DragFinish") == 1 {
+    return do_DragFinish(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "FakeData_QueryInterface") == 1 {
+    return do_FakeData_QueryInterface(a1, a2, a3);
+  }
+  if bytes_eq(blob_ptr(off), len, "FakeData_AddRef") == 1 {
+    return do_FakeData_AddRef(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "FakeData_Release") == 1 {
+    return do_FakeData_Release(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "FakeData_GetData") == 1 {
+    return do_FakeData_GetData(a1, a2, a3);
+  }
+  if bytes_eq(blob_ptr(off), len, "FakeData_QueryGetData") == 1 {
+    return do_FakeData_QueryGetData(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "FakeData_NotImpl") == 1 {
+    return do_FakeData_NotImpl();
+  }
+  if bytes_eq(blob_ptr(off), len, "SetDIBitsToDevice") == 1 {
+    return do_SetDIBitsToDevice(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+  }
+  if bytes_eq(blob_ptr(off), len, "CreateCompatibleDC") == 1 {
+    return do_CreateCompatibleDC(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "CreateDIBSection") == 1 {
+    return do_CreateDIBSection(a1, a2, a3, a4, a5, a6);
+  }
+  if bytes_eq(blob_ptr(off), len, "SelectObject") == 1 {
+    return do_SelectObject(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "StretchBlt") == 1 {
+    return do_StretchBlt(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+  }
+  if bytes_eq(blob_ptr(off), len, "SetStretchBltMode") == 1 {
+    return do_SetStretchBltMode(a1, a2);
+  }
+  if bytes_eq(blob_ptr(off), len, "SetBrushOrgEx") == 1 {
+    return do_SetBrushOrgEx(a1, a2, a3, a4);
+  }
+  if bytes_eq(blob_ptr(off), len, "PatBlt") == 1 {
+    return do_PatBlt(a1, a2, a3, a4, a5, a6);
+  }
+  if bytes_eq(blob_ptr(off), len, "GdiFlush") == 1 {
+    return do_GdiFlush();
+  }
+  if bytes_eq(blob_ptr(off), len, "DeleteObject") == 1 {
+    return do_DeleteObject(a1);
+  }
+  if bytes_eq(blob_ptr(off), len, "DeleteDC") == 1 {
+    return do_DeleteDC(a1);
+  }
+  let e1: i64 = eprint("FAIL: no Win32 stub for ");
+  let e2: i64 = std_write_all(2, blob_ptr(off), len);
+  let e3: i64 = eprintln("");
+  let e4: i64 = fail_exit();
+  return 0;
+}
+
+// SysV callback entered from the Win64 trampolines:
+// (id, a1..a11) in regs/stack, a12 in the stub-page slot.
+fn dispatch_entry(id: i64, a1: i64, a2: i64, a3: i64,
+    a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64,
+    a10: i64, a11: i64) -> i64 {
+  let a12: i64 = rd64(gw(S_A12_SLOT), 0);
+  let w1: i64 = wr64(buf(B_ARGS), 0, a1);
+  let w2: i64 = wr64(buf(B_ARGS), 8, a2);
+  let w3: i64 = wr64(buf(B_ARGS), 16, a3);
+  let w4: i64 = wr64(buf(B_ARGS), 24, a4);
+  let w5: i64 = wr64(buf(B_ARGS), 32, a5);
+  let w6: i64 = wr64(buf(B_ARGS), 40, a6);
+  let w7: i64 = wr64(buf(B_ARGS), 48, a7);
+  let w8: i64 = wr64(buf(B_ARGS), 56, a8);
+  let w9: i64 = wr64(buf(B_ARGS), 64, a9);
+  let w10: i64 = wr64(buf(B_ARGS), 72, a10);
+  let w11: i64 = wr64(buf(B_ARGS), 80, a11);
+  let w12: i64 = wr64(buf(B_ARGS), 88, a12);
+  let e: i64 = buf(B_IDN) + id * 16;
+  let off: i64 = rd64(e, 0);
+  let len: i64 = rd64(e, 8);
+  if gw(S_DEBUG) == 1 {
+    let p1: i64 = print("stub call ");
+    let p2: i64 = std_write_all(1, blob_ptr(off), len);
+    let p3: i64 = print(" [");
+    let ph0: i64 = print_hex(a1);
+    let pc: i64 = print(", ");
+    let ph1: i64 = print_hex(a2);
+    let pc: i64 = print(", ");
+    let ph2: i64 = print_hex(a3);
+    let pc: i64 = print(", ");
+    let ph3: i64 = print_hex(a4);
+    let pc: i64 = print(", ");
+    let ph4: i64 = print_hex(a5);
+    let p4: i64 = println("]");
+  }
+  let r: i64 = record_call(off, len);
+  return handle_call(off, len);
+}
+
+// ---- asm stub generation ----
+fn emit8(page: i64, off: i64, pos: i64, b: i64) -> i64 {
+  let w: i64 = wr8(page + off, pos, b);
+  return pos + 1;
+}
+fn emit32(page: i64, off: i64, pos: i64, v: i64) -> i64 {
+  let mut p: i64 = pos;
+  p = emit8(page, off, p, v & 255);
+  p = emit8(page, off, p, (v >> 8) & 255);
+  p = emit8(page, off, p, (v >> 16) & 255);
+  p = emit8(page, off, p, (v >> 24) & 255);
+  return p;
+}
+fn emit64(page: i64, off: i64, pos: i64, v: i64) -> i64 {
+  let mut p: i64 = emit32(page, off, pos, v);
+  p = emit32(page, off, p, v >> 32);
+  return p;
+}
+// Win64 entry -> SysV callback(id, a1..a11) + a12 slot -> ret.
+// Byte template ported from platform_verify.py, plus the a12
+// store (48 8b 44 24 30 / 48 89 05 disp32) explained above.
+fn win64_trampoline(page: i64, off: i64, ident: i64,
+                    cb: i64) -> i64 {
+  let mut p: i64 = 0;
+  p = emit8(page, off, p, 87);
+  p = emit8(page, off, p, 86);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 131);
+  p = emit8(page, off, p, 236);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 73);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 202);
+  p = emit8(page, off, p, 76);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 193);
+  p = emit8(page, off, p, 77);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 200);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 139);
+  p = emit8(page, off, p, 132);
+  p = emit8(page, off, p, 36);
+  p = emit32(page, off, p, 128);
+  p = emit8(page, off, p, 73);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 193);
+  p = emit8(page, off, p, 76);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 214);
+  let mut i: i64 = 0;
+  while i < 7 {
+    p = emit8(page, off, p, 72);
+    p = emit8(page, off, p, 139);
+    p = emit8(page, off, p, 132);
+    p = emit8(page, off, p, 36);
+    p = emit32(page, off, p, 136 + i * 8);
+    p = emit8(page, off, p, 72);
+    p = emit8(page, off, p, 137);
+    p = emit8(page, off, p, 68);
+    p = emit8(page, off, p, 36);
+    p = emit8(page, off, p, i * 8);
+    i = i + 1;
+  }
+  // mov rax,[rsp+48] (copied a12); mov [rip+disp],rax
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 139);
+  p = emit8(page, off, p, 68);
+  p = emit8(page, off, p, 36);
+  p = emit8(page, off, p, 48);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 5);
+  let disp: i64 = gw(S_A12_SLOT) - (page + off + p + 4);
+  p = emit32(page, off, p, disp);
+  p = emit8(page, off, p, 191);
+  p = emit32(page, off, p, ident);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 184);
+  p = emit64(page, off, p, cb);
+  p = emit8(page, off, p, 255);
+  p = emit8(page, off, p, 208);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 131);
+  p = emit8(page, off, p, 196);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 94);
+  p = emit8(page, off, p, 95);
+  p = emit8(page, off, p, 195);
+  return page + off;
+}
+// call_wndproc(proc, hwnd, msg, wp, lp) SysV -> Win64.
+fn sysv_to_win64_helper(page: i64, off: i64) -> i64 {
+  let mut p: i64 = 0;
+  p = emit8(page, off, p, 77);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 193);
+  p = emit8(page, off, p, 73);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 200);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 241);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 248);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 131);
+  p = emit8(page, off, p, 236);
+  p = emit8(page, off, p, 40);
+  p = emit8(page, off, p, 255);
+  p = emit8(page, off, p, 208);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 131);
+  p = emit8(page, off, p, 196);
+  p = emit8(page, off, p, 40);
+  p = emit8(page, off, p, 195);
+  return page + off;
+}
+// call_com5(proc, a, b, c, d, e) SysV -> Win64 (COM
+// DragEnter/Drop: this, data, keys, POINTL, effect*).
+fn com5_helper(page: i64, off: i64) -> i64 {
+  let mut p: i64 = 0;
+  p = emit8(page, off, p, 77);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 202);
+  p = emit8(page, off, p, 77);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 193);
+  p = emit8(page, off, p, 73);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 200);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 241);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 248);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 131);
+  p = emit8(page, off, p, 236);
+  p = emit8(page, off, p, 40);
+  p = emit8(page, off, p, 76);
+  p = emit8(page, off, p, 137);
+  p = emit8(page, off, p, 84);
+  p = emit8(page, off, p, 36);
+  p = emit8(page, off, p, 32);
+  p = emit8(page, off, p, 255);
+  p = emit8(page, off, p, 208);
+  p = emit8(page, off, p, 72);
+  p = emit8(page, off, p, 131);
+  p = emit8(page, off, p, 196);
+  p = emit8(page, off, p, 40);
+  p = emit8(page, off, p, 195);
+  return page + off;
+}
+fn mmap_at(addr: i64, size: i64) -> i64 {
+  let mut p: i64 = 0;
+  unsafe {
+    p = syscall6(9, addr, size, 7, 34, 0 - 1, 0);
+  }
+  if p < 0 {
+    if p > 0 - 4096 {
+      let a: i64 = eprint("FAIL: mmap failed errno=");
+      let b: i64 = eprint_i64(0 - p);
+      let d: i64 = eprintln("");
+      let x: i64 = fail_exit();
+    }
+  }
+  return p;
+}
+
+// ---- PE parsing ----
+fn pf8(o: i64) -> i64 { return rd8(gw(S_FILE_PTR), o); }
+fn pf16(o: i64) -> i64 { return rd16(gw(S_FILE_PTR), o); }
+fn pf32(o: i64) -> i64 { return rd32(gw(S_FILE_PTR), o); }
+fn pf64(o: i64) -> i64 { return rd64(gw(S_FILE_PTR), o); }
+fn rva2off(rva: i64) -> i64 {
+  let n: i64 = gw(S_SECT_N);
+  let mut i: i64 = 0;
+  while i < n {
+    let e: i64 = buf(B_SECT) + i * 32;
+    let vaddr: i64 = rd64(e, 0);
+    let vsize: i64 = rd64(e, 8);
+    let rawptr: i64 = rd64(e, 16);
+    let rawsize: i64 = rd64(e, 24);
+    let mut span: i64 = vsize;
+    if rawsize > span { span = rawsize; }
+    if rva >= vaddr {
+      if rva < vaddr + span { return rawptr + (rva - vaddr); }
+    }
+    i = i + 1;
+  }
+  let a: i64 = eprint("FAIL: rva ");
+  let b: i64 = eprint_i64(rva);
+  let d: i64 = eprintln(" not in any section");
+  let x: i64 = fail_exit();
+  return 0;
+}
+fn file_cstr_len(off: i64) -> i64 {
+  let mut n: i64 = 0;
+  while pf8(off + n) != 0 { n = n + 1; }
+  return n;
+}
+fn import_exists(lit: &str) -> i64 {
+  let n: i64 = gw(S_IMP_N);
+  let mut i: i64 = 0;
+  while i < n {
+    let e: i64 = buf(B_IMP) + i * 40;
+    if bytes_eq(blob_ptr(rd64(e, 16)), rd64(e, 24), lit) == 1 {
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn check_import(lit: &str) -> i64 {
+  if import_exists(lit) == 0 {
+    let a: i64 = eprint("FAIL: import ");
+    let b: i64 = eprint(lit);
+    let d: i64 = eprintln(" present");
+    let x: i64 = fail_exit();
+  }
+  return 1;
+}
+fn dll_exists(lit: &str) -> i64 {
+  let n: i64 = gw(S_IMP_N);
+  let mut i: i64 = 0;
+  while i < n {
+    let e: i64 = buf(B_IMP) + i * 40;
+    if bytes_eq(blob_ptr(rd64(e, 0)), rd64(e, 8), lit) == 1 {
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn blob_add_lit(lit: &str) -> i64 {
+  unsafe { return blob_add(str_ptr(lit), lit.len()); }
+}
+fn id_set(id: i64, off: i64, len: i64) -> i64 {
+  let c: i64 = check(id < 1024, "stub id overflow");
+  let e: i64 = buf(B_IDN) + id * 16;
+  let a: i64 = wr64(e, 0, off);
+  let b: i64 = wr64(e, 8, len);
+  let s: i64 = sw(S_ID_N, gw(S_ID_N) + 1);
+  return id;
+}
+// Register one dynamic (ole32/shell32) proc; returns next off.
+fn dyn_add(lit: &str, page: i64, off: i64, cb: i64) -> i64 {
+  let noff: i64 = blob_add_lit(lit);
+  let id: i64 = gw(S_ID_N) + 100;
+  let s: i64 = id_set(id, noff, lit.len());
+  let addr: i64 = win64_trampoline(page, off, id, cb);
+  let n: i64 = gw(S_DYN_N);
+  let e: i64 = buf(B_DYN) + n * 24;
+  let a: i64 = wr64(e, 0, noff);
+  let b: i64 = wr64(e, 8, lit.len());
+  let d: i64 = wr64(e, 16, addr);
+  let s2: i64 = sw(S_DYN_N, n + 1);
+  return off + 256;
+}
+fn fake_slot(vtbl: i64, slot: i64, lit: &str, page: i64,
+             off: i64, cb: i64) -> i64 {
+  let noff: i64 = blob_add_lit(lit);
+  let id: i64 = gw(S_ID_N) + 200;
+  let s: i64 = id_set(id, noff, lit.len());
+  let addr: i64 = win64_trampoline(page, off, id, cb);
+  let a: i64 = wr64(vtbl, slot * 8, addr);
+  return off + 256;
+}
+
+fn pe_parse() -> i64 {
+  let c: i64 = check(pf8(0) == 77, "MZ magic");
+  let c2: i64 = check(pf8(1) == 90, "MZ magic");
+  let peoff: i64 = pf32(60);
+  let c3: i64 = check(pf8(peoff) == 80, "PE signature");
+  let c4: i64 = check(pf8(peoff + 1) == 69, "PE signature");
+  let c5: i64 = check(pf8(peoff + 2) == 0, "PE signature");
+  let c6: i64 = check(pf8(peoff + 3) == 0, "PE signature");
+  let machine: i64 = pf16(peoff + 4);
+  let nsects: i64 = pf16(peoff + 6);
+  let c7: i64 = check(machine == 34404, "machine x86-64");
+  let opt: i64 = peoff + 24;
+  let s1: i64 = sw(S_ENTRY_RVA, pf32(opt + 16));
+  let s2: i64 = sw(S_IMAGE_BASE, pf64(opt + 24));
+  let s3: i64 = sw(S_SIZE_IMAGE, pf32(opt + 56));
+  let s4: i64 = sw(S_HDR_SIZE, pf32(opt + 60));
+  let imp_rva: i64 = pf32(opt + 120);
+  let c8: i64 = check(imp_rva != 0, "import directory present");
+  let soff: i64 = opt + pf16(peoff + 20);
+  let s5: i64 = sw(S_SECT_N, nsects);
+  let mut i: i64 = 0;
+  while i < nsects {
+    let so: i64 = soff + i * 40;
+    let e: i64 = buf(B_SECT) + i * 32;
+    let a: i64 = wr64(e, 0, pf32(so + 12));
+    let b: i64 = wr64(e, 8, pf32(so + 8));
+    let d: i64 = wr64(e, 16, pf32(so + 20));
+    let f: i64 = wr64(e, 24, pf32(so + 16));
+    i = i + 1;
+  }
+  let mut desc: i64 = rva2off(imp_rva);
+  let mut go: i64 = 1;
+  while go == 1 {
+    let oft: i64 = pf32(desc);
+    let name_rva: i64 = pf32(desc + 12);
+    let ft: i64 = pf32(desc + 16);
+    if oft == 0 {
+      if name_rva == 0 {
+        if ft == 0 { go = 0; }
+      }
+    }
+    if go == 1 {
+      let dll_off: i64 = rva2off(name_rva);
+      let dll_len: i64 = file_cstr_len(dll_off);
+      let dll_blob: i64 = blob_add(gw(S_FILE_PTR) + dll_off,
+                                   dll_len);
+      let mut thunk_rva: i64 = oft;
+      if thunk_rva == 0 { thunk_rva = ft; }
+      let mut j: i64 = 0;
+      let mut go2: i64 = 1;
+      while go2 == 1 {
+        let val: i64 = pf64(rva2off(thunk_rva) + j * 8);
+        if val == 0 { go2 = 0; }
+        if go2 == 1 {
+          if val >= 0 {
+            let noff: i64 = rva2off(val & 2147483647) + 2;
+            let nlen: i64 = file_cstr_len(noff);
+            let nblob: i64 = blob_add(gw(S_FILE_PTR) + noff,
+                                      nlen);
+            let n: i64 = gw(S_IMP_N);
+            let cc: i64 = check(n < 256, "imports overflow");
+            let e: i64 = buf(B_IMP) + n * 40;
+            let a: i64 = wr64(e, 0, dll_blob);
+            let b: i64 = wr64(e, 8, dll_len);
+            let d: i64 = wr64(e, 16, nblob);
+            let f: i64 = wr64(e, 24, nlen);
+            let g: i64 = wr64(e, 32, ft + j * 8);
+            let s6: i64 = sw(S_IMP_N, n + 1);
+          }
+          j = j + 1;
+        }
+      }
+      desc = desc + 20;
+    }
+  }
+  // Import DLL set must be exactly the four expected.
+  let d1: i64 = check(dll_exists("gdi32.dll") == 1, "import DLLs");
+  let d2: i64 = check(dll_exists("imm32.dll") == 1, "import DLLs");
+  let d3: i64 = check(dll_exists("kernel32.dll") == 1, "import DLLs");
+  let d4: i64 = check(dll_exists("user32.dll") == 1, "import DLLs");
+  let n: i64 = gw(S_IMP_N);
+  let mut k: i64 = 0;
+  while k < n {
+    let e: i64 = buf(B_IMP) + k * 40;
+    let off: i64 = rd64(e, 0);
+    let len: i64 = rd64(e, 8);
+    let mut ok: i64 = 0;
+    if bytes_eq(blob_ptr(off), len, "gdi32.dll") == 1 { ok = 1; }
+    if bytes_eq(blob_ptr(off), len, "imm32.dll") == 1 { ok = 1; }
+    if bytes_eq(blob_ptr(off), len, "kernel32.dll") == 1 { ok = 1; }
+    if bytes_eq(blob_ptr(off), len, "user32.dll") == 1 { ok = 1; }
+    let cc: i64 = check(ok == 1, "import DLLs");
+    k = k + 1;
+  }
+  let i1: i64 = check_import("RegisterClassExW");
+  let i2: i64 = check_import("CreateWindowExW");
+  let i3: i64 = check_import("PeekMessageW");
+  let i4: i64 = check_import("DispatchMessageW");
+  let i5: i64 = check_import("StretchBlt");
+  let i6: i64 = check_import("CreateDIBSection");
+  let i7: i64 = check_import("SetTimer");
+  let i8: i64 = check_import("ImmGetCompositionStringW");
+  let i9: i64 = check_import("ExitProcess");
+  let ia: i64 = check_import("GetProcAddress");
+  let ib: i64 = check_import("GetDeviceCaps");
+  let ic: i64 = check_import("LoadLibraryW");
+  let idd: i64 = check_import("CreateMenu");
+  let ie: i64 = check_import("AppendMenuW");
+  let iff: i64 = check_import("SetMenu");
+  let ig: i64 = check_import("CheckMenuItem");
+  let ih: i64 = check_import("EnableMenuItem");
+  let c9: i64 = check(import_exists("GetDpiForWindow") == 0,
+    "GetDpiForWindow must stay dynamic (no 1607 floor)");
+  return 0;
+}
+
+fn menu_checks() -> i64 {
+  let c: i64 = check(gw(S_MAPP_N) == 6, "menu appends count");
+  // (flags, id, label) sequence, labels in the blob
+  let mut i: i64 = 0;
+  while i < 6 {
+    let e: i64 = buf(B_MAPP) + i * 40;
+    let flags: i64 = rd64(e, 8);
+    let mid: i64 = rd64(e, 16);
+    let loff: i64 = rd64(e, 24);
+    let llen: i64 = rd64(e, 32);
+    if i == 0 {
+      let a: i64 = check(flags == 16, "menu append 0 flags");
+      let b: i64 = check(mid == 32784, "menu append 0 id");
+      let d: i64 = check(bytes_eq(blob_ptr(loff), llen, "ফাইল") == 1,
+                         "menu append 0 label");
+    }
+    if i == 1 {
+      let a: i64 = check(flags == 0, "menu append 1 flags");
+      let b: i64 = check(mid == 1, "menu append 1 id");
+      let d: i64 = check(bytes_eq(blob_ptr(loff), llen, "খোলো") == 1,
+                         "menu append 1 label");
+    }
+    if i == 2 {
+      let a: i64 = check(flags == 2048, "menu append 2 flags");
+      let b: i64 = check(mid == 0, "menu append 2 id");
+      let d: i64 = check(llen == 0 - 1, "menu append 2 label None");
+    }
+    if i == 3 {
+      let a: i64 = check(flags == 0, "menu append 3 flags");
+      let b: i64 = check(mid == 2, "menu append 3 id");
+      let d: i64 = check(bytes_eq(blob_ptr(loff), llen, "বন্ধ") == 1,
+                         "menu append 3 label");
+    }
+    if i == 4 {
+      let a: i64 = check(flags == 16, "menu append 4 flags");
+      let b: i64 = check(mid == 32785, "menu append 4 id");
+      let d: i64 = check(bytes_eq(blob_ptr(loff), llen, "সম্পাদনা") == 1,
+                         "menu append 4 label");
+    }
+    if i == 5 {
+      let a: i64 = check(flags == 0, "menu append 5 flags");
+      let b: i64 = check(mid == 3, "menu append 5 id");
+      let d: i64 = check(bytes_eq(blob_ptr(loff), llen, "টিক") == 1,
+                         "menu append 5 label");
+    }
+    i = i + 1;
+  }
+  let c2: i64 = check(gw(S_MENU_ROOT) == 32769, "SetMenu root");
+  let mut found_chk: i64 = 0;
+  let mut found_ena: i64 = 0;
+  let mut j: i64 = 0;
+  while j < gw(S_MCHK_N) {
+    let e: i64 = buf(B_MCHK) + j * 24;
+    if rd64(e, 0) == 32769 {
+      if rd64(e, 8) == 3 {
+        if rd64(e, 16) == 8 { found_chk = 1; }
+      }
+    }
+    j = j + 1;
+  }
+  j = 0;
+  while j < gw(S_MENA_N) {
+    let e: i64 = buf(B_MENA) + j * 24;
+    if rd64(e, 0) == 32769 {
+      if rd64(e, 8) == 3 {
+        if rd64(e, 16) == 1 { found_ena = 1; }
+      }
+    }
+    j = j + 1;
+  }
+  let c3: i64 = check(found_chk == 1, "CheckMenuItem MF_CHECKED");
+  let c4: i64 = check(found_ena == 1, "EnableMenuItem MF_GRAYED");
+  let c5: i64 = check(gw(S_OLE_DONE) == 1, "OLE drag script ran");
+  let c6: i64 = check(bytes_eq(buf(B_DRAG), gw(S_DRAG_LEN),
+                               "টানা-লেখা-42") == 1, "DoDragDrop payload");
+  let c7: i64 = check(gw(S_RELEASED_MEDIUMS) >= 2,
+                      "ReleaseStgMedium pairing");
+  return 0;
+}
+
+fn post_checks(expected: i64, got: i64) -> i64 {
+  if got != expected {
+    let a: i64 = eprint("FAIL: ExitProcess(");
+    let b: i64 = eprint_i64(got);
+    let d: i64 = eprint(") expected ");
+    let f: i64 = eprint_i64(expected);
+    let g: i64 = eprintln("");
+    let x: i64 = fail_exit();
+  }
+  let c1: i64 = check(call_index("RegisterClassExW")
+                      < call_index("CreateWindowExW"),
+                      "register before create");
+  let c2: i64 = check(bytes_eq(buf(B_TITLE), gw(S_TITLE_LEN),
+                               "Hello Pirbaba GUI") == 1, "window title");
+  let c3: i64 = check(gw(S_PRESENT) == 1, "present called");
+  let w: i64 = gw(S_PRES_W);
+  let h: i64 = gw(S_PRES_H);
+  let mut dims_ok: i64 = 0;
+  if w == 480 { if h == 320 { dims_ok = 1; } }
+  if w == 600 { if h == 400 { dims_ok = 1; } }
+  let c4: i64 = check(dims_ok == 1, "present dest dims");
+  if w == 600 {
+    if h == 400 {
+      let c5: i64 = check(gw(S_PRES_DX) == 20, "letterbox offset x");
+      let c6: i64 = check(gw(S_PRES_DY) == 0, "letterbox offset y");
+    }
+  }
+  let c7: i64 = check(gw(S_PRES_PW) == 4294967295,
+                      "pixel(10,10) white");
+  let c8: i64 = check(gw(S_PRES_PO) == 4294934528,
+                      "pixel(40,50) orange");
+  let c9: i64 = check(bytes_eq(buf(B_CLIP), gw(S_CLIP_LEN),
+                               "pirbaba-win32-42") == 1,
+                      "clipboard round-trip");
+  let n1: i64 = check_called("BeginPaint");
+  let n2: i64 = check_called("EndPaint");
+  let n3: i64 = check_called("DestroyWindow");
+  let n4: i64 = check_called("PostQuitMessage");
+  if gw(S_NO_DPI) == 1 {
+    let n5: i64 = check_called("GetDeviceCaps");
+  }
+  if gw(S_NO_DPI) == 0 {
+    let n5: i64 = check_called("GetDpiForWindow");
+  }
+  let n6: i64 = check_called("SetClipboardData");
+  let n7: i64 = check_called("GetClipboardData");
+  let n8: i64 = check_called("ScreenToClient");
+  let n9: i64 = check_called("CreateDIBSection");
+  let na: i64 = check_called("StretchBlt");
+  let nb: i64 = check_called("DeleteObject");
+  let nc: i64 = check_called("DeleteDC");
+  let c10: i64 = check(call_index("DeleteObject")
+                       < call_index("DeleteDC"),
+                       "DIB cleanup order");
+  let c11: i64 = check(call_index("DeleteDC")
+                       < call_index("DestroyWindow"),
+                       "DIB cleanup order");
+  let o1: i64 = check_called("LoadLibraryW");
+  let o2: i64 = check_called("OleInitialize");
+  let o3: i64 = check_called("RegisterDragDrop");
+  let o4: i64 = check_called("RevokeDragDrop");
+  let o5: i64 = check_called("OleUninitialize");
+  if gw(S_MENU_DND) == 1 {
+    let m: i64 = menu_checks();
+  }
+  let p1: i64 = print("ok pe win32 host-stub: ");
+  let p2: i64 = print_i64(gw(S_CALLS_N));
+  let p3: i64 = print(" import calls, title='");
+  let p4: i64 = std_write_all(1, buf(B_TITLE), gw(S_TITLE_LEN));
+  let p5: i64 = print("', present ");
+  let p6: i64 = print_i64(w);
+  let p7: i64 = print("x");
+  let p8: i64 = print_i64(h);
+  let p9: i64 = print(" pixels exact, clipboard exact, ExitProcess(");
+  let pa: i64 = print_i64(got);
+  let pb: i64 = println(") (not a Windows run)");
+  return 0;
+}
+
+fn verify_pe(expected: i64) -> i64 {
+  let parsed: i64 = pe_parse();
+  let image_base: i64 = gw(S_IMAGE_BASE);
+  let size_image: i64 = gw(S_SIZE_IMAGE);
+  let rounded: i64 = (size_image + 4095) & (0 - 4096);
+  let base: i64 = mmap_at(image_base, rounded);
+  let c: i64 = check(base == image_base, "mapped at ImageBase");
+  let s0: i64 = sw(S_BASE, base);
+  let m1: i64 = mem_copy(base, gw(S_FILE_PTR), gw(S_HDR_SIZE));
+  let mut i: i64 = 0;
+  while i < gw(S_SECT_N) {
+    let e: i64 = buf(B_SECT) + i * 32;
+    let rawsize: i64 = rd64(e, 24);
+    if rawsize != 0 {
+      let m: i64 = mem_copy(base + rd64(e, 0),
+                             gw(S_FILE_PTR) + rd64(e, 16), rawsize);
+    }
+    i = i + 1;
+  }
+  let page: i64 = mmap_at(0, 65536);
+  let s1: i64 = sw(S_STUB_PAGE, page);
+  let s2: i64 = sw(S_HELPER, sysv_to_win64_helper(page, 32768));
+  let s3: i64 = sw(S_COM5, com5_helper(page, 33280));
+  let s4: i64 = sw(S_A12_SLOT, page + 36880);
+  let s5: i64 = sw(S_RESULT, page + 36864);
+  let mut cb: i64 = 0;
+  unsafe { cb = fn_addr(dispatch_entry); }
+  let mut off: i64 = 256;
+  let imp_n: i64 = gw(S_IMP_N);
+  i = 0;
+  while i < imp_n {
+    let e: i64 = buf(B_IMP) + i * 40;
+    let noff: i64 = rd64(e, 16);
+    let nlen: i64 = rd64(e, 24);
+    if bytes_eq(blob_ptr(noff), nlen, "ExitProcess") == 0 {
+      let id: i64 = id_set(i, noff, nlen);
+      let addr: i64 = win64_trampoline(page, off, i, cb);
+      let w: i64 = wr64(base + rd64(e, 32), 0, addr);
+      off = off + 256;
+    }
+    i = i + 1;
+  }
+  // GetDpiForWindow reached via GetProcAddress + call_ptr
+  let dpi_off: i64 = blob_add_lit("GetDpiForWindow");
+  let dpi_id: i64 = id_set(imp_n + 1, dpi_off, 15);
+  let s6: i64 = sw(S_DPI_PROC,
+                   win64_trampoline(page, off, imp_n + 1, cb));
+  off = off + 256;
+  off = dyn_add("OleInitialize", page, off, cb);
+  off = dyn_add("OleUninitialize", page, off, cb);
+  off = dyn_add("RegisterDragDrop", page, off, cb);
+  off = dyn_add("RevokeDragDrop", page, off, cb);
+  off = dyn_add("DoDragDrop", page, off, cb);
+  off = dyn_add("ReleaseStgMedium", page, off, cb);
+  off = dyn_add("DragAcceptFiles", page, off, cb);
+  off = dyn_add("DragQueryFileW", page, off, cb);
+  off = dyn_add("DragQueryPoint", page, off, cb);
+  off = dyn_add("DragFinish", page, off, cb);
+  // Fake incoming IDataObject vtable (12 slots)
+  let fake_vtbl: i64 = std_alloc(96);
+  let z1: i64 = mem_zero(fake_vtbl, 96);
+  let fake_obj: i64 = std_alloc(16);
+  let z2: i64 = mem_zero(fake_obj, 16);
+  off = fake_slot(fake_vtbl, 0, "FakeData_QueryInterface",
+                  page, off, cb);
+  off = fake_slot(fake_vtbl, 1, "FakeData_AddRef", page, off, cb);
+  off = fake_slot(fake_vtbl, 2, "FakeData_Release", page, off, cb);
+  off = fake_slot(fake_vtbl, 3, "FakeData_GetData", page, off, cb);
+  off = fake_slot(fake_vtbl, 4, "FakeData_NotImpl", page, off, cb);
+  off = fake_slot(fake_vtbl, 5, "FakeData_QueryGetData",
+                  page, off, cb);
+  off = fake_slot(fake_vtbl, 6, "FakeData_NotImpl", page, off, cb);
+  off = fake_slot(fake_vtbl, 7, "FakeData_NotImpl", page, off, cb);
+  off = fake_slot(fake_vtbl, 8, "FakeData_NotImpl", page, off, cb);
+  off = fake_slot(fake_vtbl, 9, "FakeData_NotImpl", page, off, cb);
+  off = fake_slot(fake_vtbl, 10, "FakeData_NotImpl", page, off, cb);
+  off = fake_slot(fake_vtbl, 11, "FakeData_NotImpl", page, off, cb);
+  let w1: i64 = wr64(fake_obj, 0, fake_vtbl);
+  let s7: i64 = sw(S_FAKE_DATA, fake_obj);
+  // ExitProcess: record ecx, unwind entry frame, ret to caller
+  let exit_addr: i64 = page + 33024;
+  let mut p: i64 = 0;
+  p = emit8(page, 33024, p, 137);
+  p = emit8(page, 33024, p, 13);
+  p = emit32(page, 33024, p, gw(S_RESULT) - (exit_addr + 6));
+  p = emit8(page, 33024, p, 72);
+  p = emit8(page, 33024, p, 131);
+  p = emit8(page, 33024, p, 196);
+  p = emit8(page, 33024, p, 48);
+  p = emit8(page, 33024, p, 195);
+  let w2: i64 = wr32(gw(S_RESULT), 0, 0 - 1);
+  i = 0;
+  while i < imp_n {
+    let e: i64 = buf(B_IMP) + i * 40;
+    if bytes_eq(blob_ptr(rd64(e, 16)), rd64(e, 24),
+                "ExitProcess") == 1 {
+      let w: i64 = wr64(base + rd64(e, 32), 0, exit_addr);
+    }
+    i = i + 1;
+  }
+  let mut entry_ret: i64 = 0;
+  unsafe {
+    entry_ret = call_ptr(base + gw(S_ENTRY_RVA), 0);
+  }
+  let got: i64 = s32(rd32(gw(S_RESULT), 0));
+  return post_checks(expected, got);
+}
+
+fn env_flag(name: &str) -> i64 {
+  let mut v: String = string_new();
+  let i0: i64 = string_init(&mut v);
+  if env_get(name, &mut v) {
+    if string_len(&v) > 0 { return 1; }
+  }
+  return 0;
+}
+fn parse_i64_arg(idx: i64) -> i64 {
+  let mut s: String = string_new();
+  let i0: i64 = string_init(&mut s);
+  let ok: bool = arg_copy(idx, &mut s);
+  let mut v: i64 = 0;
+  let mut neg: i64 = 0;
+  let mut i: i64 = 0;
+  while i < string_len(&s) {
+    let b: i64 = string_byte_at(&s, i);
+    if b == 45 { neg = 1; }
+    if b >= 48 {
+      if b <= 57 { v = v * 10 + (b - 48); }
+    }
+    i = i + 1;
+  }
+  if neg == 1 { return 0 - v; }
+  return v;
+}
+fn main() -> i64 {
+  if args_count() != 3 {
+    let a: i64 = eprintln(
+      "usage: platform_verify_pe <file.exe> <expected-exit>");
+    return 1;
+  }
+  let state: i64 = std_alloc(STATE_SIZE);
+  if state == 0 {
+    let a: i64 = eprintln("FAIL: state alloc");
+    return 1;
+  }
+  unsafe { G = state; }
+  let mut i: i64 = 0;
+  while i < STATE_SIZE / 8 {
+    unsafe { store64(G, i, 0); }
+    i = i + 1;
+  }
+  let s1: i64 = sw(S_NEXT_GLOBAL, 28672);
+  let s2: i64 = sw(S_NEXT_MENU, 32784);
+  let s3: i64 = sw(S_MENU_DND, env_flag("PIRBABA_STUB_MENU_DND"));
+  let s4: i64 = sw(S_NO_DPI, env_flag("PIRBABA_STUB_NO_DPI_PROC"));
+  let s5: i64 = sw(S_DEBUG, env_flag("PIRBABA_STUB_DEBUG"));
+  let mut path: String = string_new();
+  let i0: i64 = string_init(&mut path);
+  let ok: bool = arg_copy(1, &mut path);
+  // String is not NUL-terminated; append 0 for the open syscall
+  // inside file_read, then truncate back.
+  let pb: bool = string_push_byte(&mut path, 0);
+  let mut data: String = string_new();
+  let i1: i64 = string_init(&mut data);
+  let res: Result<i64, i64> = file_read(string_as_str(&path),
+                                        &mut data);
+  let plen: i64 = string_len(&path);
+  let tr: i64 = string_truncate(&mut path, plen - 1);
+  let mut read_ok: i64 = 0;
+  match res {
+    Ok(n) => { read_ok = 1; }
+    Err(e) => { read_ok = 0; }
+  }
+  if read_ok == 0 {
+    let a: i64 = eprint("FAIL: cannot read ");
+    let mut pptr: i64 = 0;
+    unsafe { pptr = string_data_ptr(&path); }
+    let b: i64 = std_write_all(2, pptr, plen - 1);
+    let d: i64 = eprintln("");
+    return 1;
+  }
+  let mut dptr: i64 = 0;
+  unsafe { dptr = string_data_ptr(&data); }
+  let s6: i64 = sw(S_FILE_PTR, dptr);
+  let s7: i64 = sw(S_FILE_LEN, string_len(&data));
+  let expected: i64 = parse_i64_arg(2);
+  let r: i64 = verify_pe(expected);
+  return 0;
+}

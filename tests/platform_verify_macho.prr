@@ -1,0 +1,1953 @@
+use std;
+// Mach-O / Cocoa host-stub verification (Pirbaba port of the
+// Mach-O half of the former tests/platform_verify.py).
+//
+// Honest scope: this does NOT run anything on macOS. It maps
+// the Mach-O image into this Linux process at its vmaddr,
+// stubs every dyld-bound import with a recording Pirbaba
+// implementation of the Cocoa call (objc_msgSend selector
+// interpretation, NSInvocation struct returns, pasteboard,
+// CG bitmap present), injects scripted input, and asserts
+// the recorded call sequence + arguments. The generated
+// x86-64 code bytes execute for real; dyld/AppKit are
+// absent. Real-macOS runs remain unverified.
+//
+// Each bind slot gets an asm trampoline that shifts the
+// SysV argument registers and calls mv_dispatch(bind_index,
+// a1..a8), so C symbols and objc_msgSend share one Pirbaba
+// dispatch function. IMPs registered through class_addMethod
+// are called back through call_ptr6, so delegate/view
+// callbacks execute for real too.
+//
+// Usage: platform_verify_macho <file> <expected-exit>
+// Env: PIRBABA_STUB_MENU_DND=1 selects the menu+DnD script
+//      PIRBABA_STUB_DEBUG=1 prints every stub call
+// Exit 0 = pass, 1 = FAIL (message on stderr).
+
+// ---- global state (single-threaded stub) ----
+// String blob: every name/value is (off, len) into mv_g(0).
+// Object table: id = 65536 + idx * 16, 48 i64 fields each.
+// Items linked-list nodes: owner, item, next(node idx + 1).
+// IMP table: cname off/len, sname off/len, imp addr.
+// Recorded calls: name off/len per call, in order.
+// Bind table: ordinal, symbol off/len, segidx, offset.
+// Menu item ids in creation order.
+
+// Global state lives in one heap buffer: the compiler caps
+// static mut declarations (the 63rd in a file is rejected),
+// and this stub needs more slots than that. Slot indices:
+//   0 MV_BLOB
+//   1 MV_BLOB_N
+//   2 MV_OBJS
+//   3 MV_OBJ_N
+//   4 MV_NEXT_ID
+//   5 MV_ITEMS
+//   6 MV_ITEM_N
+//   7 MV_IMPS
+//   8 MV_IMP_N
+//   9 MV_CALLS
+//   10 MV_CALL_N
+//   11 MV_BINDS
+//   12 MV_BIND_N
+//   13 MV_MENU_ITEMS
+//   14 MV_MENU_N
+//   15 MV_MENU_DND
+//   16 MV_DEBUG
+//   17 MV_TITLE_OFF
+//   18 MV_TITLE_LEN
+//   19 MV_TITLE_SET
+//   20 MV_TITLE2_OFF
+//   21 MV_TITLE2_LEN
+//   22 MV_RECT_SET
+//   23 MV_STYLE
+//   24 MV_SCALE_SET
+//   25 MV_SCALE_BITS
+//   26 MV_CLIP_OFF
+//   27 MV_CLIP_LEN
+//   28 MV_PRESENT_SET
+//   29 MV_PRESENT_W
+//   30 MV_PRESENT_H
+//   31 MV_PX_WHITE
+//   32 MV_PX_ORANGE
+//   33 MV_PX_BG
+//   34 MV_CTX_DATA
+//   35 MV_CTX_W
+//   36 MV_CTX_H
+//   37 MV_FRAME_W
+//   38 MV_FRAME_H
+//   39 MV_FRAME_W_BITS
+//   40 MV_FRAME_H_BITS
+//   41 MV_VISIBLE
+//   42 MV_EMPTY_STAGE
+//   43 MV_EVENT_IDX
+//   44 MV_DELEGATE
+//   45 MV_CLOCK_CALLS
+//   46 MV_MAIN_MENU
+//   47 MV_REG_TYPES_OK
+//   48 MV_DRAG_ENDED
+//   49 MV_DRAG_OFF
+//   50 MV_DRAG_LEN
+//   51 MV_DRAG_SET
+//   52 MV_DROP_PB
+//   53 MV_APP
+//   54 MV_WINDOW
+//   55 MV_VIEW
+//   56 MV_LAYER
+//   57 MV_PB
+//   58 MV_FILE
+//   59 MV_FILE_N
+//   60 MV_SV_OFF
+//   61 MV_SV_LEN
+//   62 MV_SEGS
+//   63 MV_SEG_N
+//   64 MV_DYLIBS
+//   65 MV_DYLIB_N
+static mut MV_STATE: i64 = 0;
+fn mv_g(slot: i64) -> i64 {
+  unsafe { return load64(MV_STATE, slot); }
+}
+fn mv_s(slot: i64, v: i64) -> i64 {
+  unsafe { let old: i64 = store64(MV_STATE, slot, v); }
+  return v;
+}
+
+// Object field indices.
+fn mv_f_cls_off() -> i64 { return 0; }
+fn mv_f_cls_len() -> i64 { return 1; }
+fn mv_f_name_off() -> i64 { return 2; }
+fn mv_f_name_len() -> i64 { return 3; }
+fn mv_f_value_off() -> i64 { return 4; }
+fn mv_f_value_len() -> i64 { return 5; }
+fn mv_f_target() -> i64 { return 6; }
+fn mv_f_sel_off() -> i64 { return 7; }
+fn mv_f_sel_len() -> i64 { return 8; }
+fn mv_f_tag() -> i64 { return 9; }
+fn mv_f_state() -> i64 { return 10; }
+fn mv_f_enabled() -> i64 { return 11; }
+fn mv_f_writer() -> i64 { return 12; }
+fn mv_f_type() -> i64 { return 13; }
+fn mv_f_keycode() -> i64 { return 14; }
+fn mv_f_chars_off() -> i64 { return 15; }
+fn mv_f_chars_len() -> i64 { return 16; }
+fn mv_f_x_bits() -> i64 { return 17; }
+fn mv_f_y_bits() -> i64 { return 18; }
+fn mv_f_delta_bits() -> i64 { return 19; }
+fn mv_f_items_head() -> i64 { return 20; }
+fn mv_f_items_tail() -> i64 { return 21; }
+fn mv_f_items_n() -> i64 { return 22; }
+fn mv_f_submenu() -> i64 { return 23; }
+fn mv_f_allocated() -> i64 { return 24; }
+fn mv_f_arg2() -> i64 { return 25; }
+fn mv_f_arg3() -> i64 { return 26; }
+fn mv_f_arg4() -> i64 { return 27; }
+fn mv_f_arg5() -> i64 { return 28; }
+fn mv_f_ret_ptr() -> i64 { return 29; }
+fn mv_f_ret_len() -> i64 { return 30; }
+fn mv_f_drop_off() -> i64 { return 31; }
+fn mv_f_drop_len() -> i64 { return 32; }
+fn mv_f_drop_set() -> i64 { return 33; }
+fn mv_f_drop_files() -> i64 { return 34; }
+fn mv_f_separator() -> i64 { return 35; }
+fn mv_f_type_set() -> i64 { return 36; }
+fn mv_f_title_off() -> i64 { return 37; }
+fn mv_f_title_len() -> i64 { return 38; }
+fn mv_f_title_set() -> i64 { return 39; }
+fn mv_f_action_off() -> i64 { return 40; }
+fn mv_f_action_len() -> i64 { return 41; }
+fn mv_f_action_set() -> i64 { return 42; }
+fn mv_f_key_off() -> i64 { return 43; }
+fn mv_f_key_len() -> i64 { return 44; }
+
+// ---- failure / assertion helpers ----
+fn mv_fail(msg: &str) -> i64 {
+  let a: i64 = eprint("FAIL: ");
+  let b: i64 = eprintln(msg);
+  unsafe { let x: i64 = syscall(60, 1, 0, 0); }
+  return 0;
+}
+fn mv_fail_val(msg: &str, v: i64) -> i64 {
+  let a: i64 = eprint("FAIL: ");
+  let b: i64 = eprint(msg);
+  let c: i64 = eprint(" ");
+  // Format the value to stderr (print_i64 writes to stdout).
+  let buf: i64 = std_alloc(32);
+  let mut n: i64 = v;
+  let mut neg: i64 = 0;
+  if n < 0 { neg = 1; n = 0 - n; }
+  let mut pos: i64 = 32;
+  unsafe {
+    if n == 0 { pos = 31; store8(buf, pos, 48); }
+    while n > 0 { pos = pos - 1; store8(buf, pos, 48 + n % 10); n = n / 10; }
+    if neg == 1 { pos = pos - 1; store8(buf, pos, 45); }
+    let w: i64 = std_write_all(2, buf + pos, 32 - pos);
+    let d: i64 = eprintln("");
+    let x: i64 = syscall(60, 1, 0, 0);
+  }
+  return 0;
+}
+fn mv_check(cond: bool, msg: &str) -> i64 {
+  if cond == false { return mv_fail(msg); }
+  return 0;
+}
+fn mv_check_eq(got: i64, want: i64, msg: &str) -> i64 {
+  if got != want { return mv_fail_val(msg, got); }
+  return 0;
+}
+
+// ---- blob strings ----
+fn mv_blob_add(ptr: i64, len: i64) -> i64 {
+  let off: i64 = mv_g(1);
+  if off + len > 4194304 { let f: i64 = mv_fail("string blob overflow"); }
+  let mut i: i64 = 0;
+  unsafe {
+    while i < len {
+      store8(mv_g(0), off + i, load8(ptr, i));
+      i = i + 1;
+    }
+  }
+  let mv_set_1: i64 = mv_s(1, off + len);
+  return off;
+}
+fn mv_blob_add_str(s: &str) -> i64 {
+  unsafe { return mv_blob_add(str_ptr(s), s.len()); }
+}
+fn mv_cstr_len(ptr: i64) -> i64 {
+  let mut n: i64 = 0;
+  unsafe {
+    while load8(ptr, n) != 0 {
+      n = n + 1;
+      if n > 65536 { let f: i64 = mv_fail("cstr too long"); }
+    }
+  }
+  return n;
+}
+fn mv_blob_add_cstr(ptr: i64) -> i64 {
+  // Returns off; length left in mv_g(61).
+  let len: i64 = mv_cstr_len(ptr);
+  let mv_set_61: i64 = mv_s(61, len);
+  return mv_blob_add(ptr, len);
+}
+fn mv_blob_eq(off: i64, len: i64, off2: i64, len2: i64) -> bool {
+  if len != len2 { return false; }
+  let mut i: i64 = 0;
+  unsafe {
+    while i < len {
+      if load8(mv_g(0), off + i) != load8(mv_g(0), off2 + i) { return false; }
+      i = i + 1;
+    }
+  }
+  return true;
+}
+fn mv_blob_eq_str(off: i64, len: i64, s: &str) -> bool {
+  if len != s.len() { return false; }
+  let mut i: i64 = 0;
+  unsafe {
+    while i < len {
+      if load8(mv_g(0), off + i) != load8(str_ptr(s), i) { return false; }
+      i = i + 1;
+    }
+  }
+  return true;
+}
+fn mv_blob_starts_str(off: i64, len: i64, s: &str) -> bool {
+  if len < s.len() { return false; }
+  let mut i: i64 = 0;
+  unsafe {
+    while i < s.len() {
+      if load8(mv_g(0), off + i) != load8(str_ptr(s), i) { return false; }
+      i = i + 1;
+    }
+  }
+  return true;
+}
+fn mv_blob_contains_str(off: i64, len: i64, s: &str) -> bool {
+  let mut start: i64 = 0;
+  while start + s.len() <= len {
+    let mut i: i64 = 0;
+    let mut same: i64 = 1;
+    unsafe {
+      while i < s.len() {
+        if load8(mv_g(0), off + start + i) != load8(str_ptr(s), i) { same = 0; }
+        i = i + 1;
+      }
+    }
+    if same == 1 { return true; }
+    start = start + 1;
+  }
+  return false;
+}
+fn mv_print_blob(off: i64, len: i64) -> i64 {
+  return std_write_all(1, mv_g(0) + off, len);
+}
+fn mv_eprint_blob(off: i64, len: i64) -> i64 {
+  return std_write_all(2, mv_g(0) + off, len);
+}
+fn mv_fail_blob(msg: &str, off: i64, len: i64) -> i64 {
+  let a: i64 = eprint("FAIL: ");
+  let b: i64 = eprint(msg);
+  let c: i64 = mv_eprint_blob(off, len);
+  let d: i64 = eprintln("");
+  unsafe { let x: i64 = syscall(60, 1, 0, 0); }
+  return 0;
+}
+
+// ---- objects ----
+fn mv_obj_idx(id: i64) -> i64 {
+  if id < 65536 { return 0 - 1; }
+  if (id - 65536) % 16 != 0 { return 0 - 1; }
+  let idx: i64 = (id - 65536) / 16;
+  if idx >= mv_g(3) { return 0 - 1; }
+  return idx;
+}
+fn mv_obj_get(id: i64, field: i64) -> i64 {
+  let idx: i64 = mv_obj_idx(id);
+  if idx < 0 { return 0; }
+  unsafe { return load64_byte(mv_g(2), idx * 384 + field * 8); }
+}
+fn mv_obj_set(id: i64, field: i64, v: i64) -> i64 {
+  let idx: i64 = mv_obj_idx(id);
+  if idx < 0 { return mv_fail("set field on unknown object"); }
+  unsafe { let s: i64 = store64_byte(mv_g(2), idx * 384 + field * 8, v); }
+  return 0;
+}
+fn mv_obj_exists(id: i64) -> bool {
+  if mv_obj_idx(id) < 0 { return false; }
+  return true;
+}
+fn mv_obj_cls_eq(id: i64, s: &str) -> bool {
+  if mv_obj_exists(id) == false { return false; }
+  return mv_blob_eq_str(mv_obj_get(id, mv_f_cls_off()),
+                        mv_obj_get(id, mv_f_cls_len()), s);
+}
+fn mv_new_obj(cls_off: i64, cls_len: i64) -> i64 {
+  if mv_g(3) >= 8192 { let f: i64 = mv_fail("object table overflow"); }
+  let id: i64 = mv_g(4);
+  let mv_set_4: i64 = mv_s(4, mv_g(4) + 16);
+  let mv_set_3: i64 = mv_s(3, mv_g(3) + 1);
+  let a: i64 = mv_obj_set(id, mv_f_cls_off(), cls_off);
+  let b: i64 = mv_obj_set(id, mv_f_cls_len(), cls_len);
+  return id;
+}
+fn mv_new_obj_str(cls: &str) -> i64 {
+  let off: i64 = mv_blob_add_str(cls);
+  return mv_new_obj(off, cls.len());
+}
+fn mv_nsstring(off: i64, len: i64) -> i64 {
+  let id: i64 = mv_new_obj_str("NSString");
+  let a: i64 = mv_obj_set(id, mv_f_value_off(), off);
+  let b: i64 = mv_obj_set(id, mv_f_value_len(), len);
+  return id;
+}
+fn mv_nsstring_str(s: &str) -> i64 {
+  let off: i64 = mv_blob_add_str(s);
+  return mv_nsstring(off, s.len());
+}
+fn mv_string_value(id: i64) -> i64 {
+  // Returns off; length in mv_g(61). Asserts NSString.
+  if mv_obj_cls_eq(id, "NSString") == false {
+    return mv_fail_val("expected NSString object, got", id);
+  }
+  let mv_set_60: i64 = mv_s(60, mv_obj_get(id, mv_f_value_off()));
+  let mv_set_61: i64 = mv_s(61, mv_obj_get(id, mv_f_value_len()));
+  return mv_g(60);
+}
+fn mv_class_id(off: i64, len: i64) -> i64 {
+  let mut idx: i64 = 0;
+  while idx < mv_g(3) {
+    let id: i64 = 65536 + idx * 16;
+    if mv_obj_cls_eq(id, "Class") {
+      if mv_blob_eq(mv_obj_get(id, mv_f_name_off()),
+                    mv_obj_get(id, mv_f_name_len()), off, len) {
+        return id;
+      }
+    }
+    idx = idx + 1;
+  }
+  let id2: i64 = mv_new_obj_str("Class");
+  let a: i64 = mv_obj_set(id2, mv_f_name_off(), off);
+  let b: i64 = mv_obj_set(id2, mv_f_name_len(), len);
+  return id2;
+}
+fn mv_sel_id(off: i64, len: i64) -> i64 {
+  let mut idx: i64 = 0;
+  while idx < mv_g(3) {
+    let id: i64 = 65536 + idx * 16;
+    if mv_obj_cls_eq(id, "Selector") {
+      if mv_blob_eq(mv_obj_get(id, mv_f_name_off()),
+                    mv_obj_get(id, mv_f_name_len()), off, len) {
+        return id;
+      }
+    }
+    idx = idx + 1;
+  }
+  let id2: i64 = mv_new_obj_str("Selector");
+  let a: i64 = mv_obj_set(id2, mv_f_name_off(), off);
+  let b: i64 = mv_obj_set(id2, mv_f_name_len(), len);
+  return id2;
+}
+fn mv_sel_id_str(s: &str) -> i64 {
+  let off: i64 = mv_blob_add_str(s);
+  return mv_sel_id(off, s.len());
+}
+
+// ---- items list ----
+fn mv_items_add(owner: i64, item: i64) -> i64 {
+  if mv_g(6) >= 65536 { let f: i64 = mv_fail("items table overflow"); }
+  let node: i64 = mv_g(6);
+  let mv_set_6: i64 = mv_s(6, mv_g(6) + 1);
+  unsafe {
+    let a: i64 = store64_byte(mv_g(5), node * 24, owner);
+    let b: i64 = store64_byte(mv_g(5), node * 24 + 8, item);
+    let c: i64 = store64_byte(mv_g(5), node * 24 + 16, 0);
+  }
+  let tail: i64 = mv_obj_get(owner, mv_f_items_tail());
+  if tail == 0 {
+    let s: i64 = mv_obj_set(owner, mv_f_items_head(), node + 1);
+  } else {
+    unsafe { let s2: i64 = store64_byte(mv_g(5), (tail - 1) * 24 + 16, node + 1); }
+  }
+  let t: i64 = mv_obj_set(owner, mv_f_items_tail(), node + 1);
+  let n: i64 = mv_obj_set(owner, mv_f_items_n(),
+                          mv_obj_get(owner, mv_f_items_n()) + 1);
+  return 0;
+}
+fn mv_items_at(owner: i64, index: i64) -> i64 {
+  if index < 0 { return mv_fail("objectAtIndex: negative"); }
+  let mut node: i64 = mv_obj_get(owner, mv_f_items_head());
+  let mut i: i64 = 0;
+  while node != 0 {
+    if i == index {
+      unsafe { return load64_byte(mv_g(5), (node - 1) * 24 + 8); }
+    }
+    unsafe { node = load64_byte(mv_g(5), (node - 1) * 24 + 16); }
+    i = i + 1;
+  }
+  return mv_fail("objectAtIndex: out of range");
+}
+
+// ---- IMPs ----
+fn mv_imp_find(c_off: i64, c_len: i64, s_off: i64, s_len: i64) -> i64 {
+  let mut i: i64 = 0;
+  while i < mv_g(8) {
+    let mut co: i64 = 0;
+    let mut cl: i64 = 0;
+    let mut so: i64 = 0;
+    let mut sl: i64 = 0;
+    let mut imp: i64 = 0;
+    unsafe {
+      co = load64_byte(mv_g(7), i * 40);
+      cl = load64_byte(mv_g(7), i * 40 + 8);
+      so = load64_byte(mv_g(7), i * 40 + 16);
+      sl = load64_byte(mv_g(7), i * 40 + 24);
+      imp = load64_byte(mv_g(7), i * 40 + 32);
+    }
+    if mv_blob_eq(co, cl, c_off, c_len) {
+      if mv_blob_eq(so, sl, s_off, s_len) { return imp; }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn mv_imp_exists_str(cname: &str, sname: &str) -> bool {
+  let co: i64 = mv_blob_add_str(cname);
+  let so: i64 = mv_blob_add_str(sname);
+  if mv_imp_find(co, cname.len(), so, sname.len()) != 0 { return true; }
+  return false;
+}
+fn mv_call_imp(cname: &str, sname: &str, self_id: i64,
+               x: i64, y: i64, z: i64, w: i64) -> i64 {
+  let co: i64 = mv_blob_add_str(cname);
+  let so: i64 = mv_blob_add_str(sname);
+  let imp: i64 = mv_imp_find(co, cname.len(), so, sname.len());
+  if imp == 0 {
+    let a: i64 = eprint("FAIL: IMP registered ");
+    let b: i64 = eprint(cname);
+    let c: i64 = eprint(" ");
+    let d: i64 = eprintln(sname);
+    unsafe { let e: i64 = syscall(60, 1, 0, 0); }
+    return 0;
+  }
+  let sel: i64 = mv_sel_id(so, sname.len());
+  unsafe { return call_ptr6(imp, self_id, sel, x, y, z, w); }
+}
+
+// ---- recorded calls ----
+fn mv_record_call(off: i64, len: i64) -> i64 {
+  if mv_g(10) >= 262144 { let f: i64 = mv_fail("calls table overflow"); }
+  unsafe {
+    let a: i64 = store64_byte(mv_g(9), mv_g(10) * 16, off);
+    let b: i64 = store64_byte(mv_g(9), mv_g(10) * 16 + 8, len);
+  }
+  let mv_set_10: i64 = mv_s(10, mv_g(10) + 1);
+  if mv_g(16) == 1 {
+    let p: i64 = print("stub call ");
+    let q: i64 = mv_print_blob(off, len);
+    let r: i64 = println("");
+  }
+  return 0;
+}
+fn mv_calls_contain(s: &str) -> bool {
+  let mut i: i64 = 0;
+  while i < mv_g(10) {
+    let mut off: i64 = 0;
+    let mut len: i64 = 0;
+    unsafe {
+      off = load64_byte(mv_g(9), i * 16);
+      len = load64_byte(mv_g(9), i * 16 + 8);
+    }
+    if mv_blob_eq_str(off, len, s) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// ---- NSInvocation ----
+fn mv_inv_arg(inv: i64, index: i64) -> i64 {
+  if index == 2 { return mv_obj_get(inv, mv_f_arg2()); }
+  if index == 3 { return mv_obj_get(inv, mv_f_arg3()); }
+  if index == 4 { return mv_obj_get(inv, mv_f_arg4()); }
+  if index == 5 { return mv_obj_get(inv, mv_f_arg5()); }
+  return 0;
+}
+fn mv_inv_set_return(inv: i64, w0: i64, w1: i64, w2: i64, w3: i64,
+                     len: i64) -> i64 {
+  let mut ptr: i64 = mv_obj_get(inv, mv_f_ret_ptr());
+  if ptr == 0 {
+    ptr = std_alloc(32);
+    let s: i64 = mv_obj_set(inv, mv_f_ret_ptr(), ptr);
+  }
+  unsafe {
+    let a: i64 = store64_byte(ptr, 0, w0);
+    let b: i64 = store64_byte(ptr, 8, w1);
+    let c: i64 = store64_byte(ptr, 16, w2);
+    let d: i64 = store64_byte(ptr, 24, w3);
+  }
+  let e: i64 = mv_obj_set(inv, mv_f_ret_len(), len);
+  return 0;
+}
+fn mv_load_word(ptr: i64, byte_off: i64) -> i64 {
+  if ptr == 0 { return mv_fail("invocation argument not set"); }
+  unsafe { return load64_byte(ptr, byte_off); }
+}
+fn mv_invoke(inv: i64) -> i64 {
+  let sel_off: i64 = mv_obj_get(inv, mv_f_sel_off());
+  let sel_len: i64 = mv_obj_get(inv, mv_f_sel_len());
+  let target: i64 = mv_obj_get(inv, mv_f_target());
+  if mv_blob_eq_str(sel_off, sel_len,
+                    "initWithContentRect:styleMask:backing:defer:") {
+    let rect: i64 = mv_inv_arg(inv, 2);
+    let x: i64 = mv_load_word(rect, 0);
+    let y: i64 = mv_load_word(rect, 8);
+    let w: i64 = mv_load_word(rect, 16);
+    let h: i64 = mv_load_word(rect, 24);
+    let style: i64 = mv_load_word(mv_inv_arg(inv, 3), 0);
+    let backing: i64 = mv_load_word(mv_inv_arg(inv, 4), 0);
+    let defer: i64 = mv_load_word(mv_inv_arg(inv, 5), 0);
+    // rect == (0.0, 0.0, 480.0, 320.0) as double bit patterns
+    let c1: i64 = mv_check_eq(x, 0, "content rect x");
+    let c2: i64 = mv_check_eq(y, 0, "content rect y");
+    let c3: i64 = mv_check_eq(w, 4647151865492930560, "content rect w 480.0");
+    let c4: i64 = mv_check_eq(h, 4644337115725824000, "content rect h 320.0");
+    let c5: i64 = mv_check_eq(style, 15,
+                              "styleMask titled|closable|min|resize");
+    if backing != 2 { let f: i64 = mv_fail("backing buffered"); }
+    if defer != 0 { let f2: i64 = mv_fail("backing buffered"); }
+    let mv_set_22: i64 = mv_s(22, 1);
+    let mv_set_23: i64 = mv_s(23, style);
+    let mv_set_54: i64 = mv_s(54, target);
+    let cls_off: i64 = mv_blob_add_str("NSWindow");
+    let s1: i64 = mv_obj_set(target, mv_f_cls_off(), cls_off);
+    let s2: i64 = mv_obj_set(target, mv_f_cls_len(), 8);
+    let r: i64 = mv_inv_set_return(inv, target, 0, 0, 0, 8);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "frame") {
+    let r: i64 = mv_inv_set_return(inv, 0, 0, mv_g(39),
+                                   mv_g(40), 32);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "bounds") {
+    let r: i64 = mv_inv_set_return(inv, 0, 0, mv_g(39),
+                                   mv_g(40), 32);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "locationInWindow") {
+    let r: i64 = mv_inv_set_return(inv,
+                                   mv_obj_get(target, mv_f_x_bits()),
+                                   mv_obj_get(target, mv_f_y_bits()),
+                                   0, 0, 16);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "deltaY") {
+    let r: i64 = mv_inv_set_return(inv,
+                                   mv_obj_get(target, mv_f_delta_bits()),
+                                   0, 0, 0, 8);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "backingScaleFactor") {
+    // 2.0
+    let r: i64 = mv_inv_set_return(inv, 4611686018427387904, 0, 0, 0, 8);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setContentsScale:") {
+    let mv_set_25: i64 = mv_s(25, mv_load_word(mv_inv_arg(inv, 2), 0));
+    let mv_set_24: i64 = mv_s(24, 1);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "draggingLocation") {
+    // (100.0, 270.0)
+    let r: i64 = mv_inv_set_return(inv, 4636737291354636288,
+                                   4643457506423603200, 0, 0, 16);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setDraggingFrame:contents:") {
+    let rect: i64 = mv_inv_arg(inv, 2);
+    let x: i64 = mv_load_word(rect, 0);
+    let y: i64 = mv_load_word(rect, 8);
+    let w: i64 = mv_load_word(rect, 16);
+    let h: i64 = mv_load_word(rect, 24);
+    // abs(w - 100.0) < 0.1 and abs(h - 20.0) < 0.1, via
+    // positive-double bit ordering: bits(99.9) < w < bits(100.1)
+    if w <= 4636730254480218522 { let f: i64 = mv_fail("dragging frame w"); }
+    if w >= 4636744328229054054 { let f2: i64 = mv_fail("dragging frame w"); }
+    if h <= 4626294569718670950 { let f3: i64 = mv_fail("dragging frame h"); }
+    if h >= 4626350864714013082 { let f4: i64 = mv_fail("dragging frame h"); }
+    let c1: i64 = mv_check_eq(x, 0, "dragging frame x");
+    let c2: i64 = mv_check_eq(y, 0, "dragging frame y");
+    return 0;
+  }
+  return mv_fail_blob("no Cocoa invoke stub for ", sel_off, sel_len);
+}
+
+// ---- scripted events ----
+fn mv_new_event(etype: i64, x_bits: i64, y_bits: i64, keycode: i64,
+                chars: &str, delta_bits: i64) -> i64 {
+  let id: i64 = mv_new_obj_str("NSEvent");
+  let a: i64 = mv_obj_set(id, mv_f_type(), etype);
+  let b: i64 = mv_obj_set(id, mv_f_type_set(), 1);
+  let c: i64 = mv_obj_set(id, mv_f_x_bits(), x_bits);
+  let d: i64 = mv_obj_set(id, mv_f_y_bits(), y_bits);
+  let e: i64 = mv_obj_set(id, mv_f_keycode(), keycode);
+  let co: i64 = mv_blob_add_str(chars);
+  let f: i64 = mv_obj_set(id, mv_f_chars_off(), co);
+  let g: i64 = mv_obj_set(id, mv_f_chars_len(), chars.len());
+  let h: i64 = mv_obj_set(id, mv_f_delta_bits(), delta_bits);
+  return id;
+}
+fn mv_scripted_event(index: i64) -> i64 {
+  // (100.0, 270.0) for pointer events; delta -1.0 for scroll.
+  if index == 0 { return mv_new_event(5, 4636737291354636288, 4643457506423603200, 0, "", 0); }
+  if index == 1 { return mv_new_event(1, 4636737291354636288, 4643457506423603200, 0, "", 0); }
+  if index == 2 { return mv_new_event(2, 4636737291354636288, 4643457506423603200, 0, "", 0); }
+  if index == 3 { return mv_new_event(10, 0, 0, 0, "a", 0); }
+  if index == 4 { return mv_new_event(11, 0, 0, 0, "a", 0); }
+  return mv_new_event(22, 4636737291354636288, 4643457506423603200, 0, "",
+                      0 - 4616189618054758400);
+}
+fn mv_next_event(a0: i64, a2: i64, a3: i64) -> i64 {
+  let c1: i64 = mv_check_eq(a0, 0 - 1, "NSEventMaskAny");
+  let c2: i64 = mv_check_eq(a3, 1, "dequeue YES");
+  let mode_off: i64 = mv_string_value(a2);
+  let mode_len: i64 = mv_g(61);
+  if mv_blob_eq_str(mode_off, mode_len, "kCFRunLoopDefaultMode") == false {
+    let f: i64 = mv_fail("run loop mode");
+  }
+  if mv_g(15) == 0 {
+    if mv_g(43) < 6 {
+      let ev: i64 = mv_scripted_event(mv_g(43));
+      let mv_set_43: i64 = mv_s(43, mv_g(43) + 1);
+      return ev;
+    }
+  }
+  if mv_g(15) == 1 {
+    if mv_g(42) == 0 {
+      let mv_set_42: i64 = mv_s(42, 1);
+      let mut sender: i64 = 0;
+      let mut i: i64 = 0;
+      while i < mv_g(14) {
+        let mut item: i64 = 0;
+        unsafe { item = load64_byte(mv_g(13), i * 8); }
+        if mv_obj_get(item, mv_f_tag()) == 2 { sender = item; }
+        i = i + 1;
+      }
+      if sender == 0 { let f2: i64 = mv_fail("menu item tag 2 exists"); }
+      let r0: i64 = mv_call_imp("PirbabaGuiDelegate", "pirbabaMenuAction:",
+                                mv_g(44), sender, 0, 0, 0);
+      let drag_sender: i64 = mv_new_obj_str("NSDraggingInfo");
+      let r1: i64 = mv_call_imp("PirbabaGuiView", "draggingEntered:",
+                                mv_g(55), drag_sender, 0, 0, 0);
+      let k1: i64 = mv_check_eq(r1, 1, "draggingEntered: returns copy");
+      let r2: i64 = mv_call_imp("PirbabaGuiView", "draggingUpdated:",
+                                mv_g(55), drag_sender, 0, 0, 0);
+      let k2: i64 = mv_check_eq(r2, 1, "draggingUpdated: returns copy");
+      let r3: i64 = mv_call_imp("PirbabaGuiView", "performDragOperation:",
+                                mv_g(55), drag_sender, 0, 0, 0);
+      let k3: i64 = mv_check_eq(r3, 1, "performDragOperation: returns copy");
+      return 0;
+    }
+  }
+  if mv_g(42) == 0 {
+    let mv_set_42: i64 = mv_s(42, 1);
+    let mv_set_37: i64 = mv_s(37, 640);
+    let mv_set_38: i64 = mv_s(38, 400);
+    let mv_set_39: i64 = mv_s(39, 4648840715353194496);
+    let mv_set_40: i64 = mv_s(40, 4645744490609377280);
+    let r: i64 = mv_call_imp("PirbabaGuiDelegate", "windowDidBecomeKey:",
+                             mv_g(44), mv_g(54), 0, 0, 0);
+  } else if mv_g(42) == 1 {
+    let mv_set_42: i64 = mv_s(42, 2);
+    let marked: i64 = mv_nsstring_str("বাং");
+    let r1: i64 = mv_call_imp("PirbabaGuiView",
+                              "setMarkedText:selectedRange:replacementRange:",
+                              mv_g(55), marked, 3, 0, 9223372036854775807);
+    let inserted: i64 = mv_nsstring_str("বাংলা");
+    let r2: i64 = mv_call_imp("PirbabaGuiView",
+                              "insertText:replacementRange:",
+                              mv_g(55), inserted, 9223372036854775807, 0, 0);
+  } else if mv_g(42) == 2 {
+    let mv_set_42: i64 = mv_s(42, 3);
+    let r1: i64 = mv_call_imp("PirbabaGuiDelegate", "windowDidResignKey:",
+                              mv_g(44), mv_g(54), 0, 0, 0);
+    let r2: i64 = mv_call_imp("PirbabaGuiDelegate", "windowWillClose:",
+                              mv_g(44), mv_g(54), 0, 0, 0);
+    let mv_set_41: i64 = mv_s(41, 0);
+  }
+  return 0;
+}
+
+// ---- objc_msgSend ----
+fn mv_msg_send(self_id: i64, sel_id: i64,
+               a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+  if mv_obj_cls_eq(sel_id, "Selector") == false {
+    return mv_fail_val("unknown selector id", sel_id);
+  }
+  let sel_off: i64 = mv_obj_get(sel_id, mv_f_name_off());
+  let sel_len: i64 = mv_obj_get(sel_id, mv_f_name_len());
+  let rec: i64 = mv_record_call(sel_off, sel_len);
+  if mv_blob_eq_str(sel_off, sel_len, "sharedApplication") { return mv_g(53); }
+  if mv_blob_eq_str(sel_off, sel_len, "alloc") {
+    let name_off: i64 = mv_obj_get(self_id, mv_f_name_off());
+    let name_len: i64 = mv_obj_get(self_id, mv_f_name_len());
+    if name_len == 0 { return mv_new_obj_str("?"); }
+    return mv_new_obj(name_off, name_len);
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "init") { return self_id; }
+  if mv_blob_eq_str(sel_off, sel_len, "stringWithUTF8String:") {
+    let off: i64 = mv_blob_add_cstr(a0);
+    return mv_nsstring(off, mv_g(61));
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "UTF8String") {
+    let off: i64 = mv_obj_get(self_id, mv_f_value_off());
+    let len: i64 = mv_obj_get(self_id, mv_f_value_len());
+    let buf: i64 = std_alloc(len + 1);
+    let mut i: i64 = 0;
+    unsafe {
+      while i < len {
+        store8(buf, i, load8(mv_g(0), off + i));
+        i = i + 1;
+      }
+      store8(buf, len, 0);
+    }
+    return buf;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "distantPast") {
+    return mv_new_obj_str("NSDate");
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "generalPasteboard") { return mv_g(57); }
+  if mv_blob_eq_str(sel_off, sel_len, "methodSignatureForSelector:") {
+    return mv_new_obj_str("NSMethodSignature");
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "invocationWithMethodSignature:") {
+    return mv_new_obj_str("NSInvocation");
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setTarget:") {
+    let s: i64 = mv_obj_set(self_id, mv_f_target(), a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setSelector:") {
+    if mv_obj_cls_eq(a0, "Selector") == false {
+      return mv_fail_val("unknown selector id", a0);
+    }
+    let s1: i64 = mv_obj_set(self_id, mv_f_sel_off(),
+                             mv_obj_get(a0, mv_f_name_off()));
+    let s2: i64 = mv_obj_set(self_id, mv_f_sel_len(),
+                             mv_obj_get(a0, mv_f_name_len()));
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setArgument:atIndex:") {
+    let inv_sel_off: i64 = mv_obj_get(self_id, mv_f_sel_off());
+    let inv_sel_len: i64 = mv_obj_get(self_id, mv_f_sel_len());
+    let mut size: i64 = 8;
+    if a1 == 2 {
+      if mv_blob_starts_str(inv_sel_off, inv_sel_len, "initWithContentRect") {
+        size = 32;
+      }
+      if mv_blob_starts_str(inv_sel_off, inv_sel_len, "setDraggingFrame") {
+        size = 32;
+      }
+    }
+    let buf: i64 = std_alloc(32);
+    let mut i: i64 = 0;
+    unsafe {
+      while i < size {
+        store8(buf, i, load8(a0, i));
+        i = i + 1;
+      }
+    }
+    if a1 == 2 { let s: i64 = mv_obj_set(self_id, mv_f_arg2(), buf); }
+    if a1 == 3 { let s: i64 = mv_obj_set(self_id, mv_f_arg3(), buf); }
+    if a1 == 4 { let s: i64 = mv_obj_set(self_id, mv_f_arg4(), buf); }
+    if a1 == 5 { let s: i64 = mv_obj_set(self_id, mv_f_arg5(), buf); }
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "invoke") { return mv_invoke(self_id); }
+  if mv_blob_eq_str(sel_off, sel_len, "getReturnValue:") {
+    let ptr: i64 = mv_obj_get(self_id, mv_f_ret_ptr());
+    let mut len: i64 = mv_obj_get(self_id, mv_f_ret_len());
+    if ptr == 0 { len = 8; }
+    let mut i: i64 = 0;
+    unsafe {
+      while i < len {
+        let mut byte: i64 = 0;
+        if ptr != 0 { byte = load8(ptr, i); }
+        store8(a0, i, byte);
+        i = i + 1;
+      }
+    }
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setActivationPolicy:") {
+    let c: i64 = mv_check_eq(a0, 0, "NSApplicationActivationPolicyRegular");
+    return 1;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setTitle:") {
+    let off: i64 = mv_string_value(a0);
+    let len: i64 = mv_g(61);
+    if mv_g(19) == 0 {
+      let mv_set_17: i64 = mv_s(17, off);
+      let mv_set_18: i64 = mv_s(18, len);
+      let mv_set_19: i64 = mv_s(19, 1);
+    } else {
+      let mv_set_20: i64 = mv_s(20, off);
+      let mv_set_21: i64 = mv_s(21, len);
+    }
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setDelegate:") {
+    let mv_set_44: i64 = mv_s(44, a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setContentView:") {
+    let mv_set_55: i64 = mv_s(55, a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setAutoresizingMask:") { return 1; }
+  if mv_blob_eq_str(sel_off, sel_len, "makeFirstResponder:") { return 1; }
+  if mv_blob_eq_str(sel_off, sel_len, "inputContext") {
+    return mv_new_obj_str("NSTextInputContext");
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "handleEvent:") { return 1; }
+  if mv_blob_eq_str(sel_off, sel_len, "isKindOfClass:") {
+    if mv_obj_exists(a0) == false {
+      return mv_fail_val("isKindOfClass: unknown class object", a0);
+    }
+    let want_off: i64 = mv_obj_get(a0, mv_f_name_off());
+    let want_len: i64 = mv_obj_get(a0, mv_f_name_len());
+    if want_len == 0 { return 0; }
+    if mv_blob_eq(mv_obj_get(self_id, mv_f_cls_off()),
+                  mv_obj_get(self_id, mv_f_cls_len()),
+                  want_off, want_len) { return 1; }
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "string") {
+    return mv_nsstring(mv_obj_get(self_id, mv_f_value_off()),
+                       mv_obj_get(self_id, mv_f_value_len()));
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "array") {
+    return mv_new_obj_str("NSArray");
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "arrowCursor") {
+    let id: i64 = mv_new_obj_str("NSCursor");
+    let s: i64 = mv_obj_set(id, mv_f_value_off(), sel_off);
+    let s2: i64 = mv_obj_set(id, mv_f_value_len(), sel_len);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "pointingHandCursor") {
+    let id: i64 = mv_new_obj_str("NSCursor");
+    let s: i64 = mv_obj_set(id, mv_f_value_off(), sel_off);
+    let s2: i64 = mv_obj_set(id, mv_f_value_len(), sel_len);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "IBeamCursor") {
+    let id: i64 = mv_new_obj_str("NSCursor");
+    let s: i64 = mv_obj_set(id, mv_f_value_off(), sel_off);
+    let s2: i64 = mv_obj_set(id, mv_f_value_len(), sel_len);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "crosshairCursor") {
+    let id: i64 = mv_new_obj_str("NSCursor");
+    let s: i64 = mv_obj_set(id, mv_f_value_off(), sel_off);
+    let s2: i64 = mv_obj_set(id, mv_f_value_len(), sel_len);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "openHandCursor") {
+    let id: i64 = mv_new_obj_str("NSCursor");
+    let s: i64 = mv_obj_set(id, mv_f_value_off(), sel_off);
+    let s2: i64 = mv_obj_set(id, mv_f_value_len(), sel_len);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "closedHandCursor") {
+    let id: i64 = mv_new_obj_str("NSCursor");
+    let s: i64 = mv_obj_set(id, mv_f_value_off(), sel_off);
+    let s2: i64 = mv_obj_set(id, mv_f_value_len(), sel_len);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "set") {
+    if mv_obj_cls_eq(self_id, "NSCursor") { return 0; }
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setReleasedWhenClosed:") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "setAcceptsMouseMovedEvents:") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "setWantsLayer:") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "finishLaunching") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "setLayerContentsRedrawPolicy:") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "setOpaque:") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "begin") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "setDisableActions:") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "commit") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "flush") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "contentView") { return mv_g(55); }
+  if mv_blob_eq_str(sel_off, sel_len, "layer") { return mv_g(56); }
+  if mv_blob_eq_str(sel_off, sel_len, "setContentsGravity:") {
+    let off: i64 = mv_string_value(a0);
+    if mv_blob_eq_str(off, mv_g(61), "resizeAspect") == false {
+      let f: i64 = mv_fail("contentsGravity resizeAspect");
+    }
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setContents:") {
+    if mv_obj_cls_eq(a0, "CGImage") == false {
+      let f: i64 = mv_fail("layer contents is CGImage");
+    }
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "center") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "makeKeyAndOrderFront:") {
+    let mv_set_41: i64 = mv_s(41, 1);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "activateIgnoringOtherApps:") {
+    let c: i64 = mv_check_eq(a0, 1, "activateIgnoringOtherApps YES");
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "isVisible") { return mv_g(41); }
+  if mv_blob_eq_str(sel_off, sel_len, "close") {
+    let mv_set_41: i64 = mv_s(41, 0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len,
+                    "nextEventMatchingMask:untilDate:inMode:dequeue:") {
+    return mv_next_event(a0, a2, a3);
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "sendEvent:") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "type") {
+    if mv_obj_get(self_id, mv_f_type_set()) == 0 {
+      let f: i64 = mv_fail("type on object without event type");
+    }
+    return mv_obj_get(self_id, mv_f_type());
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "keyCode") {
+    return mv_obj_get(self_id, mv_f_keycode());
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "buttonNumber") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "characters") {
+    return mv_nsstring(mv_obj_get(self_id, mv_f_chars_off()),
+                       mv_obj_get(self_id, mv_f_chars_len()));
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "clearContents") {
+    let mv_set_26: i64 = mv_s(26, 0);
+    let mv_set_27: i64 = mv_s(27, 0);
+    return 1;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setString:forType:") {
+    let type_off: i64 = mv_string_value(a1);
+    if mv_blob_eq_str(type_off, mv_g(61), "public.utf8-plain-text") == false {
+      let f: i64 = mv_fail("pasteboard type");
+    }
+    let off: i64 = mv_string_value(a0);
+    let mv_set_26: i64 = mv_s(26, off);
+    let mv_set_27: i64 = mv_s(27, mv_g(61));
+    return 1;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "stringForType:") {
+    let type_off: i64 = mv_string_value(a0);
+    if mv_blob_eq_str(type_off, mv_g(61), "public.utf8-plain-text") == false {
+      let f: i64 = mv_fail("pasteboard type get");
+    }
+    if mv_obj_get(self_id, mv_f_drop_set()) == 1 {
+      return mv_nsstring(mv_obj_get(self_id, mv_f_drop_off()),
+                         mv_obj_get(self_id, mv_f_drop_len()));
+    }
+    return mv_nsstring(mv_g(26), mv_g(27));
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "initWithTitle:") {
+    let off: i64 = mv_string_value(a0);
+    let s1: i64 = mv_obj_set(self_id, mv_f_title_off(), off);
+    let s2: i64 = mv_obj_set(self_id, mv_f_title_len(), mv_g(61));
+    let s3: i64 = mv_obj_set(self_id, mv_f_title_set(), 1);
+    return self_id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "initWithTitle:action:keyEquivalent:") {
+    let off: i64 = mv_string_value(a0);
+    let len: i64 = mv_g(61);
+    let s1: i64 = mv_obj_set(self_id, mv_f_title_off(), off);
+    let s2: i64 = mv_obj_set(self_id, mv_f_title_len(), len);
+    let s3: i64 = mv_obj_set(self_id, mv_f_title_set(), 1);
+    if a1 != 0 {
+      if mv_obj_cls_eq(a1, "Selector") == false {
+        return mv_fail_val("unknown selector id", a1);
+      }
+      let s4: i64 = mv_obj_set(self_id, mv_f_action_off(),
+                               mv_obj_get(a1, mv_f_name_off()));
+      let s5: i64 = mv_obj_set(self_id, mv_f_action_len(),
+                               mv_obj_get(a1, mv_f_name_len()));
+      let s6: i64 = mv_obj_set(self_id, mv_f_action_set(), 1);
+    }
+    let key_off: i64 = mv_string_value(a2);
+    let s7: i64 = mv_obj_set(self_id, mv_f_key_off(), key_off);
+    let s8: i64 = mv_obj_set(self_id, mv_f_key_len(), mv_g(61));
+    if mv_g(14) >= 4096 { let f: i64 = mv_fail("menu items overflow"); }
+    unsafe { let s9: i64 = store64_byte(mv_g(13), mv_g(14) * 8, self_id); }
+    let mv_set_14: i64 = mv_s(14, mv_g(14) + 1);
+    return self_id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "addItem:") {
+    let s: i64 = mv_items_add(self_id, a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setSubmenu:") {
+    let s: i64 = mv_obj_set(self_id, mv_f_submenu(), a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "separatorItem") {
+    let id: i64 = mv_new_obj_str("NSMenuItem");
+    let s: i64 = mv_obj_set(id, mv_f_separator(), 1);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setTag:") {
+    let s: i64 = mv_obj_set(self_id, mv_f_tag(), a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "tag") {
+    return mv_obj_get(self_id, mv_f_tag());
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setState:") {
+    let s: i64 = mv_obj_set(self_id, mv_f_state(), a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setEnabled:") {
+    let s: i64 = mv_obj_set(self_id, mv_f_enabled(), a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "setMainMenu:") {
+    let mv_set_46: i64 = mv_s(46, a0);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "arrayWithObjects:count:") {
+    let id: i64 = mv_new_obj_str("NSArray");
+    let mut i: i64 = 0;
+    while i < a1 {
+      let mut item: i64 = 0;
+      unsafe { item = load64_byte(a0, i * 8); }
+      let s: i64 = mv_items_add(id, item);
+      i = i + 1;
+    }
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "count") {
+    return mv_obj_get(self_id, mv_f_items_n());
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "objectAtIndex:") {
+    return mv_items_at(self_id, a0);
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "registerForDraggedTypes:") {
+    let n: i64 = mv_obj_get(a0, mv_f_items_n());
+    let c: i64 = mv_check_eq(n, 2, "dragged types count");
+    let t0: i64 = mv_string_value(mv_items_at(a0, 0));
+    let t0_len: i64 = mv_g(61);
+    let t1: i64 = mv_string_value(mv_items_at(a0, 1));
+    let t1_len: i64 = mv_g(61);
+    if mv_blob_eq_str(t0, t0_len, "public.utf8-plain-text") == false {
+      let f: i64 = mv_fail("dragged types");
+    }
+    if mv_blob_eq_str(t1, t1_len, "public.file-url") == false {
+      let f2: i64 = mv_fail("dragged types");
+    }
+    let mv_set_47: i64 = mv_s(47, 1);
+    return 0;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "unregisterDraggedTypes") { return 0; }
+  if mv_blob_eq_str(sel_off, sel_len, "draggingPasteboard") {
+    return mv_g(52);
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "readObjectsForClasses:options:") {
+    if mv_obj_get(self_id, mv_f_drop_files()) == 0 {
+      let f: i64 = mv_fail("readObjects on drop pasteboard");
+    }
+    let id: i64 = mv_new_obj_str("NSArray");
+    let u1: i64 = mv_new_obj_str("NSURL");
+    let path1: &str = "/tmp/বাংলা.txt";
+    let p1: i64 = mv_blob_add_str(path1);
+    let s1: i64 = mv_obj_set(u1, mv_f_value_off(), p1);
+    let s2: i64 = mv_obj_set(u1, mv_f_value_len(), path1.len());
+    let u2: i64 = mv_new_obj_str("NSURL");
+    let path2: &str = "/Users/pirbaba/note.txt";
+    let p2: i64 = mv_blob_add_str(path2);
+    let s3: i64 = mv_obj_set(u2, mv_f_value_off(), p2);
+    let s4: i64 = mv_obj_set(u2, mv_f_value_len(), path2.len());
+    let s5: i64 = mv_items_add(id, u1);
+    let s6: i64 = mv_items_add(id, u2);
+    return id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "path") {
+    return mv_nsstring(mv_obj_get(self_id, mv_f_value_off()),
+                       mv_obj_get(self_id, mv_f_value_len()));
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "currentEvent") {
+    return mv_new_event(1, 4636737291354636288, 4643457506423603200,
+                        0, "", 0);
+  }
+  if mv_blob_eq_str(sel_off, sel_len, "initWithPasteboardWriter:") {
+    let s: i64 = mv_obj_set(self_id, mv_f_writer(), a0);
+    return self_id;
+  }
+  if mv_blob_eq_str(sel_off, sel_len,
+                    "beginDraggingSessionWithItems:event:source:") {
+    let n: i64 = mv_obj_get(a0, mv_f_items_n());
+    let c: i64 = mv_check_eq(n, 1, "dragging items count");
+    let item: i64 = mv_items_at(a0, 0);
+    let writer: i64 = mv_obj_get(item, mv_f_writer());
+    let off: i64 = mv_string_value(writer);
+    let mv_set_49: i64 = mv_s(49, off);
+    let mv_set_50: i64 = mv_s(50, mv_g(61));
+    let mv_set_51: i64 = mv_s(51, 1);
+    if mv_blob_eq_str(off, mv_g(50), "টানা-লেখা-42") == false {
+      let f: i64 = mv_fail_blob("drag payload ", off, mv_g(50));
+    }
+    if a1 == 0 { let f2: i64 = mv_fail("dragging session event"); }
+    let c2: i64 = mv_check_eq(a2, mv_g(55), "dragging session source");
+    let session: i64 = mv_new_obj_str("NSDraggingSession");
+    let r: i64 = mv_call_imp("PirbabaGuiView",
+                             "draggingSession:endedAtPoint:operation:",
+                             mv_g(55), session, 1, 0, 0);
+    let mv_set_48: i64 = mv_s(48, 1);
+    return session;
+  }
+  return mv_fail_blob("no Cocoa stub for selector ", sel_off, sel_len);
+}
+
+// ---- C symbols + trampoline dispatch ----
+fn mv_pixel(data: i64, w: i64, x: i64, y: i64) -> i64 {
+  let base: i64 = data + (y * w + x) * 4;
+  unsafe {
+    return load8(base, 0) + load8(base, 1) * 256
+      + load8(base, 2) * 65536 + load8(base, 3) * 16777216;
+  }
+}
+fn mv_c_symbol(name_off: i64, name_len: i64,
+               a1: i64, a2: i64, a3: i64, a4: i64,
+               a5: i64, a6: i64, a7: i64) -> i64 {
+  if mv_blob_eq_str(name_off, name_len, "NSClassFromString") {
+    let off: i64 = mv_blob_add_cstr(a1);
+    return mv_class_id(off, mv_g(61));
+  }
+  if mv_blob_eq_str(name_off, name_len, "objc_getClass") {
+    let off: i64 = mv_blob_add_cstr(a1);
+    let len: i64 = mv_g(61);
+    if mv_blob_starts_str(off, len, "PirbabaGui") {
+      let mut idx: i64 = 0;
+      while idx < mv_g(3) {
+        let id: i64 = 65536 + idx * 16;
+        if mv_obj_cls_eq(id, "Class") {
+          if mv_obj_get(id, mv_f_allocated()) == 1 {
+            if mv_blob_eq(mv_obj_get(id, mv_f_name_off()),
+                          mv_obj_get(id, mv_f_name_len()), off, len) {
+              return id;
+            }
+          }
+        }
+        idx = idx + 1;
+      }
+      return 0;
+    }
+    return mv_class_id(off, len);
+  }
+  if mv_blob_eq_str(name_off, name_len, "objc_allocateClassPair") {
+    let off: i64 = mv_blob_add_cstr(a2);
+    let len: i64 = mv_g(61);
+    let cid: i64 = mv_class_id(off, len);
+    let s1: i64 = mv_obj_set(cid, mv_f_name_off(), off);
+    let s2: i64 = mv_obj_set(cid, mv_f_name_len(), len);
+    let s3: i64 = mv_obj_set(cid, mv_f_allocated(), 1);
+    return cid;
+  }
+  if mv_blob_eq_str(name_off, name_len, "objc_registerClassPair") {
+    return 0;
+  }
+  if mv_blob_eq_str(name_off, name_len, "class_addMethod") {
+    if mv_obj_cls_eq(a2, "Selector") == false {
+      return mv_fail_val("unknown selector id", a2);
+    }
+    let s_off: i64 = mv_obj_get(a2, mv_f_name_off());
+    let s_len: i64 = mv_obj_get(a2, mv_f_name_len());
+    if a3 == 0 {
+      return mv_fail_blob("IMP address for ", s_off, s_len);
+    }
+    let mut c_off: i64 = mv_obj_get(a1, mv_f_name_off());
+    let mut c_len: i64 = mv_obj_get(a1, mv_f_name_len());
+    if c_len == 0 {
+      c_off = mv_blob_add_str("?");
+      c_len = 1;
+    }
+    // Replace an existing (class, selector) IMP, else append.
+    let mut i: i64 = 0;
+    while i < mv_g(8) {
+      let mut co: i64 = 0;
+      let mut cl: i64 = 0;
+      let mut so: i64 = 0;
+      let mut sl: i64 = 0;
+      unsafe {
+        co = load64_byte(mv_g(7), i * 40);
+        cl = load64_byte(mv_g(7), i * 40 + 8);
+        so = load64_byte(mv_g(7), i * 40 + 16);
+        sl = load64_byte(mv_g(7), i * 40 + 24);
+      }
+      if mv_blob_eq(co, cl, c_off, c_len) {
+        if mv_blob_eq(so, sl, s_off, s_len) {
+          unsafe { let s: i64 = store64_byte(mv_g(7), i * 40 + 32, a3); }
+          return 1;
+        }
+      }
+      i = i + 1;
+    }
+    if mv_g(8) >= 4096 { let f: i64 = mv_fail("IMP table overflow"); }
+    unsafe {
+      let s1: i64 = store64_byte(mv_g(7), mv_g(8) * 40, c_off);
+      let s2: i64 = store64_byte(mv_g(7), mv_g(8) * 40 + 8, c_len);
+      let s3: i64 = store64_byte(mv_g(7), mv_g(8) * 40 + 16, s_off);
+      let s4: i64 = store64_byte(mv_g(7), mv_g(8) * 40 + 24, s_len);
+      let s5: i64 = store64_byte(mv_g(7), mv_g(8) * 40 + 32, a3);
+    }
+    let mv_set_8: i64 = mv_s(8, mv_g(8) + 1);
+    return 1;
+  }
+  if mv_blob_eq_str(name_off, name_len, "objc_getProtocol") {
+    let off: i64 = mv_blob_add_cstr(a1);
+    let len: i64 = mv_g(61);
+    let mut ok: i64 = 0;
+    if mv_blob_eq_str(off, len, "NSTextInputClient") { ok = 1; }
+    if mv_blob_eq_str(off, len, "NSDraggingDestination") { ok = 1; }
+    if mv_blob_eq_str(off, len, "NSDraggingSource") { ok = 1; }
+    if ok == 0 { return mv_fail_blob("protocol ", off, len); }
+    return mv_new_obj_str("Protocol");
+  }
+  if mv_blob_eq_str(name_off, name_len, "class_addProtocol") { return 1; }
+  if mv_blob_eq_str(name_off, name_len, "clock_gettime") {
+    let c: i64 = mv_check_eq(a1, 6, "Darwin CLOCK_MONOTONIC");
+    let mv_set_45: i64 = mv_s(45, mv_g(45) + 1);
+    let total_ms: i64 = 123456789 + (mv_g(45) - 1) * 100;
+    unsafe {
+      let s1: i64 = store64_byte(a2, 0, total_ms / 1000);
+      let s2: i64 = store64_byte(a2, 8, (total_ms % 1000) * 1000000);
+    }
+    return 0;
+  }
+  if mv_blob_eq_str(name_off, name_len, "sel_registerName") {
+    let off: i64 = mv_blob_add_cstr(a1);
+    return mv_sel_id(off, mv_g(61));
+  }
+  if mv_blob_eq_str(name_off, name_len, "NSApplicationMain") { return 0; }
+  if mv_blob_eq_str(name_off, name_len, "objc_autoreleasePoolPush") {
+    return mv_new_obj_str("NSAutoreleasePool");
+  }
+  if mv_blob_eq_str(name_off, name_len, "objc_autoreleasePoolPop") {
+    return 0;
+  }
+  if mv_blob_eq_str(name_off, name_len, "malloc") {
+    let mut size: i64 = a1;
+    if size <= 0 { size = 16; }
+    // std_alloc zeroes reused blocks and fresh brk pages.
+    return std_alloc(size);
+  }
+  if mv_blob_eq_str(name_off, name_len, "free") { return 0; }
+  if mv_blob_eq_str(name_off, name_len, "usleep") { return 0; }
+  if mv_blob_eq_str(name_off, name_len, "CGColorSpaceCreateDeviceRGB") {
+    return mv_new_obj_str("CGColorSpace");
+  }
+  if mv_blob_eq_str(name_off, name_len, "CGBitmapContextCreate") {
+    // (data, w, h, bpc, bpr, cs, info)
+    let c1: i64 = mv_check_eq(a4, 8, "CG bitmap bpc/bpr");
+    let c2: i64 = mv_check_eq(a5, a2 * 4, "CG bitmap bpc/bpr");
+    let c3: i64 = mv_check_eq(a7, 8198,
+      "CG bitmap info alphaNoneSkipFirst|byteOrder32Little");
+    let mv_set_34: i64 = mv_s(34, a1);
+    let mv_set_35: i64 = mv_s(35, a2);
+    let mv_set_36: i64 = mv_s(36, a3);
+    return mv_new_obj_str("CGContext");
+  }
+  if mv_blob_eq_str(name_off, name_len, "CGBitmapContextCreateImage") {
+    let w: i64 = mv_g(35);
+    let h: i64 = mv_g(36);
+    let mv_set_29: i64 = mv_s(29, w);
+    let mv_set_30: i64 = mv_s(30, h);
+    let mv_set_31: i64 = mv_s(31, mv_pixel(mv_g(34), w, 10, 10));
+    let mv_set_32: i64 = mv_s(32, mv_pixel(mv_g(34), w, 40, 50));
+    let mv_set_33: i64 = mv_s(33, mv_pixel(mv_g(34), w, w - 1, h - 1));
+    let mv_set_28: i64 = mv_s(28, 1);
+    return mv_new_obj_str("CGImage");
+  }
+  if mv_blob_eq_str(name_off, name_len, "CGImageRelease") { return 0; }
+  if mv_blob_eq_str(name_off, name_len, "CGContextRelease") { return 0; }
+  if mv_blob_eq_str(name_off, name_len, "CGColorSpaceRelease") { return 0; }
+  return mv_fail_blob("no Cocoa stub for ", name_off, name_len);
+}
+fn mv_dispatch(bind_index: i64, a1: i64, a2: i64, a3: i64, a4: i64,
+               a5: i64, a6: i64, a7: i64, a8: i64) -> i64 {
+  if bind_index < 0 { return mv_fail("bad bind index"); }
+  if bind_index >= mv_g(12) { return mv_fail("bad bind index"); }
+  let mut sym_off: i64 = 0;
+  let mut sym_len: i64 = 0;
+  unsafe {
+    sym_off = load64_byte(mv_g(11), bind_index * 40 + 8);
+    sym_len = load64_byte(mv_g(11), bind_index * 40 + 16);
+  }
+  // Strip the leading underscore of the Mach-O symbol.
+  let mut name_off: i64 = sym_off;
+  let mut name_len: i64 = sym_len;
+  if sym_len > 0 {
+    let mut first: i64 = 0;
+    unsafe { first = load8(mv_g(0), sym_off); }
+    if first == 95 {
+      name_off = sym_off + 1;
+      name_len = sym_len - 1;
+    }
+  }
+  if mv_blob_eq_str(name_off, name_len, "objc_msgSend") {
+    return mv_msg_send(a1, a2, a3, a4, a5, a6, a7);
+  }
+  let rec: i64 = mv_record_call(name_off, name_len);
+  return mv_c_symbol(name_off, name_len, a1, a2, a3, a4, a5, a6, a7);
+}
+
+// ---- Mach-O parsing ----
+fn mv_f_u32(off: i64) -> i64 {
+  if off < 0 { return mv_fail("Mach-O read out of bounds"); }
+  if off + 4 > mv_g(59) { return mv_fail("Mach-O read out of bounds"); }
+  unsafe {
+    return load8(mv_g(58), off) + load8(mv_g(58), off + 1) * 256
+      + load8(mv_g(58), off + 2) * 65536
+      + load8(mv_g(58), off + 3) * 16777216;
+  }
+}
+fn mv_f_u64(off: i64) -> i64 {
+  let lo: i64 = mv_f_u32(off);
+  let hi: i64 = mv_f_u32(off + 4);
+  return lo + hi * 4294967296;
+}
+fn mv_seg_field(seg: i64, field: i64) -> i64 {
+  unsafe { return load64_byte(mv_g(62), seg * 48 + field * 8); }
+}
+fn mv_uleb(pos: i64, end: i64) -> i64 {
+  // Returns value; new position in mv_g(61).
+  let mut result: i64 = 0;
+  let mut mult: i64 = 1;
+  let mut i: i64 = pos;
+  while i < end {
+    let mut byte: i64 = 0;
+    unsafe { byte = load8(mv_g(58), i); }
+    i = i + 1;
+    result = result + (byte % 128) * mult;
+    if byte < 128 {
+      let mv_set_61: i64 = mv_s(61, i);
+      return result;
+    }
+    if mult > 72057594037927936 { return mv_fail("uleb128 overflow"); }
+    mult = mult * 128;
+  }
+  return mv_fail("uleb128 past bind stream");
+}
+fn mv_put_byte(buf: i64, off: i64, byte: i64) -> i64 {
+  unsafe { store8(buf, off, byte % 256); }
+  return off + 1;
+}
+fn mv_write_trampoline(buf: i64, bind_index: i64, dispatch_addr: i64) -> i64 {
+  // mov rax,[rsp+16]        ; a8
+  // mov r10,[rsp+8]         ; a7
+  // sub rsp,40              ; 3 stack args + alignment pad
+  // mov [rsp],r9            ; a6 -> dispatch stack arg 1
+  // mov [rsp+8],r10         ; a7 -> dispatch stack arg 2
+  // mov [rsp+16],rax        ; a8 -> dispatch stack arg 3
+  // mov r9,r8 / mov r8,rcx / mov rcx,rdx / mov rdx,rsi
+  // mov rsi,rdi / mov edi,bind_index
+  // mov rax,dispatch / call rax / add rsp,40 / ret
+  let mut o: i64 = 0;
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 139);
+  o = mv_put_byte(buf, o, 68); o = mv_put_byte(buf, o, 36);
+  o = mv_put_byte(buf, o, 16);
+  o = mv_put_byte(buf, o, 76); o = mv_put_byte(buf, o, 139);
+  o = mv_put_byte(buf, o, 84); o = mv_put_byte(buf, o, 36);
+  o = mv_put_byte(buf, o, 8);
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 131);
+  o = mv_put_byte(buf, o, 236); o = mv_put_byte(buf, o, 40);
+  o = mv_put_byte(buf, o, 76); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 12); o = mv_put_byte(buf, o, 36);
+  o = mv_put_byte(buf, o, 76); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 84); o = mv_put_byte(buf, o, 36);
+  o = mv_put_byte(buf, o, 8);
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 68); o = mv_put_byte(buf, o, 36);
+  o = mv_put_byte(buf, o, 16);
+  o = mv_put_byte(buf, o, 77); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 193);
+  o = mv_put_byte(buf, o, 73); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 200);
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 209);
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 242);
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 137);
+  o = mv_put_byte(buf, o, 254);
+  o = mv_put_byte(buf, o, 191);
+  let mut tmp: i64 = bind_index;
+  let mut i: i64 = 0;
+  while i < 4 {
+    o = mv_put_byte(buf, o, tmp % 256);
+    tmp = tmp / 256;
+    i = i + 1;
+  }
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 184);
+  tmp = dispatch_addr;
+  i = 0;
+  while i < 8 {
+    o = mv_put_byte(buf, o, tmp % 256);
+    tmp = tmp / 256;
+    i = i + 1;
+  }
+  o = mv_put_byte(buf, o, 255); o = mv_put_byte(buf, o, 208);
+  o = mv_put_byte(buf, o, 72); o = mv_put_byte(buf, o, 131);
+  o = mv_put_byte(buf, o, 196); o = mv_put_byte(buf, o, 40);
+  o = mv_put_byte(buf, o, 195);
+  return o;
+}
+fn mv_env_flag(name: &str) -> i64 {
+  let mut v: String = string_new();
+  if env_get(name, &mut v) {
+    if string_len(&v) > 0 { return 1; }
+  }
+  return 0;
+}
+fn mv_init() -> i64 {
+  unsafe { MV_STATE = std_alloc(128 * 8); }
+  let mv_def_4: i64 = mv_s(4, 65536);
+  let mv_def_37: i64 = mv_s(37, 480);
+  let mv_def_38: i64 = mv_s(38, 320);
+  let mv_def_39: i64 = mv_s(39, 4647151865492930560);
+  let mv_def_40: i64 = mv_s(40, 4644337115725824000);
+  let mv_def_41: i64 = mv_s(41, 1);
+  let mv_set_0: i64 = mv_s(0, std_alloc(4194304));
+  let mv_set_2: i64 = mv_s(2, std_alloc(8192 * 384));
+  let mv_set_5: i64 = mv_s(5, std_alloc(65536 * 24));
+  let mv_set_7: i64 = mv_s(7, std_alloc(4096 * 40));
+  let mv_set_9: i64 = mv_s(9, std_alloc(262144 * 16));
+  let mv_set_11: i64 = mv_s(11, std_alloc(4096 * 40));
+  let mv_set_13: i64 = mv_s(13, std_alloc(4096 * 8));
+  let mv_set_62: i64 = mv_s(62, std_alloc(256 * 48));
+  let mv_set_64: i64 = mv_s(64, std_alloc(256 * 16));
+  let mv_set_15: i64 = mv_s(15, mv_env_flag("PIRBABA_STUB_MENU_DND"));
+  let mv_set_16: i64 = mv_s(16, mv_env_flag("PIRBABA_STUB_DEBUG"));
+  // Stub singletons, in the Python stub's creation order.
+  let mv_set_52: i64 = mv_s(52, mv_new_obj_str("NSPasteboard"));
+  let drop_text: &str = "ফেলা-বাংলা-42";
+  let drop_off: i64 = mv_blob_add_str(drop_text);
+  let s1: i64 = mv_obj_set(mv_g(52), mv_f_drop_off(), drop_off);
+  let s2: i64 = mv_obj_set(mv_g(52), mv_f_drop_len(), drop_text.len());
+  let s3: i64 = mv_obj_set(mv_g(52), mv_f_drop_set(), 1);
+  let s4: i64 = mv_obj_set(mv_g(52), mv_f_drop_files(), 1);
+  let mv_set_53: i64 = mv_s(53, mv_new_obj_str("NSApplication"));
+  let mv_set_55: i64 = mv_s(55, mv_new_obj_str("NSView"));
+  let mv_set_56: i64 = mv_s(56, mv_new_obj_str("CALayer"));
+  let mv_set_57: i64 = mv_s(57, mv_new_obj_str("NSPasteboard"));
+  return 0;
+}
+
+fn mv_verify(expected: i64) -> i64 {
+  if mv_g(59) < 32 { return mv_fail("Mach-O header truncated"); }
+  let magic: i64 = mv_f_u32(0);
+  let cputype: i64 = mv_f_u32(4);
+  let filetype: i64 = mv_f_u32(12);
+  let ncmds: i64 = mv_f_u32(16);
+  let c1: i64 = mv_check_eq(magic, 4277009103, "MH_MAGIC_64");
+  let c2: i64 = mv_check_eq(cputype, 16777223, "CPU_TYPE_X86_64");
+  let c3: i64 = mv_check_eq(filetype, 2, "MH_EXECUTE");
+  let mut entryoff: i64 = 0;
+  let mut entry_set: i64 = 0;
+  let mut bind_off: i64 = 0;
+  let mut bind_size: i64 = 0;
+  let mut bind_set: i64 = 0;
+  let mut off: i64 = 32;
+  let mut ci: i64 = 0;
+  while ci < ncmds {
+    let cmd: i64 = mv_f_u32(off);
+    let size: i64 = mv_f_u32(off + 4);
+    if size < 8 { return mv_fail("load command size"); }
+    if cmd == 25 {
+      // LC_SEGMENT_64
+      if mv_g(63) >= 256 { return mv_fail("too many segments"); }
+      let mut name_len: i64 = 16;
+      while name_len > 0 {
+        let mut byte: i64 = 0;
+        unsafe { byte = load8(mv_g(58), off + 8 + name_len - 1); }
+        if byte != 0 { break; }
+        name_len = name_len - 1;
+      }
+      let name_off: i64 = mv_blob_add(mv_g(58) + off + 8, name_len);
+      unsafe {
+        let s1: i64 = store64_byte(mv_g(62), mv_g(63) * 48, name_off);
+        let s2: i64 = store64_byte(mv_g(62), mv_g(63) * 48 + 8, name_len);
+        let s3: i64 = store64_byte(mv_g(62), mv_g(63) * 48 + 16,
+                                   mv_f_u64(off + 24));
+        let s4: i64 = store64_byte(mv_g(62), mv_g(63) * 48 + 24,
+                                   mv_f_u64(off + 32));
+        let s5: i64 = store64_byte(mv_g(62), mv_g(63) * 48 + 32,
+                                   mv_f_u64(off + 40));
+        let s6: i64 = store64_byte(mv_g(62), mv_g(63) * 48 + 40,
+                                   mv_f_u64(off + 48));
+      }
+      let mv_set_63: i64 = mv_s(63, mv_g(63) + 1);
+    } else if cmd == 12 {
+      // LC_LOAD_DYLIB
+      if mv_g(65) >= 256 { return mv_fail("too many dylibs"); }
+      let nameoff: i64 = mv_f_u32(off + 8);
+      let start: i64 = off + nameoff;
+      let mut end: i64 = start;
+      while end < mv_g(59) {
+        let mut byte2: i64 = 0;
+        unsafe { byte2 = load8(mv_g(58), end); }
+        if byte2 == 0 { break; }
+        end = end + 1;
+      }
+      if end >= mv_g(59) { return mv_fail("dylib name unterminated"); }
+      let name_off2: i64 = mv_blob_add(mv_g(58) + start, end - start);
+      unsafe {
+        let s1: i64 = store64_byte(mv_g(64), mv_g(65) * 16, name_off2);
+        let s2: i64 = store64_byte(mv_g(64), mv_g(65) * 16 + 8,
+                                   end - start);
+      }
+      let mv_set_65: i64 = mv_s(65, mv_g(65) + 1);
+    } else if cmd == 2147483682 {
+      // LC_DYLD_INFO_ONLY: bind_off / bind_size at +16 / +20
+      bind_off = mv_f_u32(off + 16);
+      bind_size = mv_f_u32(off + 20);
+      bind_set = 1;
+    } else if cmd == 2147483688 {
+      // LC_MAIN
+      entryoff = mv_f_u64(off + 8);
+      entry_set = 1;
+    }
+    off = off + size;
+    ci = ci + 1;
+  }
+  if entry_set == 0 { return mv_fail("LC_MAIN present"); }
+  let needed1: i64 = mv_check_dylib("AppKit");
+  let needed2: i64 = mv_check_dylib("Foundation");
+  let needed3: i64 = mv_check_dylib("CoreGraphics");
+  let needed4: i64 = mv_check_dylib("libobjc");
+  let needed5: i64 = mv_check_dylib("libSystem");
+  if bind_set == 0 { return mv_fail("bind stream present"); }
+  if bind_size <= 0 { return mv_fail("bind stream present"); }
+  if bind_off + bind_size > mv_g(59) {
+    return mv_fail("bind stream out of bounds");
+  }
+  // Dyld bind opcode stream.
+  let mut ordinal: i64 = 0;
+  let mut symbol_off: i64 = 0;
+  let mut symbol_len: i64 = 0;
+  let mut symbol_set: i64 = 0;
+  let mut segidx: i64 = 0;
+  let mut seg_set: i64 = 0;
+  let mut offset: i64 = 0;
+  let mut i: i64 = bind_off;
+  let bind_end: i64 = bind_off + bind_size;
+  let mut done: i64 = 0;
+  while i < bind_end {
+    if done == 1 { break; }
+    let mut raw: i64 = 0;
+    unsafe { raw = load8(mv_g(58), i); }
+    let op: i64 = raw / 16 * 16;
+    let imm: i64 = raw % 16;
+    i = i + 1;
+    if op == 0 {
+      done = 1;
+    } else if op == 16 {
+      ordinal = imm;
+    } else if op == 32 {
+      ordinal = mv_uleb(i, bind_end);
+      i = mv_g(61);
+    } else if op == 64 {
+      let mut end2: i64 = i;
+      while end2 < bind_end {
+        let mut byte3: i64 = 0;
+        unsafe { byte3 = load8(mv_g(58), end2); }
+        if byte3 == 0 { break; }
+        end2 = end2 + 1;
+      }
+      if end2 >= bind_end { return mv_fail("bind symbol unterminated"); }
+      symbol_off = mv_blob_add(mv_g(58) + i, end2 - i);
+      symbol_len = end2 - i;
+      symbol_set = 1;
+      i = end2 + 1;
+    } else if op == 80 {
+      let c: i64 = mv_check_eq(imm, 1, "bind type pointer");
+    } else if op == 112 {
+      segidx = imm;
+      seg_set = 1;
+      offset = mv_uleb(i, bind_end);
+      i = mv_g(61);
+    } else if op == 144 {
+      if mv_g(12) >= 4096 { return mv_fail("bind table overflow"); }
+      if symbol_set == 0 { return mv_fail("bind without symbol"); }
+      if seg_set == 0 { return mv_fail("bind without segment"); }
+      unsafe {
+        let s1: i64 = store64_byte(mv_g(11), mv_g(12) * 40, ordinal);
+        let s2: i64 = store64_byte(mv_g(11), mv_g(12) * 40 + 8, symbol_off);
+        let s3: i64 = store64_byte(mv_g(11), mv_g(12) * 40 + 16, symbol_len);
+        let s4: i64 = store64_byte(mv_g(11), mv_g(12) * 40 + 24, segidx);
+        let s5: i64 = store64_byte(mv_g(11), mv_g(12) * 40 + 32, offset);
+      }
+      let mv_set_12: i64 = mv_s(12, mv_g(12) + 1);
+      offset = offset + 8;
+    } else {
+      return mv_fail_val("unknown bind opcode", op);
+    }
+  }
+  if mv_g(12) == 0 { return mv_fail("binds non-empty"); }
+  if mv_g(63) == 0 { return mv_fail("segments present"); }
+  // Map the image at its vmaddr, RWX.
+  let base_vm: i64 = mv_seg_field(0, 2);
+  let mut total: i64 = 0;
+  let mut si: i64 = 0;
+  while si < mv_g(63) {
+    let span: i64 = mv_seg_field(si, 2) + mv_seg_field(si, 3) - base_vm;
+    if span > total { total = span; }
+    si = si + 1;
+  }
+  let map_size: i64 = (total + 4095) / 4096 * 4096;
+  let mut base: i64 = 0;
+  unsafe { base = syscall6(9, base_vm, map_size, 7, 34, 0 - 1, 0); }
+  if base < 0 {
+    if base > 0 - 4096 { return mv_fail_val("mmap failed errno", 0 - base); }
+  }
+  let cbase: i64 = mv_check_eq(base, base_vm, "mapped at vmaddr");
+  si = 0;
+  while si < mv_g(63) {
+    let vmaddr: i64 = mv_seg_field(si, 2);
+    let foff: i64 = mv_seg_field(si, 4);
+    let fsize: i64 = mv_seg_field(si, 5);
+    if fsize > 0 {
+      if foff + fsize > mv_g(59) {
+        return mv_fail("segment file range out of bounds");
+      }
+      unsafe { let m: i64 = memcpy(vmaddr, mv_g(58) + foff, fsize); }
+    }
+    si = si + 1;
+  }
+  // One trampoline per bind, written into the bind slots.
+  let tramp_size: i64 = (mv_g(12) * 128 + 4095) / 4096 * 4096;
+  let mut tramp: i64 = 0;
+  unsafe { tramp = syscall6(9, 0, tramp_size, 7, 34, 0 - 1, 0); }
+  if tramp < 0 {
+    if tramp > 0 - 4096 { return mv_fail_val("mmap failed errno", 0 - tramp); }
+  }
+  let mut dispatch_addr: i64 = 0;
+  unsafe { dispatch_addr = fn_addr(mv_dispatch); }
+  let mut bi: i64 = 0;
+  while bi < mv_g(12) {
+    let mut bord: i64 = 0;
+    let mut bseg: i64 = 0;
+    let mut boff: i64 = 0;
+    unsafe {
+      bord = load64_byte(mv_g(11), bi * 40);
+      bseg = load64_byte(mv_g(11), bi * 40 + 24);
+      boff = load64_byte(mv_g(11), bi * 40 + 32);
+    }
+    if bord < 1 { return mv_fail("bind ordinal in range"); }
+    if bord > mv_g(65) { return mv_fail("bind ordinal in range"); }
+    if bseg < 0 { return mv_fail("bind segment in range"); }
+    if bseg >= mv_g(63) { return mv_fail("bind segment in range"); }
+    let slot: i64 = mv_seg_field(bseg, 2) + boff;
+    let taddr: i64 = tramp + bi * 128;
+    let written: i64 = mv_write_trampoline(taddr, bi, dispatch_addr);
+    unsafe { let s: i64 = store64_byte(slot, 0, taddr); }
+    bi = bi + 1;
+  }
+  // Entry: call main, then macOS exit syscall. Patch the exit
+  // sequence to mov rax,rdi / ret so main's return is ours.
+  let entry: i64 = base_vm + entryoff;
+  let mut first_byte: i64 = 0;
+  unsafe { first_byte = load8(entry, 0); }
+  let centry: i64 = mv_check_eq(first_byte, 232, "entry starts with call main");
+  let mut exit_idx: i64 = 0 - 1;
+  let mut scan: i64 = 0;
+  while scan + 9 <= 64 {
+    let mut same: i64 = 1;
+    let want0: i64 = 72;
+    unsafe {
+      if load8(entry, scan) != 72 { same = 0; }
+      if load8(entry, scan + 1) != 199 { same = 0; }
+      if load8(entry, scan + 2) != 192 { same = 0; }
+      if load8(entry, scan + 3) != 1 { same = 0; }
+      if load8(entry, scan + 4) != 0 { same = 0; }
+      if load8(entry, scan + 5) != 0 { same = 0; }
+      if load8(entry, scan + 6) != 2 { same = 0; }
+      if load8(entry, scan + 7) != 15 { same = 0; }
+      if load8(entry, scan + 8) != 5 { same = 0; }
+    }
+    if same == 1 {
+      if exit_idx < 0 { exit_idx = scan; }
+    }
+    scan = scan + 1;
+  }
+  if exit_idx <= 0 { return mv_fail("macOS exit syscall sequence at entry"); }
+  if exit_idx >= 32 { return mv_fail("macOS exit syscall sequence at entry"); }
+  unsafe {
+    store8(entry, exit_idx, 72);
+    store8(entry, exit_idx + 1, 137);
+    store8(entry, exit_idx + 2, 248);
+    store8(entry, exit_idx + 3, 195);
+    store8(entry, exit_idx + 4, 144);
+    store8(entry, exit_idx + 5, 144);
+    store8(entry, exit_idx + 6, 144);
+    store8(entry, exit_idx + 7, 144);
+    store8(entry, exit_idx + 8, 144);
+  }
+  let mut got: i64 = 0;
+  unsafe { got = call_ptr(entry, 0); }
+  if got != expected {
+    let a: i64 = eprint("FAIL: main returned ");
+    let b: i64 = mv_eprint_i64(got);
+    let c: i64 = eprint(" expected ");
+    let d: i64 = mv_eprint_i64(expected);
+    let e: i64 = eprintln("");
+    unsafe { let x: i64 = syscall(60, 1, 0, 0); }
+    return 1;
+  }
+  if mv_g(19) == 0 { return mv_fail("window title not set"); }
+  if mv_blob_eq_str(mv_g(17), mv_g(18), "Hello Pirbaba GUI") == false {
+    return mv_fail_blob("window title ", mv_g(17), mv_g(18));
+  }
+  if mv_g(24) == 0 { return mv_fail("contentsScale not set"); }
+  let csc: i64 = mv_check_eq(mv_g(25), 4611686018427387904,
+                             "contentsScale 2.0");
+  if mv_g(28) == 0 { return mv_fail("present called"); }
+  let cw: i64 = mv_check_eq(mv_g(29), 480, "present dims w");
+  let ch: i64 = mv_check_eq(mv_g(30), 320, "present dims h");
+  let cp1: i64 = mv_check_eq(mv_g(31), 4294967295, "pixel(10,10) white");
+  let cp2: i64 = mv_check_eq(mv_g(32), 4294934528, "pixel(40,50) orange");
+  let mut clip_ok: i64 = 0;
+  if mv_blob_eq_str(mv_g(26), mv_g(27), "pirbaba-cocoa-42") { clip_ok = 1; }
+  if mv_blob_eq_str(mv_g(26), mv_g(27), "pirbaba-win32-42") { clip_ok = 1; }
+  if clip_ok == 0 {
+    return mv_fail_blob("clipboard round-trip ", mv_g(26), mv_g(27));
+  }
+  let k1: i64 = mv_check_call("sharedApplication");
+  let k2: i64 = mv_check_call("nextEventMatchingMask:untilDate:inMode:dequeue:");
+  let k3: i64 = mv_check_call("setContents:");
+  let k4: i64 = mv_check_call("close");
+  let k5: i64 = mv_check_call("setDelegate:");
+  let k6: i64 = mv_check_call("setContentView:");
+  let m1: i64 = mv_check_imp("PirbabaGuiDelegate", "windowShouldClose:");
+  let m2: i64 = mv_check_imp("PirbabaGuiDelegate", "windowWillClose:");
+  let m3: i64 = mv_check_imp("PirbabaGuiDelegate", "windowDidBecomeKey:");
+  let m4: i64 = mv_check_imp("PirbabaGuiView", "insertText:replacementRange:");
+  let m5: i64 = mv_check_imp("PirbabaGuiView",
+                             "setMarkedText:selectedRange:replacementRange:");
+  let veto: i64 = mv_call_imp("PirbabaGuiDelegate", "windowShouldClose:",
+                              mv_g(44), mv_g(54), 0, 0, 0);
+  if veto != 0 {
+    if veto != 1 { return mv_fail_val("windowShouldClose: returns", veto); }
+  }
+  let m6: i64 = mv_check_imp("PirbabaGuiDelegate", "pirbabaMenuAction:");
+  let m7: i64 = mv_check_imp("PirbabaGuiView", "draggingEntered:");
+  let m8: i64 = mv_check_imp("PirbabaGuiView", "performDragOperation:");
+  let m9: i64 = mv_check_imp("PirbabaGuiView",
+                             "draggingSession:endedAtPoint:operation:");
+  if mv_g(47) == 0 { return mv_fail("registerForDraggedTypes"); }
+  if mv_g(15) == 1 {
+    let d: i64 = mv_check_menu_dnd();
+  }
+  let p1: i64 = print("ok macho cocoa host-stub: ");
+  let p2: i64 = print_i64(mv_g(10));
+  let p3: i64 = print(" objc/C calls, title='");
+  let p4: i64 = mv_print_blob(mv_g(17), mv_g(18));
+  let p5: i64 = print("', rect=");
+  if mv_g(22) == 1 {
+    let p6: i64 = print("(0.0, 0.0, 480.0, 320.0)");
+  } else {
+    let p6: i64 = print("None");
+  }
+  let p7: i64 = print(" scale=2.0, present ");
+  let p8: i64 = print_i64(mv_g(29));
+  let p9: i64 = print("x");
+  let p10: i64 = print_i64(mv_g(30));
+  let p11: i64 = print(" pixels exact, clipboard exact, main=");
+  let p12: i64 = print_i64(got);
+  let p13: i64 = println(" (not a macOS run)");
+  return 0;
+}
+fn mv_check_dylib(needed: &str) -> i64 {
+  let mut i: i64 = 0;
+  while i < mv_g(65) {
+    let mut off: i64 = 0;
+    let mut len: i64 = 0;
+    unsafe {
+      off = load64_byte(mv_g(64), i * 16);
+      len = load64_byte(mv_g(64), i * 16 + 8);
+    }
+    if mv_blob_contains_str(off, len, needed) { return 0; }
+    i = i + 1;
+  }
+  let a: i64 = eprint("FAIL: dylib ");
+  let b: i64 = eprint(needed);
+  let c: i64 = eprintln(" loaded");
+  unsafe { let x: i64 = syscall(60, 1, 0, 0); }
+  return 1;
+}
+fn mv_check_call(sel: &str) -> i64 {
+  if mv_calls_contain(sel) { return 0; }
+  let a: i64 = eprint("FAIL: selector ");
+  let b: i64 = eprint(sel);
+  let c: i64 = eprintln(" recorded");
+  unsafe { let x: i64 = syscall(60, 1, 0, 0); }
+  return 1;
+}
+fn mv_check_imp(cname: &str, sname: &str) -> i64 {
+  if mv_imp_exists_str(cname, sname) { return 0; }
+  let a: i64 = eprint("FAIL: IMP ");
+  let b: i64 = eprint(cname);
+  let c: i64 = eprint(" ");
+  let d: i64 = eprint(sname);
+  let e: i64 = eprintln(" registered");
+  unsafe { let x: i64 = syscall(60, 1, 0, 0); }
+  return 1;
+}
+fn mv_eprint_i64(v: i64) -> i64 {
+  let buf: i64 = std_alloc(32);
+  let mut n: i64 = v;
+  let mut neg: i64 = 0;
+  if n < 0 { neg = 1; n = 0 - n; }
+  let mut pos: i64 = 32;
+  unsafe {
+    if n == 0 { pos = 31; store8(buf, pos, 48); }
+    while n > 0 { pos = pos - 1; store8(buf, pos, 48 + n % 10); n = n / 10; }
+    if neg == 1 { pos = pos - 1; store8(buf, pos, 45); }
+    return std_write_all(2, buf + pos, 32 - pos);
+  }
+}
+fn mv_check_title_at(menu: i64, index: i64, want: &str) -> i64 {
+  let item: i64 = mv_items_at(menu, index);
+  if mv_obj_get(item, mv_f_title_set()) == 0 {
+    return mv_fail("menu title not set");
+  }
+  let off: i64 = mv_obj_get(item, mv_f_title_off());
+  let len: i64 = mv_obj_get(item, mv_f_title_len());
+  if mv_blob_eq_str(off, len, want) == false {
+    return mv_fail_blob("menu title ", off, len);
+  }
+  return 0;
+}
+fn mv_check_menu_dnd() -> i64 {
+  if mv_g(46) == 0 { return mv_fail("setMainMenu called"); }
+  let n: i64 = mv_obj_get(mv_g(46), mv_f_items_n());
+  let c: i64 = mv_check_eq(n, 3, "main menu item count");
+  let t1: i64 = mv_check_title_at(mv_g(46), 0, "Pirbaba");
+  let t2: i64 = mv_check_title_at(mv_g(46), 1, "ফাইল");
+  let t3: i64 = mv_check_title_at(mv_g(46), 2, "সম্পাদনা");
+  let file_item: i64 = mv_items_at(mv_g(46), 1);
+  let file_menu: i64 = mv_obj_get(file_item, mv_f_submenu());
+  if file_menu == 0 { return mv_fail("file submenu set"); }
+  let fn2: i64 = mv_obj_get(file_menu, mv_f_items_n());
+  let c2: i64 = mv_check_eq(fn2, 3, "file menu item count");
+  let t4: i64 = mv_check_title_at(file_menu, 0, "খোলো");
+  let sep: i64 = mv_items_at(file_menu, 1);
+  if mv_obj_get(sep, mv_f_title_set()) == 1 {
+    return mv_fail("file menu separator title None");
+  }
+  let t5: i64 = mv_check_title_at(file_menu, 2, "বন্ধ");
+  let mut item3: i64 = 0;
+  let mut i: i64 = 0;
+  while i < mv_g(14) {
+    let mut item: i64 = 0;
+    unsafe { item = load64_byte(mv_g(13), i * 8); }
+    if mv_obj_get(item, mv_f_tag()) == 3 { item3 = item; }
+    i = i + 1;
+  }
+  if item3 == 0 { return mv_fail("menu item tag 3 exists"); }
+  let c3: i64 = mv_check_eq(mv_obj_get(item3, mv_f_state()), 1,
+                            "menu check state");
+  let c4: i64 = mv_check_eq(mv_obj_get(item3, mv_f_enabled()), 0,
+                            "menu enable state");
+  if mv_g(48) == 0 { return mv_fail("dragging session ended IMP"); }
+  if mv_g(51) == 0 { return mv_fail("drag payload not set"); }
+  if mv_blob_eq_str(mv_g(49), mv_g(50), "টানা-লেখা-42") == false {
+    return mv_fail_blob("drag payload ", mv_g(49), mv_g(50));
+  }
+  return 0;
+}
+fn mv_parse_i64(s: &String) -> i64 {
+  let mut i: i64 = 0;
+  let mut neg: i64 = 0;
+  let len: i64 = string_len(s);
+  if len == 0 { return mv_fail("expected-exit not a number"); }
+  if string_byte_at(s, 0) == 45 { neg = 1; i = 1; }
+  if i >= len { return mv_fail("expected-exit not a number"); }
+  let mut v: i64 = 0;
+  while i < len {
+    let byte: i64 = string_byte_at(s, i);
+    if byte < 48 { return mv_fail("expected-exit not a number"); }
+    if byte > 57 { return mv_fail("expected-exit not a number"); }
+    v = v * 10 + (byte - 48);
+    i = i + 1;
+  }
+  if neg == 1 { return 0 - v; }
+  return v;
+}
+fn main() -> i64 {
+  if args_count() < 3 {
+    let u: i64 = eprintln("usage: platform_verify_macho <file> <expected-exit>");
+    return 1;
+  }
+  let mut path: String = string_new();
+  if arg_copy(1, &mut path) == false { return mv_fail("missing file argument"); }
+  let mut expected_str: String = string_new();
+  if arg_copy(2, &mut expected_str) == false {
+    return mv_fail("missing expected-exit argument");
+  }
+  let expected: i64 = mv_parse_i64(&expected_str);
+  // String is not NUL-terminated: append 0, then truncate
+  // back so the byte stays just past the path for open(2).
+  let path_len: i64 = string_len(&path);
+  let pushed: bool = string_push_byte(&mut path, 0);
+  let truncated: i64 = string_truncate(&mut path, path_len);
+  let mut content: String = string_new();
+  let rd: Result<i64, i64> = file_read(string_as_str(&path), &mut content);
+  match rd {
+    Ok(n) => { }
+    Err(e) => { return mv_fail("cannot read Mach-O file"); }
+  }
+  let init: i64 = mv_init();
+  let mv_set_59: i64 = mv_s(59, string_len(&content));
+  let mv_set_58: i64 = mv_s(58, std_alloc(mv_g(59) + 16));
+  let mut data_ptr: i64 = 0;
+  unsafe { data_ptr = string_data_ptr(&content); }
+  unsafe { let m: i64 = memcpy(mv_g(58), data_ptr, mv_g(59)); }
+  return mv_verify(expected);
+}
