@@ -23,6 +23,12 @@ pirbaba fetch
 Offline: clone pirbaba-registry (or use `registry/` in this
 repo) and point `PIRBABA_REGISTRY` at that directory.
 
+Compiler pin: **Pirbaba 0.13.1** (re-verified 2026-12-22: full
+local suite 95/96, the one failure being the pre-existing X11
+clipboard inter-process flake, reproduced identically with a
+0.12.0-built binary; mini view_tree repro and hello `--frames 20`
+under Xvfb both exit 42, no hang).
+
 Source packages, MIT, **Ed25519-signed from 0.14.3** (depth15).
 Project public key (verify with
 `PIRBABA_ED25519_PUBKEY=<hex> pirbaba add gui@0.14.3`):

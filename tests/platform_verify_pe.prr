@@ -218,7 +218,7 @@ fn fmt_i64(dst: i64, x: i64) -> i64 {
   }
   return pos + digits;
 }
-fn eprint_i64(x: i64) -> i64 {
+fn pv_eprint_i64(x: i64) -> i64 {
   let tmp: i64 = std_alloc(32);
   let n: i64 = fmt_i64(tmp, x);
   return std_write_all(2, tmp, n);
@@ -484,7 +484,7 @@ fn gmem_find(handle: i64) -> i64 {
     i = i + 1;
   }
   let a: i64 = eprint("FAIL: unknown global handle ");
-  let b: i64 = eprint_i64(handle);
+  let b: i64 = pv_eprint_i64(handle);
   let d: i64 = eprintln("");
   let x: i64 = fail_exit();
   return 0 - 1;
@@ -716,9 +716,9 @@ fn do_CreateWindowExW(ex: i64, cls: i64, title: i64, style: i64,
   let s: i64 = sw(S_TITLE_LEN, tn);
   if s32(w) != 496 {
     let a: i64 = eprint("FAIL: outer size adjusted for frame: ");
-    let b: i64 = eprint_i64(s32(w));
+    let b: i64 = pv_eprint_i64(s32(w));
     let d: i64 = eprint("x");
-    let f: i64 = eprint_i64(s32(h));
+    let f: i64 = pv_eprint_i64(s32(h));
     let g: i64 = eprintln("");
     let z: i64 = fail_exit();
   }
@@ -1749,7 +1749,7 @@ fn mmap_at(addr: i64, size: i64) -> i64 {
   if p < 0 {
     if p > 0 - 4096 {
       let a: i64 = eprint("FAIL: mmap failed errno=");
-      let b: i64 = eprint_i64(0 - p);
+      let b: i64 = pv_eprint_i64(0 - p);
       let d: i64 = eprintln("");
       let x: i64 = fail_exit();
     }
@@ -1779,7 +1779,7 @@ fn rva2off(rva: i64) -> i64 {
     i = i + 1;
   }
   let a: i64 = eprint("FAIL: rva ");
-  let b: i64 = eprint_i64(rva);
+  let b: i64 = pv_eprint_i64(rva);
   let d: i64 = eprintln(" not in any section");
   let x: i64 = fail_exit();
   return 0;
@@ -2056,9 +2056,9 @@ fn menu_checks() -> i64 {
 fn post_checks(expected: i64, got: i64) -> i64 {
   if got != expected {
     let a: i64 = eprint("FAIL: ExitProcess(");
-    let b: i64 = eprint_i64(got);
+    let b: i64 = pv_eprint_i64(got);
     let d: i64 = eprint(") expected ");
-    let f: i64 = eprint_i64(expected);
+    let f: i64 = pv_eprint_i64(expected);
     let g: i64 = eprintln("");
     let x: i64 = fail_exit();
   }
